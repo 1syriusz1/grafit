@@ -19,7 +19,7 @@ export const DEFAULTS = {
   toggleCrouch: true,
   toggleLean: false,
   showFps: true,
-  loadout: { primary: 'sokol', secondary: 'szpak', sight: 'dot', suppressor: false, laser: true, light: true, throwable: 'frag' },
+  loadout: { primary: 'sokol', secondary: 'szpak', sight: 'dot', suppressor: false, laser: true, light: true, throwable: 'frag', mods: {} },   // mods: see modsOf() in js/weapons/defs.js
   binds: {
     forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD',
     jump: 'Space', crouch: 'KeyC', sprint: 'ShiftLeft', walk: 'AltLeft',
@@ -35,7 +35,8 @@ function merge(base, over) {
   for (const k in base) {
     const b = base[k];
     const o = over ? over[k] : undefined;
-    if (isObj(b)) out[k] = merge(b, isObj(o) ? o : null);
+    if (k === 'mods') out[k] = isObj(o) ? o : {};           // free-form, cleaned by modsOf() where it is used
+    else if (isObj(b)) out[k] = merge(b, isObj(o) ? o : null);
     else out[k] = typeof o === typeof b && (typeof o !== 'number' || Number.isFinite(o)) ? o : b;
   }
   return out;

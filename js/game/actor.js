@@ -1,6 +1,6 @@
 // Actor = a body with a weapon state machine. The local player, bots and network puppets all use it.
 import { clamp, clamp01, damp, approach, wrapAngle, smooth01, lerp, rayCapsule, DEG, rng } from '../core/math.js';
-import { WEAPONS, MELEE, THROWABLES } from '../weapons/defs.js';
+import { MELEE, THROWABLES, modsOf, tunedDef } from '../weapons/defs.js';
 
 export const STAND_H = 1.78;
 export const CROUCH_H = 1.15;
@@ -16,12 +16,11 @@ export const newCmd = () => ({
   fire: false, ads: false, reload: false, slot: 0, melee: false, throwing: false, mode: false,
 });
 
-function makeWeapon(id, attach) {
-  const def = WEAPONS[id];
-  const sight = def.sights.includes(attach.sight) ? attach.sight : def.sights[0];
+function makeWeapon(id, loadout) {
+  const mods = modsOf(loadout, id), def = tunedDef(id, mods);
   return {
     id, def, ammo: def.mag, reserve: def.reserve, modeIdx: 0, mode: def.modes[0], state: 'idle',
-    sight, suppressor: !!attach.suppressor && def.suppressible, laser: !!attach.laser, light: !!attach.light,
+    mods, sight: mods.sight, suppressor: mods.suppressor, laser: mods.laser, light: mods.light,
     needCycle: false,
   };
 }
@@ -61,8 +60,7 @@ export class Actor {
     this.pendingSlot = 0;
     const l = this.loadout;
     this.slots[1] = makeWeapon(l.primary, l);
-    // A magnified scope belongs on the primary only.
-    this.slots[2] = makeWeapon(l.secondary, { ...l, sight: l.sight === 'scope' ? 'iron' : l.sight });
+    this.slots[2] = makeWeapon(l.secondary, l);
     this.slot = 1;
     this.weapon = this.slots[1];
     this.throwable = { type: l.throwable, count: THROWABLES[l.throwable].count };

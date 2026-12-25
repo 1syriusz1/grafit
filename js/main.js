@@ -4,7 +4,7 @@ import { Bus } from './core/bus.js';
 import { loadSettings, saveSettings } from './core/settings.js';
 import { Input } from './core/input.js';
 import { damp } from './core/math.js';
-import { WEAPONS } from './weapons/defs.js';
+import { WEAPONS, modsOf } from './weapons/defs.js';
 import { SketchRenderer } from './render/renderer.js';
 import * as materials from './render/materials.js';
 import { World } from './world/world.js';
@@ -183,8 +183,7 @@ async function boot() {
   bus.on('ui:preview', (id) => {
     const host = document.getElementById('weapon-preview');
     if (!id || !host || !WEAPONS[id]) { preview.hide(); return; }
-    const l = settings.loadout, d = WEAPONS[id];
-    preview.show(host, id, { sight: d.sights.includes(l.sight) ? l.sight : d.sights[0], suppressor: l.suppressor && d.suppressible, laser: l.laser, light: l.light });
+    preview.show(host, id, modsOf(settings.loadout, id));
   });
   bus.on('ui:sound', (name) => audio.ui(name || 'click'));
   addEventListener('pointerdown', () => audio.unlock(), { once: true });

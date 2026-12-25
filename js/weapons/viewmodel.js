@@ -21,7 +21,7 @@ import * as THREE from 'three';
 import {
   clamp, clamp01, lerp, damp, approach, smooth01, smoothstep, minJerk, Spring, Spring3, solveTwoBone, fbm1, noise1, rng, DEG, TAU, PI,
 } from '../core/math.js';
-import { WEAPONS, MELEE, THROWABLES } from './defs.js';
+import { WEAPONS, MELEE, THROWABLES, modsOf, tunedDef } from './defs.js';
 import { buildWeapon, movePart, setBeltRounds, preloadWeapons } from './models.js';
 import { sketchMaterial, inkMaterial, sketch } from '../render/materials.js';
 
@@ -861,7 +861,7 @@ export class ViewModel {
     this.setColor(0x3d7fa6);
 
     const l = this.settings.loadout;
-    if (l && WEAPONS[l.primary]) this._rig(l.primary, l);    // so that the warm-up sees every material
+    if (l && WEAPONS[l.primary]) this._rig(l.primary, modsOf(l, l.primary));    // so that the warm-up sees every material
   }
 
   get visible() { return this.group.visible; }
@@ -883,10 +883,9 @@ export class ViewModel {
   // ---------------------------------------------------------------------------------------- rigs
 
   _rig(id, at) {
-    const def = WEAPONS[id];
-    if (!def) throw new Error('viewmodel: unknown weapon ' + id);
-    const a = at || {};
-    const key = id + '|' + (a.sight || '') + '|' + (a.suppressor ? 1 : 0) + (a.laser ? 1 : 0) + (a.light ? 1 : 0);
+    if (!WEAPONS[id]) throw new Error('viewmodel: unknown weapon ' + id);
+    const a = at || {}, def = a.muzzle ? tunedDef(id, a) : WEAPONS[id];
+    const key = id + '|' + (a.sight || '') + '|' + (a.suppressor ? 1 : 0) + (a.laser ? 1 : 0) + (a.light ? 1 : 0) + (a.muzzle ? '|' + a.muzzle + '|' + a.grip + '|' + a.mag : '');
     let rig = this.rigs.get(key);
     if (rig) return rig;
     rig = buildWeapon(id, a, this.material);

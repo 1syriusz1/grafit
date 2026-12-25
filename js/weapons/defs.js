@@ -196,3 +196,74 @@ export function damageAt(def, dist) {
   const t = Math.min(1, (dist - a) / (b - a));
   return def.dmg * (1 + (def.minDmg - 1) * t);
 }
+
+// ---------------------------------------------------------------------------------------------- gunsmith
+// Every weapon keeps its own set of modifications: loadout.mods[weaponId] = { sight, muzzle, grip, mag, laser, light }.
+// `fx` holds multipliers on the bare weapon; `kg` is added to its mass. Every part gives something and takes something.
+export const MODS = {
+  muzzle: {
+    none: { name: 'Bez dodatku', fx: {} },
+    suppressor: { name: 'Tłumik', text: 'Cichy strzał bez błysku. Dłuższa broń, wolniejsze celowanie.', kg: 0.45, len: 0.16, fx: { pitch: 0.92, ads: 1.1, range: 0.94 } },
+    brake: { name: 'Hamulec wylotowy', text: 'Mocno zbija podrzut lufy. Huk i błysk zdradzają cię bardziej.', kg: 0.15, len: 0.05, fx: { pitch: 0.78, back: 0.86, yaw: 1.08, flash: 1.45 } },
+    comp: { name: 'Kompensator', text: 'Trzyma lufę w poziomie, trochę słabiej w pionie.', kg: 0.12, len: 0.04, fx: { yaw: 0.68, pitch: 0.93, flash: 1.15 } },
+  },
+  grip: {
+    none: { name: 'Bez chwytu', fx: {} },
+    vertical: { name: 'Chwyt pionowy', text: 'Pewne trzymanie: mniejszy podrzut w serii.', kg: 0.16, fx: { pitch: 0.87, climb: 0.9, ads: 1.05 } },
+    angled: { name: 'Chwyt skośny', text: 'Szybsze składanie się do strzału.', kg: 0.1, fx: { ads: 0.87, yaw: 0.93, pitch: 1.03 } },
+    stubby: { name: 'Krótki chwyt', text: 'Spokojniejsza broń przy strzelaniu z biodra.', kg: 0.08, fx: { hip: 0.78, yaw: 0.9, draw: 0.95 } },
+  },
+  mag: {
+    std: { name: 'Zwykły', fx: {} },
+    ext: { name: 'Powiększony', text: 'Więcej kulek kosztem wagi i wolniejszej wymiany.', kg: 0.3, size: 1.5, fx: { reload: 1.14, ads: 1.06, draw: 1.05 } },
+    fast: { name: 'Szybki', text: 'Z pętlą do wyrywania. Krótsza wymiana, trochę mniej kulek.', kg: -0.05, size: 0.8, fx: { reload: 0.82 } },
+  },
+};
+const LONG = { rifle: 1, smg: 1, marksman: 1, sniper: 1, lmg: 1, shotgun: 1 };
+/** Which choices fit a weapon, per slot, in display order. */
+export function modChoices(id) {
+  const d = WEAPONS[id], box = d.reload.style === 'mag' || d.reload.style === 'pistol' || d.reload.style === 'bullpup' || d.reload.style === 'boltmag';
+  return {
+    sight: d.sights,
+    muzzle: d.suppressible ? ['none', 'suppressor', 'brake', 'comp'] : ['none'],
+    grip: LONG[d.cls] && d.cls !== 'sniper' && d.cycle !== 'pump' && d.reload.style !== 'break' ? ['none', 'vertical', 'angled', 'stubby'] : ['none'],
+    mag: box ? ['std', 'ext', 'fast'] : ['std'],
+    laser: d.reload.style !== 'break', light: true,
+  };
+}
+export const defaultMods = (id) => ({ sight: WEAPONS[id].sights[0], muzzle: 'none', grip: 'none', mag: 'std', laser: false, light: true });
+
+/** The modifications of one weapon in a loadout, cleaned. Old loadouts (one shared set) are still understood. */
+export function modsOf(loadout, id) {
+  const c = modChoices(id), o = defaultMods(id), own = loadout && loadout.mods && Object.hasOwn(loadout.mods, id) ? loadout.mods[id] : null;
+  const m = own && typeof own === 'object' ? own : { sight: loadout?.sight, muzzle: loadout?.suppressor ? 'suppressor' : 'none', laser: loadout?.laser, light: loadout?.light };
+  for (const k of ['sight', 'muzzle', 'grip', 'mag']) if (c[k].includes(m[k])) o[k] = m[k];
+  if (WEAPONS[id].slot === 2 && o.sight === 'scope') o.sight = 'iron';
+  o.laser = c.laser && m.laser === true;
+  if (typeof m.light === 'boolean') o.light = m.light;
+  o.suppressor = o.muzzle === 'suppressor';
+  return o;
+}
+
+const tuned = new Map();
+/** The weapon definition with its modifications worked in. Same shape as WEAPONS[id], cached, never mutate it. */
+export function tunedDef(id, mods) {
+  const key = id + '|' + mods.muzzle + '|' + mods.grip + '|' + mods.mag;
+  let t = tuned.get(key);
+  if (t) return t;
+  const d = WEAPONS[id], f = { pitch: 1, yaw: 1, back: 1, climb: 1, ads: 1, draw: 1, hip: 1, reload: 1, range: 1, flash: 1 };
+  let kg = 0, len = 0, size = 1;
+  for (const p of [MODS.muzzle[mods.muzzle], MODS.grip[mods.grip], MODS.mag[mods.mag]]) {
+    for (const k in p.fx) f[k] *= p.fx[k];
+    kg += p.kg || 0; len += p.len || 0; size *= p.size || 1;
+  }
+  const r = d.reload;
+  t = {
+    ...d, mass: Math.max(0.5, d.mass + kg), length: d.length + len, ads: d.ads * f.ads, draw: d.draw * f.draw, hip: d.hip * f.hip,
+    mag: Math.max(1, Math.round(d.mag * size)), range: [d.range[0] * f.range, d.range[1] * f.range], flash: f.flash,
+    reload: { ...r, tactical: r.tactical * f.reload, empty: r.empty * f.reload },
+    recoil: { ...d.recoil, pitch: d.recoil.pitch * f.pitch, yaw: d.recoil.yaw * f.yaw, roll: d.recoil.roll * (f.yaw + 1) / 2, back: d.recoil.back * f.back, climb: d.recoil.climb * f.climb },
+  };
+  tuned.set(key, t);
+  return t;
+}

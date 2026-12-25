@@ -2,7 +2,7 @@
 // `auth` (offline or host) decides damage, deaths, spawns and score; clients show the result.
 import * as THREE from 'three';
 import { clamp, clamp01, damp, lerp, wrapAngle, dirFromAngles, Rng, rng, DEG, TAU } from '../core/math.js';
-import { WEAPONS, WEAPON_IDS, MELEE, THROWABLES, damageAt } from '../weapons/defs.js';
+import { WEAPONS, WEAPON_IDS, MELEE, THROWABLES, damageAt, modsOf, modChoices, tunedDef } from '../weapons/defs.js';
 import { World } from '../world/world.js';
 import { NavGrid } from '../world/nav.js';
 import { buildMap, MAPS } from '../world/maps.js';
@@ -40,6 +40,11 @@ export function cleanLoadout(l, base) {
     if (['iron', 'dot', 'holo', 'scope'].includes(l.sight)) o.sight = l.sight;
     for (const k of ['suppressor', 'laser', 'light']) if (typeof l[k] === 'boolean') o[k] = l[k];
     if (Object.hasOwn(THROWABLES, l.throwable)) o.throwable = l.throwable;
+    if (l.mods && typeof l.mods === 'object') {
+      // Only what this match needs, rebuilt field by field.
+      o.mods = {};
+      for (const id of [o.primary, o.secondary]) if (Object.hasOwn(l.mods, id)) { const m = modsOf(l, id); delete m.suppressor; o.mods[id] = m; }
+    }
   }
   return o;
 }
@@ -496,7 +501,7 @@ export class Game {
     const s = a.sm.state, b = a.body, w = a.weapon;
     s.x = b.x; s.y = b.y; s.z = b.z; s.yaw = a.yaw; s.pitch = a.pitch; s.vx = b.vx; s.vy = b.vy; s.vz = b.vz;
     s.crouch = a.crouch; s.lean = a.lean; s.grounded = b.grounded; s.ads = a.ads; s.sprint = a.sprint;
-    s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.light = w.light;
+    s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.mods = w.mods; s.light = w.light;
     if (a.kind !== 'remote') { s.action = a.action(); s.actionT = a.actionT(); }
     if (a.alive) s.visible = a !== this.local;
   }
@@ -538,7 +543,7 @@ export class Game {
   onEquip(a) {
     if (a === this.local) {
       const w = a.weapon;
-      this.viewmodel.equip(w.id, { sight: w.sight, suppressor: w.suppressor, laser: w.laser, light: w.light });
+      this.viewmodel.equip(w.id, { ...w.mods, laser: w.laser, light: w.light });
       this.ammoShow = 1.4;
     } else if (this.running && a.kind === 'bot') this.audio.foley('draw', 0.35, _v.set(a.body.x, a.body.y + 1.2, a.body.z));
   }
@@ -662,7 +667,7 @@ export class Game {
 
   /** Runs the same seeded pellets everywhere; only the shooter's machine reports hits. */
   _shoot(a, weaponId, quiet, o, d, spread, seed, claims) {
-    const def = WEAPONS[weaponId], own = a === this.local;
+    const def = a.weapon.id === weaponId ? a.weapon.def : WEAPONS[weaponId], own = a === this.local;
     const ox = o.x, oy = o.y, oz = o.z, dx0 = d.x, dy0 = d.y, dz0 = d.z;
     this.audio.gunshot(def, ox, oy, oz, { own, suppressed: quiet });
     if (!own) a.sm.fire();
@@ -721,14 +726,14 @@ export class Game {
         const mul = part === 'head' ? def.headMul : part === 'torso' ? 1 : def.limbMul;
         const friendly = who.team === a.team;
         if (!friendly) { who._dmg += damageAt(def, travelled) * mul * power; who._part = Math.min(who._part, PART.indexOf(part)); }
-        this.fx.ink(x, y, z, dx, dy, dz, part === 'head' ? 1.3 : def.pellets > 1 ? 0.45 : 0.9);
+        this.fx.ink(x, y, z, dx, dy, dz, part === 'head' ? 1.3 : def.pellets > 1 ? 0.45 : 0.9, a.color);
         if (index < 2) this.audio.bodyHit(x, y, z, part === 'head');
         power *= 0.55; pen -= 0.15; skip = who;
         if (pen <= 0) break;
         continue;
       }
       if (!wall) break;
-      this.fx.impact(x, y, z, hitW.nx, hitW.ny, hitW.nz, hitW.mat, def.dmg > 50);
+      this.fx.impact(x, y, z, hitW.nx, hitW.ny, hitW.nz, hitW.mat, def.dmg > 50, a.color);
       if (index < 3) this.audio.impact(hitW.mat, x, y, z);
       const graze = -(dx * hitW.nx + dy * hitW.ny + dz * hitW.nz);
       const hard = hitW.mat === 'metal' || hitW.mat === 'concrete' || hitW.mat === 'brick' ? 2.4 : hitW.mat === 'glass' ? 0.1 : 1;
@@ -740,9 +745,9 @@ export class Game {
       const step = hitW.thickness + 0.012;
       const mat = hitW.mat;
       x += dx * step; y += dy * step; z += dz * step; travelled += step; skip = null;
-      if (this.world.raycast(x + dx * 0.02, y + dy * 0.02, z + dz * 0.02, -dx, -dy, -dz, 0.1, hitW, 'bullets')) this.fx.impact(x, y, z, hitW.nx, hitW.ny, hitW.nz, mat, false);
+      if (this.world.raycast(x + dx * 0.02, y + dy * 0.02, z + dz * 0.02, -dx, -dy, -dz, 0.1, hitW, 'bullets')) this.fx.impact(x, y, z, hitW.nx, hitW.ny, hitW.nz, mat, false, a.color);
     }
-    if (def.pellets === 1 || index % 3 === 0) this.fx.tracer(ox, oy, oz, ex, ey, ez, def.velocity);
+    if (def.pellets === 1 || index % 3 === 0) this.fx.tracer(ox, oy, oz, ex, ey, ez, def.velocity, a.color);
   }
 
   _nearMiss(x, y, z, dx, dy, dz, max, from) {
@@ -1138,6 +1143,15 @@ export class Game {
   }
 }
 
+function botLoadout(primary, secondary) {
+  const mods = {};
+  for (const id of [primary, secondary]) {
+    const c = modChoices(id), some = (list, p) => (list.length > 1 && rng.next() < p ? rng.pick(list.slice(1)) : list[0]);
+    mods[id] = { sight: rng.pick(c.sight.filter((s) => s !== 'scope')), muzzle: some(c.muzzle, 0.4), grip: some(c.grip, 0.45), mag: some(c.mag, 0.3), laser: c.laser && rng.next() < 0.25, light: true };
+  }
+  return { primary, secondary, mods, throwable: rng.pick(['frag', 'flash', 'smoke']) };
+}
+
 /** Fills empty seats with bots and hands out colours and teams. */
 export function makePlayers(mode, humans, botCount, skill, baseLoadout) {
   const out = [];
@@ -1148,7 +1162,7 @@ export function makePlayers(mode, humans, botCount, skill, baseLoadout) {
     const primary = rng.pick(prim);
     out.push({
       id: out.length, name: names[i % names.length], kind: 'bot', skill: clamp01(skill + rng.range(-0.1, 0.1)),
-      loadout: { primary, secondary: rng.pick(sec), sight: rng.pick(['iron', 'dot', 'holo']), suppressor: rng.next() < 0.15, laser: false, light: false, throwable: rng.pick(['frag', 'flash', 'smoke']) },
+      loadout: botLoadout(primary, rng.pick(sec)),
     });
   }
   let r = 0;

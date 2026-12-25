@@ -19,6 +19,7 @@ const BASE_SENS = 0.0021;
 const ARMS = 0.62;
 const PEEK = 0.07;                 // the camera hangs on the outer shoulder: it looks round a corner before the head does
 const TOP_SPEED = 5.7;
+const LENS = 0.105;                // metres the eye keeps from every surface
 
 export function sightZoom(def, sight) {
   if (sight === 'scope') return Math.max(2.4, def.zoom);
@@ -467,6 +468,9 @@ export class Player {
     const floor = wld.floorBelow(o.x, o.y + 0.25, o.z, 0.6), up = floor > -1e8 ? Math.max(0, floor + 0.14 - o.y) : 0;
     this.sill = damp(this.sill || 0, up, up > this.sill ? 30 : 9, dt);
     o.y += Math.max(this.sill, up - 0.07);
+    // All of the above moves softly and may be late by a frame. This is the hard limit: the corners of the near plane are
+    // 9 cm away from the eye with the widest lens, so nothing solid may ever come closer than LENS.
+    wld.clearPoint(o, LENS);
   }
 
   _wall(dt, a, def) {
@@ -531,7 +535,7 @@ export class Player {
     f.pitch = damp(f.pitch, f.pitchTo, 3.2, dt);
     this.trauma = Math.max(0, this.trauma - dt * 1.6);
     const tr = this.trauma * this.trauma * this.settings.shake;
-    o.x = f.x; o.y = f.y; o.z = f.z; o.yaw = f.yaw + fbm1(f.t * 20, 3) * 0.05 * tr;
+    o.x = f.x; o.y = f.y; o.z = f.z; this.world.clearPoint(o, LENS); o.yaw = f.yaw + fbm1(f.t * 20, 3) * 0.05 * tr;
     o.pitch = f.pitch + fbm1(f.t * 20, 8) * 0.06 * tr; o.roll = f.roll;
     if (f.t > 4) f.rest = true;
   }

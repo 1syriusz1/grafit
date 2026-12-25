@@ -361,6 +361,40 @@ export class World {
     return n;
   }
 
+  /**
+   * Keeps a point (the lens) at least r away from everything that can be seen and hit, corners and edges included.
+   * Moves p {x, y, z} the shortest way out, deepest contact first; between two things closer than 2r it ends up in the
+   * middle. Returns how far it was moved.
+   */
+  clearPoint(p, r, rounds = 6) {
+    if (this.dirty) this.build();
+    if (this.nx === 0) return 0;
+    const b = this.box, flags = this.flags, start = this.start, items = this.items, nx = this.nx, inv = this.inv, x0 = p.x, y0 = p.y, z0 = p.z;
+    for (let t = 0; t < rounds; t++) {
+      let deep = 1e-4, mx = 0, my = 0, mz = 0;
+      const ax = Math.max(0, Math.floor((p.x - r - this.gx0) * inv)), bx = Math.min(nx - 1, Math.floor((p.x + r - this.gx0) * inv));
+      const az = Math.max(0, Math.floor((p.z - r - this.gz0) * inv)), bz = Math.min(this.nz - 1, Math.floor((p.z + r - this.gz0) * inv));
+      for (let cz = az; cz <= bz; cz++) for (let cx = ax; cx <= bx; cx++) {
+        const c = cz * nx + cx;
+        for (let n = start[c], e = start[c + 1]; n < e; n++) {
+          const i = items[n], k = i * 6;
+          if ((flags[i] & BULLETS) === 0) continue;
+          const dx = p.x - Math.max(b[k], Math.min(b[k + 3], p.x)), dy = p.y - Math.max(b[k + 1], Math.min(b[k + 4], p.y)), dz = p.z - Math.max(b[k + 2], Math.min(b[k + 5], p.z));
+          const q = dx * dx + dy * dy + dz * dz;
+          if (q >= r * r) continue;
+          if (q > 1e-10) { const d = Math.sqrt(q), w = r - d; if (w > deep) { deep = w; mx = (dx / d) * w; my = (dy / d) * w; mz = (dz / d) * w; } continue; }
+          // Inside: out through the nearest side.
+          let s = Infinity, k3 = 0; for (let a = 0; a < 6; a++) { const v = a % 3 === 0 ? p.x : a % 3 === 1 ? p.y : p.z, h = a < 3 ? v - b[k + a] : b[k + a] - v; if (h < s) { s = h; k3 = a; } }
+          const w = (s + r) * (k3 < 3 ? -1 : 1); if (Math.abs(w) > deep) { deep = Math.abs(w); mx = k3 % 3 === 0 ? w : 0; my = k3 % 3 === 1 ? w : 0; mz = k3 % 3 === 2 ? w : 0; }
+        }
+      }
+      if (deep <= 1e-4) break;
+      const f = t < 2 ? 1 : 0.5;                          // squeezed between two things: settle in the middle
+      p.x += mx * f; p.y += my * f; p.z += mz * f;
+    }
+    return Math.hypot(p.x - x0, p.y - y0, p.z - z0);
+  }
+
   // ----------------------------------------------------------------------------------------- bodies
 
   _gather(x0, z0, x1, z1, y0, y1) {

@@ -22,28 +22,33 @@ export const WEAR = {
    * grows from; upwards from the floor, or downwards from the ceiling with hang. c = colour of the wall.
    */
   damp(b, F, u, v, w, h, c, hang = false) {
-    const r = b.rng, s = hang ? -1 : 1, ph = r.range(0, 6);
+    const r = b.rng, s = hang ? -1 : 1, ph = r.range(0, 6), was = b.mute;
+    b.mute = was || !b.backed(F, u - w / 2, v, u + w / 2, v + s * h);
     for (let k = 0; k < 2; k++) {
       const q = 1 - k * 0.36, pts = [[u - (w / 2) * q, v], [u + (w / 2) * q, v]];
       for (let i = 0; i < 8; i++) { const a = (i / 7) * Math.PI, e = 0.86 + 0.14 * Math.sin(a * 3 + ph); pts.push([u + Math.cos(a) * (w / 2) * q * e, v + s * (0.12 + Math.sin(a) * e) * h * q * 0.89]); }
       F.poly(pts, dim(c, k ? 0.68 : 0.82), { id: 0, l: 0.35 + k * 0.35 });
     }
+    b.mute = was;
     return this;
   },
   /** Dirty water running down from a sill, a gutter or a bracket. */
   streak(b, F, u, v, len, w, c, k = 0.78) {
-    const r = b.rng, e = r.range(0.1, 0.35);
+    const r = b.rng, e = r.range(0.1, 0.35), was = b.mute;
+    b.mute = was || !b.backed(F, u - w / 2, v - len, u + w / 2, v);
     F.poly([[u - w / 2, v], [u + w / 2, v], [u + w * e, v - len * r.range(0.82, 1)], [u - w * 0.12, v - len]], dim(c, k), { id: 0, l: r.range(0.2, 0.6) });
+    b.mute = was;
     return this;
   },
   /** Soot above a window, a stove or a fire on the floor: widening upwards, black at the root. */
   soot(b, F, u, v, w, h, c = C.grey) {
+    if (!b.backed(F, u - w / 2, v, u + w / 2, v + h)) return this;
     for (let k = 0; k < 3; k++) { const q = 1 - k * 0.24, t = v + h * (1 - k * 0.27); F.poly([[u - (w / 2) * 0.62 * q, v], [u + (w / 2) * 0.62 * q, v], [u + (w / 2) * q, v + (t - v) * 0.62], [u + w * 0.2 * q, t], [u - w * 0.26 * q, t - h * 0.05], [u - (w / 2) * q, v + (t - v) * 0.55]], mix(c, C.black, 0.34 + k * 0.24), { id: 0, l: 0.5 + k * 0.5 }); }
     return this;
   },
   /** Paint that has let go: the coat underneath shows, a few flakes stand off its rim. */
   peel(b, F, u, v, ru, rv, under = C.grey, l = 1.3) {
-    if (!b.claim(F, u - ru, v - rv, u + ru, v + rv, 0.03, l > 2)) return this;
+    if (!b.claim(F, u - ru, v - rv, u + ru, v + rv, 0.03, l > 2) || !b.backed(F, u - ru, v - rv, u + ru, v + rv)) return this;
     const r = b.rng, id = b.nid(), pts = [], n = 11, ph = r.range(0, 6);
     for (let i = 0; i < n; i++) { const a = (i / n) * TAU, k = 1 + 0.14 * Math.sin(a * 2 + ph) + 0.12 * Math.sin(a * 5 + ph); pts.push([u + Math.cos(a) * ru * k, v + Math.sin(a) * rv * k]); }
     F.poly(pts, under, { id, l }).poly(b._blot(u + ru * 0.1, v - rv * 0.1, ru * 0.45, rv * 0.4), dim(under, 0.86), { id, l: l + 0.5 });
@@ -319,7 +324,7 @@ function block(b) {
     b.rail(s, 0.19, -5.02, s, P, -6.94); b.rail(s, P + 0.19, -6.94, s, 2.8, -5.02); b.rail(s, 2.99, -5.02, s, 4.2, -6.94);
     // The flight to the second floor: a grating with a padlock, stairs behind it that lead into the dark.
     b.stairs(s + 0.05, -6.96, x1, -5.0, 4.2, 5.6, 'z+', thin); b.box(x0, 5.4, -5.0, x1, 5.6, -3.3, 'concrete', { c: [0.62, 0.62, 0.60], under: true }); b.stairs(x0, -6.96, s - 0.05, -5.0, 5.6, 7.0, 'z-', thin);
-    b.hull(s - 0.03, 4.2, -7.0, x1, 6.8, -5.0, 'metal'); b.hull(x0, 5.6, -5.0, x1, 8.2, -3.3, 'metal'); b.hull(x0, 6.6, -6.96, s, 8.2, -5.0, 'metal'); for (let i = 0; i < 9; i++) b.vis(s + 0.03 + i * 0.155, 4.2, -6.985, s + 0.055 + i * 0.155, 6.8, -6.96, C.iron, { skip: 'UDN' }); for (let i = 1; i < 8; i++) b.vis(s - 0.012, 4.2, -6.96 + i * 0.26, s + 0.012, 6.8, -6.935 + i * 0.26, C.iron, { skip: 'UDN' });
+    b.hull(s - 0.03, 4.2, -7.0, x1, 6.8, -5.0, 'metal'); b.hull(x0, 5.6, -5.0, x1, 8.2, -3.3, 'metal'); b.hull(x0, 6.6, -6.96, s, 8.2, -5.0, 'metal'); for (let i = 0; i < 9; i++) b.vis(s + 0.03 + i * 0.155, 4.2, -6.985, s + 0.055 + i * 0.155, 6.8, -6.96, C.iron, { skip: 'UD' }); for (let i = 1; i < 8; i++) b.vis(s - 0.012, 4.2, -6.96 + i * 0.26, s + 0.012, 6.8, -6.935 + i * 0.26, C.iron, { skip: 'UD' });
     for (const y of [4.35, 5.4, 6.6]) { b.vis(s, y, -6.99, x1, y + 0.05, -6.95, C.iron, { under: true }); b.vis(s - 0.02, y, -6.96, s + 0.02, y + 0.05, -5.0, C.iron, { under: true }); } b.vis(s + 0.6, 5.2, -7.03, s + 0.74, 5.36, -6.98, C.straw, { under: true });
     // Letter boxes, notices, what people wrote on the paint.
     const E = b.face('E', x0, 0, 0), W = b.face('W', x1, 0, 0);
@@ -376,7 +381,7 @@ function facade(b, id) {
   balcony(b, -14.6, -11.4, P, 'board', [0.62, 0.57, 0.46], { open: '0' }); balcony(b, 11.4, 14.6, P, 'sheet', [0.52, 0.57, 0.55], { open: '1' }); balcony(b, -3.4, 3.4, P, 'sheet', [0.58, 0.58, 0.56]);
   balcony(b, -14.6, -11.4, P + H, 'sheet', [0.56, 0.52, 0.47]); balcony(b, 11.4, 14.6, P + H, 'board', [0.56, 0.60, 0.60]); balcony(b, -3.4, 3.4, P + H, 'board', [0.62, 0.62, 0.58]);
   b.box(-0.05, P, -14.24, 0.05, P + 2.1, -13, 'concrete', { c: C.ash }); b.box(-0.05, P + H, -14.24, 0.05, P + H + 0.5, -14.1, 'concrete', { c: C.ash }); b.vis(-0.05, P + H + 1.95, -14.24, 0.05, P + H + 2.12, -13, C.ash, { under: true });
-  for (let i = 0; i < 3; i++) { const x = -16.25 + i * 0.55, h = 0.35 * (i + 1); b.box(x, 0, -14.25, -14.6, h, -13.05, 'wood', { c: dim(C.wood, 0.8), top: C.woodD, skip: 'E', j: 0.004 }); const F = b.face('N', -14.6, h - 0.35, -14.256); for (let q = 0; q < 2; q++) F.rect(0.02, 0.06 + q * 0.16, 1.63 - i * 0.55, 0.15 + q * 0.16, C.woodD); }
+  for (let i = 0; i < 3; i++) { const x = -16.25 + i * 0.55, h = 0.35 * (i + 1); b.box(x, 0, -14.25, -14.6, h, -13.05, 'wood', { c: dim(C.wood, 0.8), top: C.woodD, j: 0.004 }); const F = b.face('N', -14.6, h - 0.35, -14.256); for (let q = 0; q < 2; q++) F.rect(0.02, 0.06 + q * 0.16, 1.63 - i * 0.55, 0.15 + q * 0.16, C.woodD); }
   b.stairs(14.6, -14.4, 17.1, -13.02, 0, P, 'x-', { s: ['dirt', [0.50, 0.47, 0.36]], riser: 0.28, lip: false }); for (let i = 0; i < 30; i++) { const x = r.range(14.7, 17.4); b.tuft(x, Math.max(0, Math.ceil((17.1 - x) / 0.5) * 0.28), r.range(-14.3, -13.1), r.range(0.1, 0.24), LEAF[2]); }
   // Junk on the balconies.
   const j = (x, y, fn) => { b.y = y; b.at(x, y, -13.7, 0, fn); };
@@ -435,7 +440,7 @@ function furnish(b, look) {
   // Ground floor of the second staircase: somebody has been sleeping here.
   b.vis(3.6, L(0), -12.5, 5.6, L(0) + 0.18, -11.5, [0.58, 0.55, 0.50], { j: 0.02 }); b.vis(3.65, L(0) + 0.18, -12.45, 4.1, L(0) + 0.3, -11.6, C.slate, { j: 0.03, under: false }); b.model('sofaOld', 4.4, -9.6, 0, { core: 'sofa', w: 1.6, c: C.earth }); b.put('crate', 2.7, -11.6, 0, { w: 0.6, h: 0.45, d: 0.6 }); WEAR.litter(b, 2.6, -10.6, 3, L(0)); WEAR.litter(b, 5.6, -10.8, 2, L(0)); b.put('barrel', 0.75, -4.0, 0, { c: RUST }); WEAR.soot(b, b.face('N', 0, L(0), -3.3), -0.55, 0.95, 0.9, 1.6, look[0].C.c); b.put('wardrobe', 1.4, -8.55, 0, { w: 1.4, h: 1.95 }); b.put('crate', 2.7, -4.1, 0, { w: 0.9, h: 0.95, d: 0.9 }); b.put('sink', 6.14, -5.6, 270, { w: 1.2, c: C.moss }); b.put('fridge', 5.9, -3.7, 180, { c: C.ash }); { const F = b.face('W', 6.5, L(0), 0); F.text('NIE MA NIKOGO', -12.6, 1.6, 0.17, C.wine, { w: 0.022 }); }
   // Ground floor east: moved out in a hurry.
-  b.put('sofa', 13.2, -9.6, 180, { w: 1.8, c: C.ash }); b.put('carton', 10.2, -11.9, 0, { w: 0.7, h: 0.6, d: 0.6 }); b.put('carton', 10.2, -11.9, 9, { y: 0.6, w: 0.5, h: 0.4, d: 0.45, deco: true, open: true }); b.put('carton', 11.0, -12.2, 0, { w: 0.6, h: 0.45, d: 0.5 }); b.put('wardrobe', 15.35, -11.6, 270, { w: 1.5 }); b.rug(11.4, -11.6, 13.9, -10.0, C.navy, C.ash, L(0)); b.put('dresser', 15.42, -6.6, 270, { w: 1.1 }); b.put('crate', 13.2, -7.6, 0, { w: 0.8, h: 0.9, d: 0.8 }); b.put('bed', 14.4, -4.45, 90, { w: 0.9, d: 1.9, c: C.slate }); b.put('stove', 9.85, -5.0, 90); b.put('table', 11.6, -3.9, 0, { w: 0.9, d: 0.7, c: C.ash }); b.put('chair', 10.8, -3.9, 90); { const F = b.face('W', 15.7, L(0), 0); for (const u of [-7.6, -6.6]) F.rect(u, 1.2, u + 0.6, 1.95, dim(look[0].D.c, 1.13), { l: 1.6 }); } b.lamp(12.6, 2.1, -10.8, 'bulb', { top: 2.6, r: 5, i: 0.6, color: DULL });
+  b.put('sofa', 13.2, -9.6, 180, { w: 1.8, c: C.ash }); b.put('carton', 10.2, -12.3, 0, { w: 0.7, h: 0.6, d: 0.6 }); b.put('carton', 10.2, -12.3, 9, { y: 0.6, w: 0.5, h: 0.4, d: 0.45, deco: true, open: true }); b.put('carton', 11.0, -12.2, 0, { w: 0.6, h: 0.45, d: 0.5 }); b.put('wardrobe', 15.35, -11.6, 270, { w: 1.5 }); b.rug(11.4, -11.6, 13.9, -10.0, C.navy, C.ash, L(0)); b.put('dresser', 15.42, -6.6, 270, { w: 1.1 }); b.put('crate', 13.2, -7.6, 0, { w: 0.8, h: 0.9, d: 0.8 }); b.put('bed', 14.4, -4.45, 90, { w: 0.9, d: 1.9, c: C.slate }); b.put('stove', 9.85, -5.0, 90); b.put('table', 11.6, -3.9, 0, { w: 0.9, d: 0.7, c: C.ash }); b.put('chair', 10.8, -3.9, 90); { const F = b.face('W', 15.7, L(0), 0); for (const u of [-7.6, -6.6]) F.rect(u, 1.2, u + 0.6, 1.95, dim(look[0].D.c, 1.13), { l: 1.6 }); } b.lamp(12.6, 2.1, -10.8, 'bulb', { top: 2.6, r: 5, i: 0.6, color: DULL });
 
   // First floor west: burnt out last winter.
   b.y = L(1);
@@ -482,7 +487,7 @@ function yard(b) {
   const sw = { y0: LOW, y1: LOW + 2.1, t: 0.16, s: ['concrete', [0.62, 0.60, 0.56]], cap: true, bands: [{ to: 0.4, c: C.ash }] };
   b.wallX(7.5, 4.2, 10.6, { ...sw, open: [['hole', 5.0, 1.4, 0, 2.1]] }); b.wallX(11.1, 4.2, 10.6, { ...sw, open: [['hole', 8.6, 1.4, 0, 2.1]] }); b.wallZ(4.2, 7.42, 11.18, sw); b.wallZ(10.6, 7.42, 11.18, { ...sw, y1: LOW + 1.1 }); b.box(3.9, LOW + 2.1, 7.2, 8.0, LOW + 2.2, 11.4, 'metal', { c: RUST, under: true });
   { const F = b.face('W', 4.12, LOW, 0), Nf = b.face('N', 0, LOW, 7.42), Ro = b.face('U', 3.9, LOW + 2.2, 11.4); for (let u = 0.25; u < 4.1; u += 0.3) Ro.line([[u, 0], [u, 4.2]], 0.03, dim(RUST, 0.7)); F.text('NIE WYSYPYWAĆ', 7.7, 1.45, 0.2, C.lead, { w: 0.028 }); DRAW.doodle(b, F, 9.0, 0.45, 0.8, 'figure', C.navy); WEAR.damp(b, Nf, -8.0, 0, 1.8, 0.8, [0.62, 0.60, 0.56]); WEAR.peel(b, Nf, -9.4, 1.3, 0.4, 0.3, C.ash); }
-  b.put('dumpster', 5.2, 10.3, 180, { c: C.moss }); b.put('dumpster', 6.8, 10.3, 180, { c: C.slate }); b.put('dumpster', 9.7, 8.4, 270, { c: RUST }); WEAR.litter(b, 7.2, 8.6, 3, LOW); WEAR.litter(b, 11.5, 9.6, 4, LOW); WEAR.litter(b, 3.4, 10.2, 3, LOW); b.put('sofa', 12.2, 8.2, 262, { w: 1.7, c: C.earth }); b.at(11.6, LOW, 11.0, 24, () => { b.vis(-0.35, 0, -0.3, 0.35, 0.55, 0.25, C.woodD, { j: 0.01 }); b.face('S', -0.35, 0, 0.26).rect(0.05, 0.08, 0.5, 0.47, C.black); });
+  b.put('dumpster', 5.2, 10.3, 180, { c: C.moss }); b.put('dumpster', 6.8, 10.3, 180, { c: C.slate }); b.put('dumpster', 9.7, 8.4, 270, { c: RUST }); WEAR.litter(b, 7.2, 8.6, 3, LOW); WEAR.litter(b, 11.5, 9.6, 4, LOW); WEAR.litter(b, 3.4, 10.2, 3, LOW); b.put('sofa', 12.2, 8.2, 262, { w: 1.7, c: C.earth }); b.at(11.6, LOW, 11.0, 24, () => { b.box(-0.35, 0, -0.3, 0.35, 0.55, 0.25, 'wood', { c: C.woodD, j: 0.01 }); b.face('S', -0.35, 0, 0.26).rect(0.05, 0.08, 0.5, 0.47, C.black); });
   garages(b, LOW);
   // Transformer hut.
   b.box(-20.4, LOW, 14.2, -17.0, LOW + 3.1, 17.6, 'concrete', { c: [0.64, 0.62, 0.56] }); b.box(-20.6, LOW + 3.1, 14.0, -16.8, LOW + 3.28, 17.8, 'concrete', { c: C.ash, under: true, top: TAR }); { const F = b.face('E', -17.0, LOW, 17.6), Nf = b.face('N', -17.0, LOW, 14.2); F.rect(0.9, 0.1, 2.5, 2.3, C.slate); for (const u of [0.97, 1.74]) { F.rect(u, 0.18, u + 0.7, 2.22, [0.46, 0.50, 0.48], { l: 2 }); for (let i = 0; i < 6; i++) F.rect(u + 0.1, 0.35 + i * 0.1, u + 0.6, 0.4 + i * 0.1, C.black, { l: 3 }); } F.poly([[1.3, 1.3], [2.1, 1.3], [1.7, 2.0]], C.straw, { l: 4 }).line([[1.74, 1.86], [1.63, 1.63], [1.77, 1.63], [1.66, 1.4]], 0.028, C.black, { l: 5 }); Nf.text('NIE DOTYKAĆ', 0.35, 1.7, 0.22, C.wine, { w: 0.034 }); for (let i = 0; i < 5; i++) Nf.rect(2.2, 0.5 + i * 0.12, 3.1, 0.56 + i * 0.12, C.black, { l: 2 }); WEAR.damp(b, Nf, 1.2, 0, 1.8, 0.9, [0.64, 0.62, 0.56]); WEAR.damp(b, F, 0.4, 0, 0.7, 1.1, [0.64, 0.62, 0.56]); WEAR.streak(b, F, 2.9, 3.1, 1.6, 0.4, [0.64, 0.62, 0.56]); WEAR.peel(b, Nf, 2.7, 2.4, 0.5, 0.28, C.ash); b.scar(b.face('S', -20.4, LOW, 17.6), 1.6, 1.5, 0.6, 0.4); }

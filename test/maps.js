@@ -14,7 +14,7 @@ import { NavGrid } from '../js/world/nav.js';
 import { MAPS, buildMap } from '../js/world/maps.js';
 import { MapBuilder, DRAW } from '../js/world/mapbuilder.js';
 import { DEFAULTS } from '../js/core/settings.js';
-import { loadProps } from '../js/world/props3d.js';
+import { loadProps, propMesh } from '../js/world/props3d.js';
 import { Rng } from '../js/core/math.js';
 
 const errors = [];
@@ -330,6 +330,179 @@ M.sight = (n = 260, top = 10) => {
 /** Most triangles and draw calls the camera ever has in front of it, from a sample of standing points. */
 M.cost = (n = 60) => { const r = new Rng(3); let t = 0, c = 0, w = ''; for (let i = 0; i < n; i++) { const p = M.nav.randomPoint(r, {}); M.eye(p.x, p.y + EYE, p.z, r.range(0, 6.28), 0); M.draw(1); if (R.stats.tris > t) { t = R.stats.tris; w = at3(p.x, p.y, p.z); } c = Math.max(c, R.stats.calls); } return { tris: t, calls: c, at: w }; };
 M.deep = (id) => { M.load(id); const q = M.reach(); return { id, reach: q, coplanar: M.coplanar(), props: M.props(), sight: M.sight(), cost: M.cost() }; };
+
+// ---------------------------------------------------------------------------- holes and colliders
+//
+//   M.holes(id)    rays from every place one can stand: the inside of a wall seen (a hole), a way out of the world,
+//                  things seen that stop no bullet, colliders nobody can see
+//   M.solidity()   every drawn object of some size and how much of its surface stops bullets and bodies
+//   M.lens()       the real Player camera pressed into every wall and corner: does the near plane cut anything?
+//   M.solidAll()   all of it on all maps, short
+
+/** Whoever draws or adds a collider is noted: outermost builder call = one object. */
+const made = { objs: [], cur: null, raw: null, box: [] };
+{
+  const P = MapBuilder.prototype, add = World.prototype.addBox, skip = new Set(['constructor', 'at', 'fine', 'far', 'face', 'nid', 'kin', 'tint', 'claim', 'finish', 'keep', 'env', 'indoor', 'spawns', 'duel', 'pois', 'shaft', 'lamp']);
+  /** Line of the map file that asked for it. */
+  const where = () => { const l = new Error().stack.split('\n').filter((s) => /\/world\/map/.test(s)), q = l.find((s) => !/mapbuilder|DrabBuilder/.test(s)) || l[0] || '', m = /([\w-]+\.js)(?:\?[^:]*)?:(\d+):(\d+)/.exec(q); return m ? `${m[1]}:${m[2]}:${m[3]}` : ''; };
+  const fresh = () => { made.objs = []; made.box = []; made.cur = null; };
+  for (const k of Object.getOwnPropertyNames(P)) {
+    if (k[0] === '_' || skip.has(k)) continue; const f = P[k];
+    P[k] = function (...a) {
+      if (made.cur) return f.apply(this, a);
+      const o = made.cur = { name: k === 'put' || k === 'model' ? a[0] : k, far: this.distant, i: made.objs.length, by: where() }; made.objs.push(o);
+      try { return f.apply(this, a); } finally { made.cur = null; }
+    };
+  }
+  const ch = P._chunk, fan = P._fan, mesh = P._mesh, fin = P.finish; let last = null;
+  P._chunk = function (x, z) { return (last = ch.call(this, x, z)); };
+  const note = (f) => function (...a) { last = null; const r = f.apply(this, a); if (last) { const o = last.own || (last.own = []); const w = made.cur || { name: 'drawing', by: where() }; while (o.length < last.idx.length / 3) o.push(w); } return r; };
+  P._fan = note(fan); P._mesh = note(mesh);
+  P.finish = function (...a) { this._closeEnds(); made.raw = [...this.chunks.entries()].map(([k, c]) => ({ key: k, pos: Float32Array.from(c.pos), nor: Float32Array.from(c.nor), idx: Uint32Array.from(c.idx), own: c.own || [] })); return fin.apply(this, a); };
+  World.prototype.addBox = function (...a) { if (!this.count) fresh(); const i = add.apply(this, a); made.box[i] = made.cur; return i; };
+}
+
+/** Bounding volume tree over all drawn triangles except the far scenery. Rays meet both sides; s < 0: the back of a face. */
+class Tris {
+  constructor(raw) {
+    let n = 0; for (const c of raw) if (c.key !== 'far') n += c.idx.length / 3;
+    const V = this.V = new Float32Array(n * 9), N = this.N = new Float32Array(n * 3), own = this.own = new Array(n); let t = 0;
+    for (const c of raw) if (c.key !== 'far') for (let i = 0; i < c.idx.length; i += 3, t++) {
+      for (let e = 0; e < 3; e++) for (let k = 0; k < 3; k++) V[t * 9 + e * 3 + k] = c.pos[c.idx[i + e] * 3 + k];
+      const o = t * 9, ax = V[o + 3] - V[o], ay = V[o + 4] - V[o + 1], az = V[o + 5] - V[o + 2], bx = V[o + 6] - V[o], by = V[o + 7] - V[o + 1], bz = V[o + 8] - V[o + 2];
+      N[t * 3] = ay * bz - az * by; N[t * 3 + 1] = az * bx - ax * bz; N[t * 3 + 2] = ax * by - ay * bx; own[t] = c.own[i / 3];
+    }
+    this.n = n; const id = this.id = new Uint32Array(n), C = new Float32Array(n * 3); for (let i = 0; i < n; i++) { id[i] = i; for (let k = 0; k < 3; k++) C[i * 3 + k] = (V[i * 9 + k] + V[i * 9 + 3 + k] + V[i * 9 + 6 + k]) / 3; }
+    const box = [], kid = []; this.box = box; this.kid = kid;
+    const make = (a, b) => {
+      const at = kid.length / 2; kid.push(0, 0); const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9], cl = [1e9, 1e9, 1e9], ch = [-1e9, -1e9, -1e9];
+      for (let i = a; i < b; i++) for (let k = 0; k < 3; k++) { const q = id[i]; for (let e = 0; e < 3; e++) { const v = V[q * 9 + e * 3 + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; } const v = C[q * 3 + k]; if (v < cl[k]) cl[k] = v; if (v > ch[k]) ch[k] = v; }
+      box.push(...lo, ...hi);
+      if (b - a <= 6) { kid[at * 2] = -(a + 1); kid[at * 2 + 1] = b - a; return at; }
+      let k = 0; for (let e = 1; e < 3; e++) if (ch[e] - cl[e] > ch[k] - cl[k]) k = e;
+      const s = id.subarray(a, b).slice().sort((p, q) => C[p * 3 + k] - C[q * 3 + k]); id.set(s, a); const m = (a + b) >> 1;
+      const l = make(a, m), r = make(m, b); kid[at * 2] = l; kid[at * 2 + 1] = r; return at;
+    };
+    make(0, n); this.box = Float32Array.from(box); this.kid = Int32Array.from(kid); this.st = new Int32Array(96);
+  }
+  /** -> { t, s, tri } of the nearest triangle, or null. */
+  ray(ox, oy, oz, dx, dy, dz, max, out = {}) {
+    const { V, N, box: B, kid: K, id, st } = this, ix = 1 / (dx || 1e-12), iy = 1 / (dy || 1e-12), iz = 1 / (dz || 1e-12); let sp = 0, best = max, hit = -1; st[sp++] = 0;
+    while (sp) {
+      const q = st[--sp], b = q * 6; let a0 = (B[b] - ox) * ix, a1 = (B[b + 3] - ox) * ix; if (a0 > a1) { const s = a0; a0 = a1; a1 = s; } let c0 = (B[b + 1] - oy) * iy, c1 = (B[b + 4] - oy) * iy; if (c0 > c1) { const s = c0; c0 = c1; c1 = s; } let e0 = (B[b + 2] - oz) * iz, e1 = (B[b + 5] - oz) * iz; if (e0 > e1) { const s = e0; e0 = e1; e1 = s; }
+      const lo = Math.max(a0, c0, e0, 0), hi = Math.min(a1, c1, e1, best); if (lo > hi + 1e-6) continue;
+      const k = K[q * 2]; if (k >= 0) { st[sp++] = k; st[sp++] = K[q * 2 + 1]; continue; }
+      for (let i = -k - 1, e = i + K[q * 2 + 1]; i < e; i++) {
+        const T = id[i], o = T * 9, ux = V[o + 3] - V[o], uy = V[o + 4] - V[o + 1], uz = V[o + 5] - V[o + 2], vx = V[o + 6] - V[o], vy = V[o + 7] - V[o + 1], vz = V[o + 8] - V[o + 2];
+        const px = dy * vz - dz * vy, py = dz * vx - dx * vz, pz = dx * vy - dy * vx, det = ux * px + uy * py + uz * pz; if (Math.abs(det) < 1e-12) continue;
+        const f = 1 / det, tx = ox - V[o], ty = oy - V[o + 1], tz = oz - V[o + 2], u = (tx * px + ty * py + tz * pz) * f; if (u < -1e-5 || u > 1.00001) continue;
+        const qx = ty * uz - tz * uy, qy = tz * ux - tx * uz, qz = tx * uy - ty * ux, v = (dx * qx + dy * qy + dz * qz) * f; if (v < -1e-5 || u + v > 1.00001) continue;
+        const t = (vx * qx + vy * qy + vz * qz) * f; if (t > 1e-4 && (t < best - 2e-4 || (t < best + 2e-4 && hit >= 0 && dx * N[T * 3] + dy * N[T * 3 + 1] + dz * N[T * 3 + 2] < 0))) { best = Math.min(best, t); hit = T; }
+      }
+    }
+    if (hit < 0) return null; out.t = best; out.tri = hit; out.s = dx * N[hit * 3] + dy * N[hit * 3 + 1] + dz * N[hit * 3 + 2] > 0 ? -1 : 1; return out;
+  }
+}
+const nm = (o) => (o ? o.name : 'drawing');
+/** Groups findings that lie close together, the most frequent first. */
+const heap = (list, r = 0.7) => { const g = []; for (const q of list) { const e = g.find((p) => p.what === q.what && Math.hypot(p.p[0] - q.p[0], p.p[1] - q.p[1], p.p[2] - q.p[2]) < r); if (e) e.n++; else g.push({ ...q, n: 1 }); } return g.sort((a, b) => b.n - a.n); };
+const show = (g, n) => g.slice(0, n).map((q) => `${q.n}x ${q.what} @${at3(...q.p)} from ${at3(...q.eye)} ${q.by || ''}${q.face ? ' face ' + q.face : ''}`);
+M.made = made;
+M.holes = (id, o = {}) => {
+  if (id) { const { m } = M.build(id); M.map = M.gl && !o.keep ? M.map : m; M.data = m; M.nav = new NavGrid(world, m.bounds); M.nav.build(); } else M.data = M.map;
+  const T = M.tris = new Tris(made.raw), r = new Rng(o.seed || 7), g = M.nav, b = M.data.bounds, hit = {}, w = {}, back = [], leak = [], ghost = [], blind = [], n = o.rays || 500000, near = {};
+  const P = []; for (let i = 0; i < g.count; i++) if (g.comp[i] === g.main) P.push(i);
+  let back0 = 0;
+  for (let i = 0; i < n; i++) {
+    const p = P[(i * 7919) % P.length], hgt = [1.62, 1.03, 1.45, 0.5][i & 3], ex = g.px[p] + r.range(-0.2, 0.2), ey = g.py[p] + hgt, ez = g.pz[p] + r.range(-0.2, 0.2);
+    if (!world.canStand(ex, g.py[p] + 0.3, ez, 0.12, hgt)) continue;
+    const a = r.range(0, 6.2832), e = r.range(-1, 1), pt = e * Math.abs(e) * 1.4, c = Math.cos(pt), dx = Math.sin(a) * c, dy = Math.sin(pt), dz = Math.cos(a) * c, eye = [ex, ey, ez];
+    const v = T.ray(ex, ey, ez, dx, dy, dz, 90, hit), q = (t) => [ex + dx * t, ey + dy * t, ez + dz * t];
+    const k = world.raycast(ex, ey, ez, dx, dy, dz, 90, w, 'bullets') ? w.t : 90;
+    if (!v) { if (k < 90 && w.mat !== 'glass') { const z = q(k); if (z[0] > b.min[0] && z[0] < b.max[0] && z[2] > b.min[2] && z[2] < b.max[2]) leak.push({ what: 'nothing drawn, collider ' + nm(made.box[w.box]), p: z, eye }); } else if (dy < -0.02) leak.push({ what: 'out of the world', p: q(5), eye }); continue; }
+    if (v.s < 0) {
+      // Backs are not drawn: what does one see instead? Something just behind (two sheets of a window frame) is no hole.
+      const t0 = v.t, tri = v.tri; let t = t0, see = null; for (let j = 0; j < 12 && t - t0 < (o.thin || 0.06); j++) { const z = q(t + 1e-3); see = T.ray(z[0], z[1], z[2], dx, dy, dz, 90, hit); if (!see) break; t += see.t + 1e-3; if (see.s > 0) break; }
+      if (see && see.s > 0 && t - t0 < (o.thin || 0.06)) continue;
+      // A sheet that lies on its wall shows its back only in the few millimetres between the two.
+      const z = q(t0); let on = false; if (k > t0 - 0.03) for (let j = 0; j < world.count && !on; j++) { const b6 = j * 6, W = world.box; on = world.flags[j] === 7 && z[0] > W[b6] - 0.025 && z[0] < W[b6 + 3] + 0.025 && z[1] > W[b6 + 1] - 0.025 && z[1] < W[b6 + 4] + 0.025 && z[2] > W[b6 + 2] - 0.025 && z[2] < W[b6 + 5] + 0.025; }
+      if (on) continue;
+      back0++; const far = see ? t - t0 : 99, V = T.V, a9 = tri * 9; back.push({ what: 'back of ' + nm(T.own[tri]), by: T.own[tri].by, p: z, eye, far, face: [0, 3, 6].map((e) => at3(V[a9 + e], V[a9 + e + 1], V[a9 + e + 2])).join(' ') }); continue;
+    }
+    if (k > v.t + 0.12) { const z = q(v.t), own = T.own[v.tri]; if (o.skip && o.skip.includes(own.name)) continue; if (z[0] > b.min[0] - 0.5 && z[0] < b.max[0] + 0.5 && z[2] > b.min[2] - 0.5 && z[2] < b.max[2] + 0.5) ghost.push({ what: nm(own), by: own.by, p: z, eye }); } else if (k < v.t - 0.12 && w.mat !== 'glass') blind.push({ what: nm(made.box[w.box]), by: made.box[w.box] && made.box[w.box].by, p: q(k), eye });
+  }
+  const B = heap(back), L = heap(leak), H = heap(ghost, 1.2), D = heap(blind, 1.2), S = o.show || 14;
+  return { id: M.data.id, places: P.length, rays: n, tris: T.n, holes: { rays: back0, spots: B.length, list: show(B, S) }, leaks: { rays: leak.length, spots: L.length, list: show(L, S) }, ghosts: { rays: ghost.length, spots: H.length, list: show(H, S) }, invisible: { rays: blind.length, spots: D.length, list: show(D, S) } };
+};
+
+/** Needs M.holes() before it. One line per kind of object whose surface is not solid enough. */
+M.solidity = (o = {}) => {
+  const T = M.tris, r = new Rng(3), W = world, B = W.box, cell = new Map(), key = (x, z) => Math.floor(x) * 4096 + Math.floor(z);
+  for (let i = 0; i < W.count; i++) for (let x = Math.floor(B[i * 6] - 0.1); x <= Math.floor(B[i * 6 + 3] + 0.1); x++) for (let z = Math.floor(B[i * 6 + 2] - 0.1); z <= Math.floor(B[i * 6 + 5] + 0.1); z++) { const k = x * 4096 + z, l = cell.get(k); if (l) l.push(i); else cell.set(k, [i]); }
+  const inside = (p, f, e) => { for (const i of cell.get(key(p[0], p[2])) || []) if (W.flags[i] & f && p[0] > B[i * 6] - e && p[0] < B[i * 6 + 3] + e && p[1] > B[i * 6 + 1] - e && p[1] < B[i * 6 + 4] + e && p[2] > B[i * 6 + 2] - e && p[2] < B[i * 6 + 5] + e) return true; return false; };
+  const by = new Map(); for (let t = 0; t < T.n; t++) { const w = T.own[t]; if (!w || w.name === 'drawing') continue; let e = by.get(w); if (!e) by.set(w, (e = { t: [], lo: [1e9, 1e9, 1e9], hi: [-1e9, -1e9, -1e9] })); e.t.push(t); for (let k = 0; k < 9; k++) { const v = T.V[t * 9 + k]; if (v < e.lo[k % 3]) e.lo[k % 3] = v; if (v > e.hi[k % 3]) e.hi[k % 3] = v; } }
+  const sum = new Map(), each = []; let n = 0, bad = 0; const loose = new Set(o.loose || ['litter', 'puddle', 'rubble', 'tufts', 'tuft', 'wires', 'slabs', 'rug', 'cloth', 'washing', 'crack', 'bricks', 'scar', 'poster', 'sign', 'doodle', 'leaves']);
+  for (const [w, e] of by) {
+    const s = [0, 1, 2].map((k) => e.hi[k] - e.lo[k]).sort((a, b) => b - a), foot = W.floorBelow((e.lo[0] + e.hi[0]) / 2, e.lo[1] + 0.3, (e.lo[2] + e.hi[2]) / 2, 9), up = e.lo[1] - foot;
+    if (s[0] < 0.25 || s[1] < 0.12 || s[2] < 0.03 || (up > 2 && up < 8) || loose.has(w.name)) continue;
+    n++; const area = e.t.map((t) => Math.hypot(T.N[t * 3], T.N[t * 3 + 1], T.N[t * 3 + 2])), all = area.reduce((a, b) => a + b, 0); let bl = 0, wk = 0, sk = 0, m = 0, low = 0;
+    for (let i = 0; i < 80; i++) { let q = r.next() * all, j = 0; while (j < area.length - 1 && (q -= area[j]) > 0) j++; let u = r.next(), v = r.next(); if (u + v > 1) { u = 1 - u; v = 1 - v; } const t = e.t[j] * 9, V = T.V, p = [0, 1, 2].map((k) => V[t + k] + (V[t + 3 + k] - V[t + k]) * u + (V[t + 6 + k] - V[t + k]) * v); m++; if (inside(p, 2, 0.05)) bl++; if (p[1] < foot + 1.8) { low++; if (inside(p, 1, 0.06)) wk++; } }
+    bl /= m; { const c = [(e.lo[0] + e.hi[0]) / 2, (e.lo[2] + e.hi[2]) / 2], g = M.nav.nearest(c[0], foot, c[1]); if (!g || foot - g.y > 0.3 || up > 1.75) low = 0; } wk = low ? wk / low : 1; const k = w.name, g = sum.get(k) || { n: 0, b: 1, w: 1, bm: 0, wm: 0, size: '', at: '', atw: '' }; g.n++; g.bm += bl; g.wm += wk; if (bl < g.b || !g.size) { g.b = bl; g.size = s.map(f2).join('x'); g.at = at3((e.lo[0] + e.hi[0]) / 2, e.lo[1], (e.lo[2] + e.hi[2]) / 2); } if (wk < g.w) { g.w = wk; g.atw = at3((e.lo[0] + e.hi[0]) / 2, e.lo[1], (e.lo[2] + e.hi[2]) / 2); } sum.set(k, g); if (bl < 0.6 || wk < 0.5) { bad++; each.push(`${k} b${f2(bl)} w${f2(wk)} ${at3(...e.lo)}..${at3(...e.hi)} up ${f2(up)} ${w.by}`); }
+  }
+  return { objects: n, bad, each: o.each ? each.filter((q) => o.each === true || o.each.test(q)) : undefined, kinds: [...sum].filter(([, g]) => g.b < (o.min || 0.75) || g.w < 0.6).sort((a, b) => a[1].b - b[1].b).map(([k, g]) => `${k} x${g.n} bullets ${f2(g.bm / g.n)} worst ${f2(g.b)} @${g.at} size ${g.size} | bodies ${f2(g.wm / g.n)} worst ${f2(g.w)} ${g.w < 0.6 ? '@' + g.atw : ''}`) };
+};
+
+/**
+ * The camera of the real Player against every wall of the loaded world: from standing places near something it walks, leans and
+ * turns into the corner at full speed, standing and crouched. Counts frames in which a corner of the near plane has
+ * something drawn, or a collider, between itself and the eye, and frames with the eye inside a wall.
+ * o: { n places, hz, fov, aspect }
+ */
+M.lens = async (id, o = {}) => {
+  if (id || !M.tris) M.holes(id, { rays: 1 });
+  const { Player } = await import('../js/game/player.js'), { Actor } = await import('../js/game/actor.js').catch(() => ({})), T = M.tris, r = new Rng(o.seed || 5), g = M.nav, dt = 1 / (o.hz || 60), hit = {}, bad = [];
+  const none = () => {}, vm = new Proxy({ camKick: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 }, phase: 0, visible: true }, { get: (t, k) => (k in t ? t[k] : none), set: (t, k, v) => { t[k] = v; return true; } });
+  const st = { ...settings, fov: o.fov || settings.fov, shake: 1, freeAim: 1 }, pl = new Player({ settings: st, input: { down: () => false, code: () => false, pressed: () => false, codePressed: () => false, keys: new Set() }, renderer: R, viewmodel: vm, world, audio: vm });
+  const a = new Actor(1, 'local', { name: 't', color: 0, team: 0, loadout: JSON.parse(JSON.stringify(settings.loadout || DEFAULTS.loadout)) }, world, new Proxy({}, { get: () => none })); pl.attach(a);
+  const P = []; for (let i = 0; i < g.count; i++) if (g.comp[i] === g.main && !world.canStand(g.px[i], g.py[i] + 0.43, g.pz[i], 0.75, 1.2)) P.push(i);
+  const cam = new THREE.PerspectiveCamera(60, o.aspect || 16 / 9, 0.05, 100), v = new THREE.Vector3(), n = o.n || 400; let frames = 0, worst = 1;
+  for (let i = 0; i < n; i++) {
+    const p = P[(i * 7919) % P.length], yaw = (i & 3) * 1.5708 + (i & 4 ? r.range(-0.8, 0.8) : 0), low = (i >> 3) & 1; a.spawn(g.px[p], g.py[p], g.pz[p], yaw); pl.onSpawn(); pl.aimYaw = yaw; a.frozen = false; a.alive = true;
+    let lean = 0, mx = 0, mz = 1, turn = 0;
+    for (let f = 0; f < (o.frames || 120); f++) {
+      if (f % 30 === 0) { lean = [0, 1, -1, 1, -1][r.int(0, 4)]; mx = r.int(-1, 1); mz = r.int(-1, 1); turn = r.next() < 0.5 ? r.range(-5, 5) : 0; }
+      const c = a.cmd; c.mx = mx; c.mz = mz; c.lean = lean; c.crouch = !!low; c.sprint = false; c.jump = f === 60 && !low; pl._lead(-turn * dt, 0); pl.aimYaw += turn * dt; pl.aimPitch = Math.sin(f * 0.05) * 0.9; c.yaw = pl.aimYaw; c.pitch = pl.aimPitch;
+      a.step ? a.step(dt) : a.update(dt); pl.update(dt); pl.applyCamera(cam); frames++;
+      const E = pl.out; let cut = '';
+      for (const [sx, sy] of [[0, 0], [-1, -1], [1, -1], [-1, 1], [1, 1], [0, 1], [0, -1], [1, 0], [-1, 0]]) {
+        v.set(sx, sy, -1).applyMatrix4(cam.projectionMatrixInverse).applyMatrix4(cam.matrixWorld); const dx = v.x - E.x, dy = v.y - E.y, dz = v.z - E.z, d = Math.hypot(dx, dy, dz), h = T.ray(E.x, E.y, E.z, dx / d, dy / d, dz / d, 0.4, hit);
+        if (h) { worst = Math.min(worst, h.t - d); if (h.t < d) cut = nm(T.own[h.tri]) + ' ' + ((T.own[h.tri] || {}).by || ''); }
+      }
+      const W = world.box; for (let k = 0; k < world.count && !cut; k++) { const q = k * 6; if (world.flags[k] === 7 && E.x > W[q] && E.x < W[q + 3] && E.y > W[q + 1] && E.y < W[q + 4] && E.z > W[q + 2] && E.z < W[q + 5]) cut = 'eye inside ' + nm(made.box[k]); }
+      if (cut) bad.push({ what: cut, p: [E.x, E.y, E.z], eye: [a.body.x, a.body.y, a.body.z] });
+    }
+  }
+  return { id: M.data.id, places: n, frames, cuts: bad.length, nearest: f2(worst), list: show(heap(bad), 12) };
+};
+/** Floor (storey heights ys) that can only be reached through something narrower than w: a flood of a wide body from every spawn. */
+M.narrow = (ys, w = 0.9, step = 0.1) => {
+  const b = M.data.bounds, g = M.nav, nx = Math.ceil((b.max[0] - b.min[0]) / step), nz = Math.ceil((b.max[2] - b.min[2]) / step), out = {}, S = M.data.spawns, all = [...S.a, ...S.b, ...S.ffa, ...S.duel.flat()];
+  for (const y of ys) {
+    const ok = new Uint8Array(nx * nz), seen2 = new Uint8Array(nx * nz), q = [], X = (i) => b.min[0] + (i + 0.5) * step, Z = (k) => b.min[2] + (k + 0.5) * step;
+    for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) ok[k * nx + i] = world.canStand(X(i), y + 0.13, Z(k), w / 2, 1.6) && Math.abs(world.floorBelow(X(i), y + 0.1, Z(k), 0.4) - y) < 0.1 ? 1 : 0;
+    let best = null; for (const s of all) if (Math.abs(s.y - y) < 0.3) { let near = -1, d = 1.5; const si = Math.floor((s.x - b.min[0]) / step), sk = Math.floor((s.z - b.min[2]) / step); for (let e = -12; e <= 12; e++) for (let f = -12; f <= 12; f++) { const c = (sk + e) * nx + si + f; if (ok[c] && Math.hypot(e, f) * step < d) { d = Math.hypot(e, f) * step; near = c; } } if (near < 0 || seen2[near]) continue; const st = [near]; seen2[near] = 1; let n = 0; while (st.length) { const c = st.pop(); n++; for (const o of [1, -1, nx, -nx]) if (ok[c + o] && !seen2[c + o]) { seen2[c + o] = 1; st.push(c + o); } } q.push({ from: at3(s.x, s.y, s.z), m2: f2(n * step * step) }); best = q; }
+    const far = []; for (let i = 0; i < g.count; i++) if (g.comp[i] === g.main && Math.abs(g.py[i] - y) < 0.1) { let hit = false; const si = Math.floor((g.px[i] - b.min[0]) / step), sk = Math.floor((g.pz[i] - b.min[2]) / step), R = Math.ceil((w / 2 + 0.35) / step); for (let e = -R; e <= R && !hit; e++) for (let f = -R; f <= R && !hit; f++) hit = !!seen2[(sk + e) * nx + si + f]; if (!hit) far.push({ what: 'cut off', p: [g.px[i], g.py[i], g.pz[i]] }); }
+    out[y] = { areas: q, cut: heap(far, 1.5).slice(0, 12).map((e) => `${e.n}@${at3(...e.p)}`) };
+  }
+  return out;
+};
+/** Every map built with and without the sculpted meshes must have exactly the same colliders. */
+M.twins = () => MAPS.map((m) => {
+  const take = (off) => { propMesh.off = off; M.build(m.id); propMesh.off = false; return [world.count, ...world.box.slice(0, world.count * 6), ...world.flags.slice(0, world.count), ...world.mat.slice(0, world.count)]; }, a = take(false), b = take(true);
+  return m.id + (a.length === b.length && a.every((v, i) => v === b[i]) ? ' same' : ' DIFFERENT');
+});
+/** Short verdict on every map. */
+M.solidAll = async (rays = 300000) => { const r = []; for (const m of MAPS) { const h = M.holes(m.id, { rays }), s = M.solidity(), l = await M.lens(null, { n: 200 }); r.push({ id: m.id, holes: h.holes.rays, ghosts: h.ghosts.rays, invisible: h.invisible.rays, notSolid: s.bad + '/' + s.objects, lens: l.cuts + '/' + l.frames }); } return r; };
 
 /**
  * Pictures without a hand on the console, e.g. for a headless browser:

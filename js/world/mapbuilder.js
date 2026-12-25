@@ -9,6 +9,8 @@
 //   hull()          stops bodies only (furniture you cannot stand inside, railings)
 //   { walk: false } stops bullets and sight only (the real parts inside a hull)
 //   cloth           stops sight only
+// Nothing drawn is a ghost: vis, beam, tube and prism add colliders for bullets by themselves (_auto), so a prop only has
+// to say where bodies stop. Left alone are thin sheets, wires and whatever is smaller than a hand.
 //
 // Frames: at(x, y, z, degrees, fn) runs fn in a local frame. Props are written once, front towards +z.
 // Walls and floors need quarter turns; props may stand at any angle.
@@ -16,9 +18,9 @@
 // Units are metres. b.y is the floor of the current storey and b.h its wall height.
 //
 // Sculpted props:  b.model(id, x, z, deg, { core, y, k, dim }) draws a mesh from props3d.js. Its front looks towards
-//   -z at 0 degrees (put() props look towards +z). With core: 'propName' the colliders always come from that
-//   ordinary prop, which is also the picture when the mesh is missing: the only form that may stand in the way of
-//   players, because everybody then has the same colliders. Without core it is decoration plus PROPS[id].solids.
+//   -z at 0 degrees (put() props look towards +z). core: 'propName' names the
+//   ordinary prop's place: that prop is the picture when the mesh is missing. The colliders come from PROPS[id] in
+//   props3d.js in any case, so they are the same on every machine.
 // Wear and small things on walls, F = b.face(...), (u, v) in face units, give the face the id of its wall:
 //   DRAW.damp(b, F, u, v, ru, rv)       tide-marked wet patch         DRAW.runs(b, F, u, v, w, len)   rust or water runs below v
 //   DRAW.peel(b, F, u, v, w, h)         paint coming off in flakes    DRAW.mould(b, F, u, v, r)       specks, best in corners
@@ -183,12 +185,13 @@ export class MapBuilder {
     this.chunks = new Map();
     this.panes = { pos: [], nor: [], col: [], idx: [] };
     this.shafts = [];                                        // sunlight falling in, see beam()
+    this.open = []; this.sheets = []; this.flats = []; this.rims = [];                        // wall ends left out by the maps, and the painted sides of walls
     this.taken = new Map();                                  // patches of wall and floor that carry a drawing
     this.distant = this.tiny = this.mute = false;            // mute: colliders only, nothing is drawn
     this.y = 0; this.h = 3;
     this.T = { x: 0, y: 0, z: 0, c: 1, s: 0, local: false };
     this._n = 0;
-    this.deco = false;
+    this.deco = false; this.inProp = 0;
     this.tris = 0;
     this.data = {
       bounds: { min: [0, 0, 0], max: [0, 0, 0] }, spawns: { a: [], b: [], ffa: [], duel: [] }, pois: [], indoor: [], lamps: [], wet: [], shards: [],
@@ -222,20 +225,24 @@ export class MapBuilder {
   put(name, x, z, deg = 0, o = {}) {
     const p = PROPS[name];
     if (!p) throw new Error('MapBuilder: unknown prop ' + name);
-    const was = this.deco;
-    this.deco = was || !!o.deco;                 // o.deco: just for show, no colliders (any angle)
+    this.inProp++;
     this.at(x, (this.T.local ? 0 : this.y) + (o.y || 0), z, deg, () => p(this, o));
-    this.deco = was;
+    this.inProp--;
     return this;
   }
-  /** Sculpted prop, see the top of the file. o: { core, y, k scale, dim (darker < 1), solid: false, plus whatever core takes } */
+  /**
+   * Sculpted prop, see the top of the file. o: { core, y, k scale, dim (darker < 1), plus whatever core takes }
+   * The colliders always come from the static table PROPS[id], never from the mesh or its stand-in: a machine that could
+   * not load the file has the same world as everybody else. Without the mesh the core prop is drawn, or plain boxes.
+   */
   model(id, x, z, deg = 0, o = {}) {
-    const m = propMesh(id);
-    if (o.core) { const was = this.mute; this.mute = was || !!m; this.put(o.core, x, z, deg + 180, o); this.mute = was; }
-    if (!m) return this;
+    const m = propMesh(id), P = SCULPTED[id], k = o.k || 1;
+    if (o.core) { const was = this.mute, d = this.deco; this.mute = was || !!m; this.deco = true; this.put(o.core, x, z, deg + 180, o); this.mute = was; this.deco = d; }
     this.at(x, (this.T.local ? 0 : this.y) + (o.y || 0), z, deg, () => {
-      this._mesh(m, o.k || 1, o.dim || 1);
-      if (!o.core && o.solid !== false) for (const s of (SCULPTED[id] && SCULPTED[id].solids) || []) this._solid(s[0], s[1], s[2], s[3], s[4], s[5], s[6] || 'metal');
+      if (m) this._mesh(m, k, o.dim || 1); else if (!o.core && P) for (const s of P.solids) this._visBox(s[0] * k, s[1] * k, s[2] * k, s[3] * k, s[4] * k, s[5] * k, C.ash, this.nid(), {});
+      if (!P) return;
+      for (const s of P.solids) { const w = [s[3] - s[0], s[4] - s[1], s[5] - s[2]].sort((a, b) => b - a); this._solid(s[0] * k, s[1] * k, s[2] * k, s[3] * k, s[4] * k, s[5] * k, s[6] || 'metal', { walk: false, sight: w[1] >= 0.25 }); }
+      for (const s of P.body) this.hull(s[0] * k, s[1] * k, s[2] * k, s[3] * k, s[4] * k, s[5] * k, 'metal');
     });
     return this;
   }
@@ -272,6 +279,18 @@ export class MapBuilder {
     const a = F.at(u0, v0, 0), b = F.at(u1, v1, 0), W = (p) => [T.x + p[0] * T.c + p[2] * T.s, T.y + p[1], T.z - p[0] * T.s + p[2] * T.c], A = W(a), B = W(b);
     const n = [F.n[0] * T.c + F.n[2] * T.s, F.n[1], -F.n[0] * T.s + F.n[2] * T.c], k = Math.abs(n[0]) > 0.5 ? 0 : Math.abs(n[1]) > 0.5 ? 1 : 2, i = (k + 1) % 3, j = (k + 2) % 3;
     return this._claim(k, Math.sign(n[k]), A[k], Math.min(A[i], B[i]) - pad, Math.min(A[j], B[j]) - pad, Math.max(A[i], B[i]) + pad, Math.max(A[j], B[j]) + pad, force);
+  }
+  /** Is there something solid behind every part of this patch? Stains must not hang in a doorway. */
+  backed(F, u0, v0, u1, v1) {
+    if (this.deco) return true;
+    const T = this.T, W = this.world, B = W.box;
+    for (let i = 0; i < 5; i++) for (let k = 0; k < 3; k++) {
+      const u = u0 + (u1 - u0) * (0.06 + i * 0.22), v = v0 + (v1 - v0) * (0.06 + k * 0.44), p = [0, 1, 2].map((e) => F.o[e] + F.u[e] * u + F.v[e] * v - F.n[e] * 0.02);
+      const x = T.x + p[0] * T.c + p[2] * T.s, y = T.y + p[1], z = T.z - p[0] * T.s + p[2] * T.c;
+      let hit = false; for (let q = W.count - 1; q >= 0 && !hit; q--) { const o = q * 6; hit = (W.flags[q] & 2) !== 0 && x > B[o] - 0.01 && x < B[o + 3] + 0.01 && y > B[o + 1] - 0.01 && y < B[o + 4] + 0.01 && z > B[o + 2] - 0.01 && z < B[o + 5] + 0.01; }
+      if (!hit) return false;
+    }
+    return true;
   }
   _claim(k, s, d, a0, b0, a1, b1, force) {
     const at = Math.round(d / 0.05);
@@ -344,12 +363,60 @@ export class MapBuilder {
     // Outline of the turned rectangle, cut into slices along world x.
     const P = [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]].map(([a, c]) => [cx + a * T.c + c * T.s, cz - a * T.s + c * T.c]);
     let l = Infinity, r = -Infinity; for (const p of P) { l = Math.min(l, p[0]); r = Math.max(r, p[0]); }
-    const n = clamp(Math.ceil((r - l) / 0.12), 2, 8);
+    const n = clamp(Math.ceil((r - l) / 0.12), 2, 16);
     for (let i = 0; i < n; i++) {
-      const a = l + ((r - l) * i) / n, b = l + ((r - l) * (i + 1)) / n, m = (a + b) / 2; let p = Infinity, q = -Infinity;
-      for (let k = 0; k < 4; k++) { const A = P[k], B = P[(k + 1) & 3]; if ((A[0] - m) * (B[0] - m) < 0) { const z = A[1] + ((B[1] - A[1]) * (m - A[0])) / (B[0] - A[0]); p = Math.min(p, z); q = Math.max(q, z); } }
+      const a = l + ((r - l) * i) / n, b = l + ((r - l) * (i + 1)) / n; let p = Infinity, q = -Infinity;
+      for (let k = 0; k < 4; k++) {        // reach of the outline along z anywhere in the slice: thin boards leave no gaps
+        const A = P[k], B = P[(k + 1) & 3]; if (A[0] >= a && A[0] <= b) { p = Math.min(p, A[1]); q = Math.max(q, A[1]); }
+        for (const m of [a, b]) if ((A[0] - m) * (B[0] - m) < 0) { const z = A[1] + ((B[1] - A[1]) * (m - A[0])) / (B[0] - A[0]); p = Math.min(p, z); q = Math.max(q, z); }
+      }
       if (q > p) this.world.addBox(a, lo, p, b, hi, q, mat, { walk: false, bullets: f.bullets !== false, sight });
     }
+  }
+  /**
+   * What is drawn as "decoration" and is big enough to be hit stops bullets too: every vis, beam, tube and prism comes
+   * through here. Bodies are not concerned (they have the hulls), eyes only when it is as wide as a head. Parts that lie
+   * inside a collider of the same thing are left alone.
+   */
+  _auto(x0, y0, z0, x1, y1, z1, c, thin = 0.05) {
+    if (this.deco) return;
+    const d = [Math.abs(x1 - x0), Math.abs(y1 - y0), Math.abs(z1 - z0)].sort((a, b) => b - a);
+    if (d[0] < 0.25 || d[1] < thin || d[2] < 0.012) return;
+    const T = this.T, W = this.world, B = W.box, n = W.count, from = Math.max(0, n - 300);
+    let free = false;
+    for (let k = 0; k < 9 && !free; k++) {
+      const q = k === 8 ? [0.5, 0.5, 0.5] : [k & 1 ? 0.9 : 0.1, k & 2 ? 0.9 : 0.1, k & 4 ? 0.9 : 0.1], lx = x0 + (x1 - x0) * q[0], lz = z0 + (z1 - z0) * q[2];
+      const x = T.x + lx * T.c + lz * T.s, y = T.y + y0 + (y1 - y0) * q[1], z = T.z - lx * T.s + lz * T.c;
+      free = true;
+      for (let i = n - 1; i >= from; i--) { const o = i * 6; if (W.flags[i] & 2 && x > B[o] - 0.02 && x < B[o + 3] + 0.02 && y > B[o + 1] - 0.02 && y < B[o + 4] + 0.02 && z > B[o + 2] - 0.02 && z < B[o + 5] + 0.02) { free = false; break; } }
+    }
+    if (!free) return;
+    const grey = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) < 0.085;
+    this._solid(x0, y0, z0, x1, y1, z1, grey ? 'metal' : 'wood', { walk: false, sight: d[1] >= 0.3 });
+  }
+  /**
+   * The same for a bar from a to b: a slanting one gets a chain of small boxes. ext = how far its corners reach from the
+   * middle line along x, y, z; w, h = its thickness both ways. An upright post from the floor stops bodies as well.
+   */
+  _bar(ax, ay, az, bx, by, bz, ext, w, h, c) {
+    const L = Math.hypot(bx - ax, by - ay, bz - az), lo = Math.min(w, h), hi = Math.max(w, h), min = this.inProp ? 0.018 : 0.028;
+    if (this.deco || L < 0.25 || (hi < (L < 0.5 ? 0.05 : min)) || lo < 0.012) return;
+    const D = [Math.abs(bx - ax), Math.abs(by - ay), Math.abs(bz - az)], d = [...D].sort((p, q) => q - p), n = clamp(Math.ceil(d[1] / Math.max(0.1, lo * 0.6)), 1, 14), grey = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) < 0.085;
+    const g = ext.map((v, k) => (D[k] > L * 0.9999 ? 0 : v * 0.96)), post = !this.inProp && D[1] > L * 0.99 && L > 0.6 && lo > 0.045 && Math.min(ay, by) < 1;
+    for (let i = 0; i < n; i++) {
+      const s = i / n, t = (i + 1) / n, X = [ax + (bx - ax) * s, ax + (bx - ax) * t], Y = [ay + (by - ay) * s, ay + (by - ay) * t], Z = [az + (bz - az) * s, az + (bz - az) * t];
+      const q = [Math.min(...X) - g[0], Math.min(...Y) - g[1], Math.min(...Z) - g[2], Math.max(...X) + g[0], Math.max(...Y) + g[1], Math.max(...Z) + g[2]];
+      if (post) this._solid(...q, grey ? 'metal' : 'wood', { sight: lo > 0.3 }); else if (n === 1) this._auto(...q, c, 0.018); else this._solid(...q, grey ? 'metal' : 'wood', { walk: false, sight: lo > 0.3 });
+    }
+  }
+  /** Thick round things along an axis of the frame: three boxes that follow the circle. False when it is not one. */
+  _round(ax, ay, az, bx, by, bz, r, c) {
+    const D = [Math.abs(bx - ax), Math.abs(by - ay), Math.abs(bz - az)], L = Math.hypot(...D), k = D.indexOf(Math.max(...D));
+    if (r < 0.12 || D[k] < L * 0.85 || L < 0.012) return false;
+    if (this.deco) return true;
+    const a = [ax, ay, az], b = [bx, by, bz], i = (k + 1) % 3, j = (k + 2) % 3, grey = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) < 0.085;
+    for (const [p, q] of [[1, 0.4], [0.4, 1], [0.73, 0.73]]) { const lo = [], hi = []; lo[k] = Math.min(a[k], b[k]); hi[k] = Math.max(a[k], b[k]); lo[i] = a[i] - r * p; hi[i] = a[i] + r * p; lo[j] = a[j] - r * q; hi[j] = a[j] + r * q; this._solid(...lo, ...hi, grey ? 'metal' : 'wood', { walk: false, sight: r > 0.2 && L > 0.3 }); }
+    return true;
   }
   /** Collider without a picture; only for things drawn by other calls. */
   col(x0, y0, z0, x1, y1, z1, mat = 'wood', o) { this._solid(x0, y0, z0, x1, y1, z1, mat, o); return this; }
@@ -377,6 +444,7 @@ export class MapBuilder {
     const st = this._style(style), id = o.id || this.nid();
     if (x0 > x1) { const t = x0; x0 = x1; x1 = t; } if (y0 > y1) { const t = y0; y0 = y1; y1 = t; } if (z0 > z1) { const t = z0; z0 = z1; z1 = t; }
     if (o.solid !== false) this._solid(x0, y0, z0, x1, y1, z1, o.mat || st[0], o);
+    else this._auto(x0, y0, z0, x1, y1, z1, o.c || st[1]);
     this._visBox(x0, y0, z0, x1, y1, z1, o.c || st[1], id, o);
     return id;
   }
@@ -392,6 +460,7 @@ export class MapBuilder {
     const ux = -dy * sz, uy = dx * sz - dz * sx, uz = dy * sx;
     const U = [ux, uy, uz], ul = Math.hypot(ux, uy, uz) || 1; U[0] /= ul; U[1] /= ul; U[2] /= ul;
     if (U[1] < 0) { U[0] = -U[0]; U[1] = -U[1]; U[2] = -U[2]; }
+    this._bar(ax, ay, az, bx, by, bz, [Math.abs(sx) * w / 2 + Math.abs(U[0]) * h / 2, Math.abs(U[1]) * h / 2, Math.abs(sz) * w / 2 + Math.abs(U[2]) * h / 2], w, h, col);
     const P = (e, i, k) => [(e ? bx : ax) + sx * w * i + U[0] * h * k, (e ? by : ay) + U[1] * h * k, (e ? bz : az) + sz * w * i + U[2] * h * k];
     const S = [sx, 0, sz], a = 0.5;
     this._fan([P(0, a, -a), P(1, a, -a), P(1, a, a), P(0, a, a)], S, col, id);
@@ -408,6 +477,7 @@ export class MapBuilder {
   /** Round bar between two points; decoration. o: { n sides, r1 end radius, caps, c2 cap colour } */
   tube(ax, ay, az, bx, by, bz, r, c, o = {}) {
     const col = this._style(c)[1], id = o.id || this.nid(), n = o.n || 6, r1 = o.r1 === undefined ? r : o.r1;
+    if (!o.hit) { const R = (r + r1) / 2; if (!this._round(ax, ay, az, bx, by, bz, R, col)) { const e = R > 0.12 ? R * 0.75 : R; this._bar(ax, ay, az, bx, by, bz, [e, e, e], R * 2, R * 2, col); } }
     let dx = bx - ax, dy = by - ay, dz = bz - az; const L = Math.hypot(dx, dy, dz) || 1; dx /= L; dy /= L; dz /= L;
     let e = Math.abs(dy) > 0.9 ? [1, 0, 0] : [0, 1, 0];
     const k = e[0] * dx + e[1] * dy + e[2] * dz;
@@ -441,7 +511,7 @@ export class MapBuilder {
         this._solid(x - R * 0.73, y0, z - R * 0.73, x + R * 0.73, y1, z + R * 0.73, m, o);
       }
     }
-    return this.tube(x, y0, z, x, y1, z, r, o.c || st[1], { n: o.n || 12, r1: o.r1, id: o.id, c2: o.top, caps: o.caps === undefined ? (y0 < 0.03 ? 1 : true) : o.caps });
+    return this.tube(x, y0, z, x, y1, z, r, o.c || st[1], { hit: o.solid !== false, n: o.n || 12, r1: o.r1, id: o.id, c2: o.top, caps: o.caps === undefined ? (y0 < 0.03 ? 1 : true) : o.caps });
   }
 
   /** Lumpy ball (foliage, sacks, cushions); decoration. */
@@ -474,6 +544,10 @@ export class MapBuilder {
   prism(pts, x0, x1, c, o = {}) {
     const col = this._style(c)[1], id = o.id || this.nid(), n = pts.length;
     let cz = 0, cy = 0; for (const p of pts) { cz += p[0] / n; cy += p[1] / n; }
+    { // colliders: slices across z that follow the outline
+      const a = Math.min(...pts.map((p) => p[0])), b = Math.max(...pts.map((p) => p[0])), k = clamp(Math.ceil((b - a) / 0.16), 1, 10);
+      for (let i = 0; i < k; i++) { const m = a + ((b - a) * (i + 0.5)) / k; let lo = Infinity, hi = -Infinity; for (let e = 0; e < n; e++) { const p = pts[e], q = pts[(e + 1) % n]; if ((p[0] - m) * (q[0] - m) < 0) { const y = p[1] + ((q[1] - p[1]) * (m - p[0])) / (q[0] - p[0]); lo = Math.min(lo, y); hi = Math.max(hi, y); } } if (hi > lo) this._auto(x0, lo, a + ((b - a) * i) / k, x1, hi, a + ((b - a) * (i + 1)) / k, col, 0.04); }
+    }
     this._fan(pts.map((p) => [x1, p[1], p[0]]), [1, 0, 0], col, id);
     this._fan(pts.map((p) => [x0, p[1], p[0]]), [-1, 0, 0], col, id);
     for (let i = 0; i < n; i++) {
@@ -550,7 +624,8 @@ export class MapBuilder {
       if (h[1] > z0) this._fan([[h[0], y - t, h[1]], [h[2], y - t, h[1]], [h[2], y, h[1]], [h[0], y, h[1]]], [0, 0, 1], ec, eid);
       if (h[3] < z1) this._fan([[h[0], y - t, h[3]], [h[2], y - t, h[3]], [h[2], y, h[3]], [h[0], y, h[3]]], [0, 0, -1], ec, eid);
     }
-    const e = o.edges || '';
+    const e = o.edges || '', T = this.T;
+    if (!this.mute && !this.deco) for (const [k, d, s, n] of [[1, z0, -1, 'N'], [1, z1, 1, 'S'], [0, x0, -1, 'W'], [0, x1, 1, 'E']]) if (!e.includes(n)) for (const [v0, v1] of rects.filter((r) => Math.abs((k ? r[s > 0 ? 3 : 1] : r[s > 0 ? 2 : 0]) - d) < 1e-6).map((r) => (k ? [r[0], r[2]] : [r[1], r[3]]))) this.rims.push({ T, y0: y - t, y1: y, p: k ? [v0, 0, d] : [d, 0, v0], q: k ? [v1, 0, d] : [d, 0, v1], n: k ? [0, 0, s] : [s, 0, 0], c: ec, id: eid });
     if (e.includes('N')) this._fan([[x0, y - t, z0], [x1, y - t, z0], [x1, y, z0], [x0, y, z0]], [0, 0, -1], ec, eid);
     if (e.includes('S')) this._fan([[x0, y - t, z1], [x1, y - t, z1], [x1, y, z1], [x0, y, z1]], [0, 0, 1], ec, eid);
     if (e.includes('W')) this._fan([[x0, y - t, z0], [x0, y - t, z1], [x0, y, z1], [x0, y, z0]], [-1, 0, 0], ec, eid);
@@ -673,7 +748,7 @@ export class MapBuilder {
         if (from < hi - 1e-6) this._fan([P(a, from, d), P(b, from, d), P(b, hi, d), P(a, hi, d)], N(s ? 1 : -1), S.c, id);
       }
     };
-    const solid = (a, b, lo, hi) => { if (b - a < 1e-6 || hi - lo < 1e-6) return; const p = P(a, lo, -t), q = P(b, hi, t); this._solid(p[0], p[1], p[2], q[0], q[1], q[2], st[0], o.flags); };
+    const solid = (a, b, lo, hi) => { if (b - a < 1e-6 || hi - lo < 1e-6) return; if (!this.mute) { if (lo === y0) this.flats.push({ up: -1, y: lo, p: P(a, 0, -t), q: P(b, 0, t), T: this.T, c: base, id }); if (hi === y1 && !o.cap) this.flats.push({ up: 1, y: hi, p: P(a, 0, -t), q: P(b, 0, t), T: this.T, c: base, id }); } const p = P(a, lo, -t), q = P(b, hi, t); this._solid(p[0], p[1], p[2], q[0], q[1], q[2], st[0], o.flags); };
     const ops = (o.open || []).map((q) => {
       const [kind, a, w, p, r, e] = q;
       if (kind === 'door' || kind === 'arch') return { kind, a, b: a + w, lo: y0, hi: y0 + (p || 2.15), e: e || {} };
@@ -701,10 +776,62 @@ export class MapBuilder {
     }
     if (from < a1 - 1e-6) { solid(from, a1, y0, y1); panel(from, a1, y0, y1); }
     const ends = o.ends === undefined ? '01' : o.ends;
-    if (ends.includes('0')) this._fan([P(a0, y0, -t), P(a0, y0, t), P(a0, y1, t), P(a0, y1, -t)], A(-1), base, id);
-    if (ends.includes('1')) this._fan([P(a1, y0, -t), P(a1, y0, t), P(a1, y1, t), P(a1, y1, -t)], A(1), base, id);
-    if (o.cap) this._fan([P(a0, y1, -t), P(a1, y1, -t), P(a1, y1, t), P(a0, y1, t)], [0, 1, 0], o.cap === true ? rc : o.cap, id);
+    for (const e of [0, 1]) {
+      const a = e ? a1 : a0, s = e ? 1 : -1;
+      if (ends.includes(String(e))) this._fan([P(a, y0, -t), P(a, y0, t), P(a, y1, t), P(a, y1, -t)], A(s), base, id);
+      else if (!this.mute) this.open.push({ X, c, t, a, s, y0, y1, id, T: this.T, at: [P(a, 0, -t), P(a, 0, t)], n: A(s), sides });
+    }
+    if (!this.mute) for (const s of [0, 1]) if (o.blank !== (s ? 'pos' : 'neg')) this.sheets.push({ n: N(s ? 1 : -1), at: [P(a0, 0, s ? t : -t), P(a1, 0, s ? t : -t)], y0, y1, T: this.T, S: sides[s], id });
+    if (o.cap) {                       // not over openings that go right up to the top: from below it would hang in the air
+      let at = a0; for (const q of [...ops.filter((p) => p.hi >= y1 - 1e-6), { a: a1, b: a1 }]) { if (q.a > at + 1e-6) this._fan([P(at, y1, -t), P(q.a, y1, -t), P(q.a, y1, t), P(at, y1, t)], [0, 1, 0], o.cap === true ? rc : o.cap, id); at = Math.max(at, q.b); }
+    }
     return id;
+  }
+
+  /**
+   * Ends the maps left out (ends: '') because another wall stands there. Whatever part of such an end is not really
+   * covered by something solid gets its face now, in the paint of the wall it is flush with: otherwise one looks
+   * between the two sides of the wall and right through it.
+   */
+  _closeEnds() {
+    const W = this.world, B = W.box, was = this.T, flat = (T, p) => [T.x + p[0] * T.c + p[2] * T.s, T.z - p[0] * T.s + p[2] * T.c], turn = (T, n) => [n[0] * T.c + n[2] * T.s, -n[0] * T.s + n[2] * T.c];
+    const S = this.sheets.map((q) => { const a = flat(q.T, q.at[0]), b = flat(q.T, q.at[1]), n = turn(q.T, q.n); return { k: Math.abs(n[0]) > 0.5 ? 0 : 1, s: Math.sign(Math.abs(n[0]) > 0.5 ? n[0] : n[1]), a, b, n, q }; });
+    this.T = { x: 0, y: 0, z: 0, c: 1, s: 0, local: true };
+    for (const e of this.open) {
+      const a = flat(e.T, e.at[0]), b = flat(e.T, e.at[1]), n = turn(e.T, e.n), y0 = e.T.y + e.y0, y1 = e.T.y + e.y1, k = Math.abs(n[0]) > 0.5 ? 0 : 1, m = 1 - k;
+      const d = a[k], q = d + (k ? n[1] : n[0]) * 0.012, u0 = Math.min(a[m], b[m]), u1 = Math.max(a[m], b[m]), holes = [];
+      for (let i = 0; i < W.count; i++) { const o = i * 6; if (W.flags[i] !== 7 || B[o + k * 2] > q || B[o + 3 + k * 2] < q || W.matNames[W.mat[i]] === 'glass') continue; holes.push([B[o + m * 2], B[o + 1], B[o + 3 + m * 2], B[o + 4]]); }
+      const rest = cutRects([u0, y0, u1, y1], holes).filter((r) => r[2] - r[0] > 0.004 && r[3] - r[1] > 0.004);
+      if (!rest.length) continue;
+      const at = (u, y) => (k ? [u, y, d] : [d, y, u]), N = k ? [0, 0, Math.sign(n[1])] : [Math.sign(n[0]), 0, 0];
+      const mate = S.find((p) => p.k === k && p.s === Math.sign(k ? n[1] : n[0]) && Math.abs(p.a[k] - d) < 0.02 && Math.min(p.a[m], p.b[m]) < u1 + 0.02 && Math.max(p.a[m], p.b[m]) > u0 - 0.02 && p.q.T.y + p.q.y0 < y1 - 0.1 && p.q.T.y + p.q.y1 > y0 + 0.1);
+      const own = mate ? mate.q.S : e.sides[0].bands.length >= e.sides[1].bands.length ? e.sides[0] : e.sides[1], id = mate ? mate.q.id : e.id, ty = mate ? mate.q.T.y : e.T.y;
+      for (const r of rest) {
+        let from = r[1];
+        for (const p of [...own.bands.map((p) => ({ to: ty + p.to, c: p.c, id: p.id })), { to: r[3], c: own.c, id }]) { const to = Math.min(r[3], p.to); if (to <= from + 1e-6) continue; this._fan([at(r[0], from), at(r[2], from), at(r[2], to), at(r[0], to)], N, p.c, p.id); from = to; }
+        this.closed = (this.closed || 0) + 1;
+      }
+    }
+    // Rims of floors that end in the open.
+    for (const e of this.rims) {
+      const a = flat(e.T, e.p), b = flat(e.T, e.q), n = turn(e.T, e.n), k = Math.abs(n[0]) > 0.5 ? 0 : 1, m = 1 - k, s = Math.sign(n[k]), d = a[k], q = d + s * 0.012, holes = [];
+      if (Math.abs(e.T.c * e.T.s) > 1e-9) continue;
+      for (let i = 0; i < W.count; i++) { const o = i * 6; if (W.flags[i] !== 7 || B[o + k * 2] > q || B[o + 3 + k * 2] < q || W.matNames[W.mat[i]] === 'glass') continue; holes.push([B[o + m * 2], B[o + 1], B[o + 3 + m * 2], B[o + 4]]); }
+      for (const r of cutRects([Math.min(a[m], b[m]), e.T.y + e.y0, Math.max(a[m], b[m]), e.T.y + e.y1], holes)) {
+        if (r[2] - r[0] < 0.01 || r[3] - r[1] < 0.01) continue;
+        const at = (u, y) => (k ? [u, y, d] : [d, y, u]); this._fan([at(r[0], r[1]), at(r[2], r[1]), at(r[2], r[3]), at(r[0], r[3])], k ? [0, 0, s] : [s, 0, 0], e.c, e.id); this.closed = (this.closed || 0) + 1;
+      }
+    }
+    // The same for the undersides and tops of walls, seen from stairwells and through holes in the floors.
+    for (const e of this.flats) {
+      const a = flat(e.T, e.p), b = flat(e.T, e.q), y = e.T.y + e.y, q = y + e.up * 0.012, holes = [];
+      for (let i = 0; i < W.count; i++) { const o = i * 6; if (W.flags[i] !== 7 || B[o + 1] > q || B[o + 4] < q || W.matNames[W.mat[i]] === 'glass') continue; holes.push([B[o], B[o + 2], B[o + 3], B[o + 5]]); }
+      for (const r of cutRects([Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])], holes)) {
+        if (r[2] - r[0] < 0.01 || r[3] - r[1] < 0.01) continue;
+        this._fan([[r[0], y, r[1]], [r[2], y, r[1]], [r[2], y, r[3]], [r[0], y, r[3]]], [0, e.up, 0], e.c, e.id); this.closed = (this.closed || 0) + 1;
+      }
+    }
+    this.T = was; this.open.length = this.sheets.length = this.flats.length = this.rims.length = 0;
   }
 
   /** Round head: the corners are filled with slices that follow the curve, for the eye and for bullets alike. */
@@ -761,7 +888,7 @@ export class MapBuilder {
         for (const k of [1, -1]) {
           if (e.one && k !== (e.side || 1) * (X ? 1 : -1)) continue;          // one: only the side with the sill is ever seen
           const F = this.face(k > 0 ? 'S' : 'N', 0, 0, 0), q = (a, v0, c, v1) => F.rect(k > 0 ? a : -c, v0, k > 0 ? c : -a, v1, col, { l: 2, id });
-          q(0, 0, f, h); q(w - f, 0, w, h); q(f, h - f, w - f, h); q(f, 0, w - f, f); if (h > 0.9) q(f, y - g, w - f, y + g); for (let i = 1; i < n; i++) q((w * i) / n - g, f, (w * i) / n + g, h - f);
+          q(0, 0, f, h); q(w - f, 0, w, h); q(f, h - f, w - f, h); q(f, 0, w - f, f); if (h > 0.9 && !e.bare) q(f, y - g, w - f, y + g); for (let i = 1; i < n && !e.bare; i++) q((w * i) / n - g, f, (w * i) / n + g, h - f);
         }
         const k = (e.side || 1) * (X ? 1 : -1); this.vis(-0.06, -0.045, k * (t - 0.02), w + 0.06, 0, k * (t + 0.07), e.sill || C.white, { under: true, skip: k > 0 ? 'N' : 'S' });
       } else if (e.trim !== false) {
@@ -800,7 +927,7 @@ export class MapBuilder {
       const B = X ? [p, bot, z0, q, top, z1] : [x0, bot, p, x1, top, q];
       this._solid(B[0], B[1], B[2], B[3], B[4], B[5], st[0]);
       const back = X ? (up ? 'E' : 'W') : up ? 'S' : 'N';
-      this._visBox(B[0], B[1], B[2], B[3], B[4], B[5], c, id, { top: tread, under: !!o.t && bot > y0 + 1e-6, skip: o.t || i === n - 1 ? '' : back });
+      this._visBox(B[0], B[1], B[2], B[3], B[4], B[5], c, id, { top: tread, under: !!o.t, skip: o.t || i === n - 1 ? '' : back });
       if (o.lip !== false) {
         const e = up ? p : q, l = up ? -0.02 : 0.02;
         if (X) this.vis(e, top - 0.035, z0, e + l, top, z1, tread, { id: this.kin(id, 1), under: true }); else this.vis(x0, top - 0.035, e, x1, top, e + l, tread, { id: this.kin(id, 1), under: true });
@@ -1011,6 +1138,7 @@ export class MapBuilder {
   // ------------------------------------------------------------------------------------------ result
 
   finish(id, name) {
+    this._closeEnds();
     const group = new THREE.Group();
     group.name = 'map-' + id;
     const mat = this.materials.sketchMaterial('static');
@@ -1052,7 +1180,7 @@ export class MapBuilder {
     this.chunks.clear(); this.taken.clear();
     const d = this.data;
     d.id = id; d.name = name; d.group = group;
-    d.stats = { tris: this.tris, chunks: group.children.length, boxes: this.world.count };
+    d.stats = { closed: this.closed || 0, tris: this.tris, chunks: group.children.length, boxes: this.world.count };
     return d;
   }
 }
@@ -1140,7 +1268,7 @@ export const PROPS = {
       if (i === n) break;
       const k = kind === 'mix' ? b.rng.pick(['books', 'jars', 'boxes']) : kind;
       b.tiny = true;
-      if (k === 'books') { bookRow(b, -x + 0.06, x - 0.06, y + t, -z + 0.05, z - 0.06, s - 0.09); b.col(-x + 0.06, y + t, -z + 0.03, x - 0.06, y + s * 0.8, z - 0.08, 'wood', NW); } else clutterRow(b, -x + 0.06, x - 0.06, y + t, 0.02, s - 0.05, k);
+      if (k === 'books') { bookRow(b, -x + 0.06, x - 0.06, y + t, -z + 0.05, z - 0.06, s - 0.09); b.col(-x + 0.06, y + t, -z + 0.03, x - 0.06, y + s * 0.8, z - 0.08, 'wood', NW); } else { clutterRow(b, -x + 0.06, x - 0.06, y + t, 0.02, s - 0.05, k); b.col(-x + 0.06, y + t, -z + 0.03, x - 0.06, y + s * 0.55, 0.06, 'wood', NW); }
       b.tiny = false;
     }
   },
@@ -1279,15 +1407,15 @@ export const PROPS = {
   workbench(b, { w = 1.8, c = C.woodD }) { const x = w / 2, id = b.nid(); b.hull(-x, 0, -0.33, x, 0.88, 0.33); part(b, -x, 0.8, -0.33, x, 0.88, 0.33, 'wood', { c, id, under: true }); part(b, -x + 0.05, 0.3, -0.28, x - 0.05, 0.34, 0.28, 'wood', { c, id, under: true }); part(b, -x + 0.03, 0, -0.3, -x + 0.12, 0.8, 0.3, 'wood', { c, id }); part(b, x - 0.12, 0, -0.3, x - 0.03, 0.8, 0.3, 'wood', { c, id }); part(b, -x + 0.12, 0.34, -0.25, -0.05, 0.62, 0.2, 'wood', { c: C.red }); b.vis(x - 0.4, 0.88, 0.05, x - 0.2, 1.05, 0.3, C.iron); b.tube(x - 0.3, 0.97, 0.3, x - 0.3, 0.97, 0.44, 0.02, C.ash, { n: 6 }); b.vis(-0.35, 0.88, -0.1, -0.05, 0.98, 0.08, C.blue); b.beam(-0.7, 0.9, 0.1, -0.42, 0.9, 0.2, 0.03, 0.02, C.woodL); b.vis(-0.75, 0.88, 0.04, -0.66, 0.93, 0.14, C.iron); },
   toolwall(b, { w = 1.4 }) { const F = b.face('S', -w / 2, 0, 0); F.rect(0, 0, w, 0.8, C.woodL); for (let i = 0; i < 5; i++) { const u = 0.15 + i * (w - 0.3) / 4; F.rect(u - 0.015, 0.2, u + 0.015, 0.55, i & 1 ? C.woodD : C.red, { l: 2 }).rect(u - 0.06 + (i % 3) * 0.02, 0.55, u + 0.06, 0.63, C.iron, { l: 2 }); } },
   tyres(b, { n = 3 }) { b.cyl(0, 0, 0, n * 0.19, 0.31, ['carpet', C.black], { n: 14, caps: false }); for (let i = 0; i < n; i++) b.tube(b.rng.range(-0.02, 0.02), i * 0.19 + 0.01, 0, 0, i * 0.19 + 0.18, 0, 0.315, C.lead, { n: 14, c2: C.black }); b.face('U', 0, n * 0.19 - 0.008, 0).ell(0, 0, 0.18, 0.18, C.black, { n: 12, l: 2 }); },
-  bicycle(b, { c = C.red }) { const t = (a, d, e, f, r = 0.014, k = c) => b.tube(0, a, d, 0, e, f, r, k, { n: 5 }); for (const z of [-0.5, 0.52]) { for (let i = 0; i < 14; i++) { const p = (i / 14) * TAU, q = ((i + 1) / 14) * TAU; b.beam(0, 0.33 + Math.sin(p) * 0.31, z + Math.cos(p) * 0.31, 0, 0.33 + Math.sin(q) * 0.31, z + Math.cos(q) * 0.31, 0.03, 0.03, C.black, { caps: false }); } for (let i = 0; i < 5; i++) { const p = (i / 5) * Math.PI; b.beam(0, 0.33 + Math.sin(p) * 0.3, z + Math.cos(p) * 0.3, 0, 0.33 - Math.sin(p) * 0.3, z - Math.cos(p) * 0.3, 0.006, 0.006, C.ash, { caps: false }); } } t(0.33, -0.5, 0.35, 0); t(0.33, -0.5, 0.82, -0.18); t(0.35, 0, 0.8, -0.17); t(0.35, 0, 0.78, 0.36); t(0.8, -0.17, 0.82, 0.36); t(0.33, 0.52, 0.95, 0.34); b.vis(-0.05, 0.9, -0.32, 0.05, 0.96, -0.06, C.woodD, { under: true }); t(0.8, -0.17, 0.92, -0.19, 0.012, C.iron); b.tube(-0.24, 1.0, 0.3, 0.24, 1.0, 0.3, 0.013, C.iron, { n: 5 }); },
-  ladder(b, { h = 2.6, lean = 0.7, w = 0.42 }) { const id = b.nid(); for (const s of [-1, 1]) b.beam(s * w / 2, 0, lean, s * w / 2, h, 0, 0.045, 0.07, C.woodL, { id }); for (let i = 1; i < h / 0.3; i++) { const k = (i * 0.3) / h; b.beam(-w / 2, i * 0.3, lean * (1 - k), w / 2, i * 0.3, lean * (1 - k), 0.03, 0.03, C.wood, { caps: false }); } },
+  bicycle(b, { c = C.red }) { b.hull(-0.07, 0, -0.8, 0.07, 0.95, 0.82, 'metal'); const t = (a, d, e, f, r = 0.014, k = c) => b.tube(0, a, d, 0, e, f, r, k, { n: 5 }); for (const z of [-0.5, 0.52]) { for (let i = 0; i < 14; i++) { const p = (i / 14) * TAU, q = ((i + 1) / 14) * TAU; b.beam(0, 0.33 + Math.sin(p) * 0.31, z + Math.cos(p) * 0.31, 0, 0.33 + Math.sin(q) * 0.31, z + Math.cos(q) * 0.31, 0.03, 0.03, C.black, { caps: false }); } for (let i = 0; i < 5; i++) { const p = (i / 5) * Math.PI; b.beam(0, 0.33 + Math.sin(p) * 0.3, z + Math.cos(p) * 0.3, 0, 0.33 - Math.sin(p) * 0.3, z - Math.cos(p) * 0.3, 0.006, 0.006, C.ash, { caps: false }); } } t(0.33, -0.5, 0.35, 0); t(0.33, -0.5, 0.82, -0.18); t(0.35, 0, 0.8, -0.17); t(0.35, 0, 0.78, 0.36); t(0.8, -0.17, 0.82, 0.36); t(0.33, 0.52, 0.95, 0.34); b.vis(-0.05, 0.9, -0.32, 0.05, 0.96, -0.06, C.woodD, { under: true }); t(0.8, -0.17, 0.92, -0.19, 0.012, C.iron); b.tube(-0.24, 1.0, 0.3, 0.24, 1.0, 0.3, 0.013, C.iron, { n: 5 }); },
+  ladder(b, { h = 2.6, lean = 0.7, w = 0.42 }) { const id = b.nid(); b.hull(-w / 2, 0, 0, w / 2, h, lean); for (const s of [-1, 1]) b.beam(s * w / 2, 0, lean, s * w / 2, h, 0, 0.045, 0.07, C.woodL, { id }); for (let i = 1; i < h / 0.3; i++) { const k = (i * 0.3) / h; b.beam(-w / 2, i * 0.3, lean * (1 - k), w / 2, i * 0.3, lean * (1 - k), 0.03, 0.03, C.wood, { caps: false }); } },
   trunk(b, { w = 0.95, h = 0.5, d = 0.5, c = C.wine }) { const id = b.box(-w / 2, 0, -d / 2, w / 2, h, d / 2, 'wood', { c, j: 0.005 }), F = b.face('S', -w / 2, 0, d / 2 + 0.006, id); F.rect(0, h * 0.62, w, h * 0.68, C.black).rect(w * 0.18, 0, w * 0.24, h, C.straw, { l: 2 }).rect(w * 0.76, 0, w * 0.82, h, C.straw, { l: 2 }).rect(w * 0.45, h * 0.52, w * 0.55, h * 0.74, C.iron, { l: 3 }); },
   suitcases(b) { b.col(-0.35, 0, -0.12, 0.38, 0.5, 0.18, 'wood'); b.vis(-0.35, 0, -0.1, 0.36, 0.48, 0.05, C.earth, { j: 0.008 }); b.tube(-0.08, 0.5, -0.02, 0.1, 0.5, -0.02, 0.015, C.black, { n: 5 }); b.vis(-0.22, 0, 0.07, 0.38, 0.38, 0.2, C.teal, { j: 0.008 }); b.face('S', -0.22, 0, 0.209).rect(0.08, 0, 0.11, 0.38, C.straw).rect(0.49, 0, 0.52, 0.38, C.straw).ell(0.3, 0.2, 0.07, 0.05, C.paper, { n: 9 }); },
   pram(b) { b.hull(-0.3, 0, -0.45, 0.3, 0.8, 0.45); b.prism([[-0.4, 0.75], [-0.3, 0.42], [0.3, 0.42], [0.42, 0.75]], -0.24, 0.24, C.navy); b.prism([[-0.4, 0.75], [-0.42, 1.0], [-0.25, 1.12], [-0.02, 1.08], [0, 0.75]], -0.25, 0.25, dim(C.navy, 1.15)); for (const s of [-1, 1]) for (const z of [-0.32, 0.32]) b.face(s > 0 ? 'E' : 'W', s * 0.26, 0.2, z).ell(0, 0, 0.2, 0.2, C.black, { n: 14 }).ell(0, 0, 0.16, 0.16, C.paper, { n: 14, l: 2 }).line([[-0.16, 0], [0.16, 0]], 0.01, C.black, { l: 3 }).line([[0, -0.16], [0, 0.16]], 0.01, C.black, { l: 3 }); b.beam(-0.22, 0.75, -0.4, -0.22, 0.98, -0.7, 0.02, 0.02, C.iron); b.beam(0.22, 0.75, -0.4, 0.22, 0.98, -0.7, 0.02, 0.02, C.iron); b.beam(-0.24, 0.98, -0.7, 0.24, 0.98, -0.7, 0.03, 0.03, C.woodD); },
   gramophone(b) { b.vis(-0.2, 0, -0.2, 0.2, 0.18, 0.2, C.woodD, { j: 0.004 }); b.tube(0, 0.18, 0, 0, 0.2, 0, 0.17, C.black, { n: 14 }); b.tube(0, 0.2, -0.17, 0, 0.45, -0.2, 0.02, C.straw, { n: 6 }); b.tube(0, 0.45, -0.2, 0, 0.62, 0.12, 0.03, C.straw, { n: 10, r1: 0.24, c2: C.woodD }); },
   /** Heap of coal with a shovel stuck in it; low cover. */
   coal(b, { w = 1.8, d = 1.2 }) {
-    b.col(-w * 0.42, 0, -d * 0.42, w * 0.42, 0.34, d * 0.42, 'dirt'); b.col(-w * 0.25, 0.34, -d * 0.25, w * 0.25, 0.62, d * 0.25, 'dirt');
+    b.col(-w * 0.52, 0, -d * 0.52, w * 0.52, 0.17, d * 0.52, 'dirt'); b.col(-w * 0.42, 0, -d * 0.42, w * 0.42, 0.34, d * 0.42, 'dirt'); b.col(-w * 0.25, 0.34, -d * 0.25, w * 0.25, 0.62, d * 0.25, 'dirt');
     b.ball(0, 0.02, 0, 0.62, C.black, { n: 11, m: 6, sx: w * 0.86, sz: d * 0.86, bump: 0.22, low: 0 });
     for (let i = 0; i < 16; i++) { const a = b.rng.range(0, TAU), q = b.rng.range(0.75, 1.1), s = b.rng.range(0.05, 0.1), x = Math.cos(a) * w * 0.5 * q, z = Math.sin(a) * d * 0.5 * q; b.vis(x - s, 0, z - s, x + s, s * 1.4, z + s, b.rng.next() < 0.5 ? C.lead : C.black, { j: 0.02 }); }
     b.beam(0.25, 0.45, 0.1, 0.62, 1.3, 0.32, 0.035, 0.035, C.wood); b.beam(0.5, 1.33, 0.32, 0.74, 1.27, 0.32, 0.035, 0.035, C.wood);
@@ -1342,7 +1470,7 @@ export const PROPS = {
   trzepak(b, { w = 2.4, rug = C.wine }) {
     const x = w / 2, id = b.nid(); for (const s of [-1, 0, 1]) { b.tube(s * x, 0, 0, s * x, s ? 1.95 : 1.95, 0, 0.032, C.iron, { n: 8, id }); b.col(s * x - 0.04, 0, -0.04, s * x + 0.04, 1.95, 0.04, 'metal'); b.tube(s * x, 0, 0, s * x, 0.05, 0, 0.1, C.ash, { n: 8 }); }
     b.tube(-x, 1.95, 0, x, 1.95, 0, 0.032, C.iron, { n: 8, id }); b.tube(-x, 1.25, 0, 0, 1.25, 0, 0.026, C.iron, { n: 8, id }); b.hull(-x, 1.2, -0.03, 0, 1.28, 0.03, 'metal');
-    if (rug) { b.cloth(0.12, 0.05, x - 0.12, 0.05, 0.55, 1.99, rug, { wave: 0.02 }); b.cloth(0.12, -0.05, x - 0.12, -0.05, 0.8, 1.99, rug, { wave: 0.02, solid: false }); b.beam(0.12, 1.99, 0, x - 0.12, 1.99, 0, 0.11, 0.02, rug); for (const [dir, z] of [['S', 0.085], ['N', -0.085]]) { const F = b.face(dir, dir === 'S' ? 0.12 : x - 0.12, 0, z), q = x - 0.24, l = dir === 'S' ? 0.62 : 0.87; F.rect(0.08, l, q - 0.08, 1.9, C.straw).rect(0.13, l + 0.05, q - 0.13, 1.85, rug, { l: 2 }).poly([[q / 2, l + 0.25], [q / 2 + 0.22, (l + 1.9) / 2], [q / 2, 1.68], [q / 2 - 0.22, (l + 1.9) / 2]], C.straw, { l: 3 }).poly([[q / 2, l + 0.4], [q / 2 + 0.12, (l + 1.9) / 2], [q / 2, 1.5], [q / 2 - 0.12, (l + 1.9) / 2]], C.navy, { l: 4 }); } }
+    if (rug) { b.col(0.12, 0.55, -0.05, x - 0.12, 2.0, 0.05, 'carpet'); b.cloth(0.12, 0.05, x - 0.12, 0.05, 0.55, 1.99, rug, { wave: 0.02 }); b.cloth(0.12, -0.05, x - 0.12, -0.05, 0.8, 1.99, rug, { wave: 0.02, solid: false }); b.beam(0.12, 1.99, 0, x - 0.12, 1.99, 0, 0.11, 0.02, rug); for (const [dir, z] of [['S', 0.085], ['N', -0.085]]) { const F = b.face(dir, dir === 'S' ? 0.12 : x - 0.12, 0, z), q = x - 0.24, l = dir === 'S' ? 0.62 : 0.87; F.rect(0.08, l, q - 0.08, 1.9, C.straw).rect(0.13, l + 0.05, q - 0.13, 1.85, rug, { l: 2 }).poly([[q / 2, l + 0.25], [q / 2 + 0.22, (l + 1.9) / 2], [q / 2, 1.68], [q / 2 - 0.22, (l + 1.9) / 2]], C.straw, { l: 3 }).poly([[q / 2, l + 0.4], [q / 2 + 0.12, (l + 1.9) / 2], [q / 2, 1.5], [q / 2 - 0.12, (l + 1.9) / 2]], C.navy, { l: 4 }); } }
   },
   bench(b, { w = 1.6, c = C.green }) { const x = w / 2, id = b.nid(); b.hull(-x, 0, -0.2, x, 0.45, 0.22); b.hull(-x, 0.45, -0.25, x, 0.88, -0.19); for (let i = 0; i < 3; i++) part(b, -x, 0.41, -0.2 + i * 0.145, x, 0.45, -0.08 + i * 0.145, 'wood', { c, id, under: true }); for (let i = 0; i < 2; i++) part(b, -x, 0.58 + i * 0.17, -0.25, x, 0.7 + i * 0.17, -0.21, 'wood', { c, id, under: true }); for (const s of [-1, 1]) { part(b, s * (x - 0.2) - 0.05, 0, -0.18, s * (x - 0.2) + 0.05, 0.41, 0.2, 'concrete', { c: C.ash }); b.vis(s * (x - 0.2) - 0.03, 0.41, -0.22, s * (x - 0.2) + 0.03, 0.9, -0.18, C.iron); } },
   tree(b, { h = 4.2, r = 0.19, c = C.sage, spread = 1.5 }) {
@@ -1360,7 +1488,7 @@ export const PROPS = {
   chimney(b, { w = 1.2, d = 0.7, h = 3, c = C.brick, door = true }) { const id = b.box(-w / 2, 0, -d / 2, w / 2, h, d / 2, 'brick', { c }); for (const [dir, ox, oz, W] of [['S', -w / 2, d / 2, w], ['N', w / 2, -d / 2, w], ['E', w / 2, d / 2, d], ['W', -w / 2, -d / 2, d]]) b.bricks(b.face(dir, ox, 0, oz, id), 0.02, 0.05, W - 0.02, Math.min(h, 3.4) - 0.05, Math.round(W * Math.min(h, 3.4) * 1.5), c); if (door) b.face('S', -0.16, 0.35, d / 2, id).rect(0, 0, 0.32, 0.4, C.iron, { l: 3 }).rect(0.03, 0.03, 0.29, 0.37, C.slate, { l: 4 }).rect(0.24, 0.17, 0.27, 0.23, C.straw, { l: 5 }); },
   aerial(b, { h = 2.2 }) { b.tube(0, 0, 0, 0, h, 0, 0.02, C.iron, { n: 5 }); b.beam(-0.7, h - 0.15, 0, 0.7, h - 0.15, 0, 0.02, 0.02, C.iron); for (let i = 0; i < 6; i++) { const k = 0.16 + i * 0.035; b.beam(-0.6 + i * 0.24, h - 0.15, -k, -0.6 + i * 0.24, h - 0.15, k, 0.014, 0.014, C.iron); } },
   counter(b, { w = 2.4, d = 0.6, h = 1.05, c = C.wood, glass }) { const x = w / 2, z = d / 2, id = b.box(-x, 0, -z, x, h - 0.05, z, 'wood', { c }), F = b.face('S', -x, 0, z, id), n = Math.round(w / 0.6); b.box(-x - 0.04, h - 0.05, -z - 0.03, x + 0.04, h, z + 0.05, 'wood', { c: C.woodL, under: true }); for (let i = 0; i < n; i++) F.rect((i * w) / n + 0.06, 0.12, ((i + 1) * w) / n - 0.06, h - 0.16, dim(c, 1.08)); if (glass) { b.vis(-x + 0.1, h, -z + 0.05, 0.3, h + 0.02, z - 0.1, C.white); for (let i = 0; i < 4; i++) b.ball(-x + 0.35 + i * 0.3, h + 0.07, 0, 0.1, [C.ochre, C.woodL, C.orange, C.straw][i], { n: 7, m: 4, sy: 0.6 }); b.glass(-x + 0.08, h, z - 0.08, 0.32, h + 0.34, z - 0.08, { solid: false }); b.glass(-x + 0.08, h + 0.34, -z + 0.1, 0.32, h + 0.34, z - 0.08, { solid: false }); } b.vis(x - 0.55, h, -0.16, x - 0.15, h + 0.24, 0.12, C.ash, { j: 0.004 }); b.face('S', x - 0.55, h, 0.124).rect(0.05, 0.14, 0.35, 0.21, C.sage).text('2 ZŁ', 0.1, 0.155, 0.04, C.black, { l: 2 }); },
-  easel(b, { word = 'ZUPA', c = C.lead }) { b.hull(-0.3, 0, -0.25, 0.3, 0.95, 0.25); b.at(0, 0, 0, 0, () => { for (const s of [-1, 1]) { b._fan([[-0.3, 0, s * 0.25], [0.3, 0, s * 0.25], [0.3, 0.98, s * 0.02], [-0.3, 0.98, s * 0.02]], [0, 0.23, s * 0.97], C.woodD, b.nid()); b._fan([[-0.25, 0.14, s * 0.226], [0.25, 0.14, s * 0.226], [0.25, 0.92, s * 0.042], [-0.25, 0.92, s * 0.042]], [0, 0.23, s * 0.97], c, b.nid()); } }); const id = b.nid(); const T = b.face('S', 0, 0, 0.2, id); T.at = (u, v, l) => [u, v, 0.262 - v * 0.235 + l * LIFT]; T.text(word, 0, 0.6, 0.12, C.paper, { mid: true }).line([[-0.18, 0.48], [0.18, 0.49]], 0.012, C.paper).line([[-0.18, 0.38], [0.1, 0.39]], 0.012, C.paper).line([[-0.18, 0.28], [0.15, 0.29]], 0.012, C.paper); },
+  easel(b, { word = 'ZUPA', c = C.lead }) { b.hull(-0.3, 0, -0.25, 0.3, 0.95, 0.25); for (let i = 0; i < 5; i++) b.col(-0.3, i * 0.196, -0.25 + i * 0.05, 0.3, (i + 1) * 0.196, 0.25 - i * 0.05, 'wood', NW); b.at(0, 0, 0, 0, () => { for (const s of [-1, 1]) { b._fan([[-0.3, 0, s * 0.25], [0.3, 0, s * 0.25], [0.3, 0.98, s * 0.02], [-0.3, 0.98, s * 0.02]], [0, 0.23, s * 0.97], C.woodD, b.nid()); b._fan([[-0.25, 0.14, s * 0.226], [0.25, 0.14, s * 0.226], [0.25, 0.92, s * 0.042], [-0.25, 0.92, s * 0.042]], [0, 0.23, s * 0.97], c, b.nid()); } }); const id = b.nid(); const T = b.face('S', 0, 0, 0.2, id); T.at = (u, v, l) => [u, v, 0.262 - v * 0.235 + l * LIFT]; T.text(word, 0, 0.6, 0.12, C.paper, { mid: true }).line([[-0.18, 0.48], [0.18, 0.49]], 0.012, C.paper).line([[-0.18, 0.38], [0.1, 0.39]], 0.012, C.paper).line([[-0.18, 0.28], [0.15, 0.29]], 0.012, C.paper); },
   produce(b, { w = 1.6 }) { const n = Math.round(w / 0.5), z = [C.red, C.orange, C.green, C.straw, C.wine]; b.hull(-w / 2, 0, -0.3, w / 2, 0.7, 0.35); b.col(-w / 2, 0.1, -0.3, w / 2, 0.62, 0.3, 'wood', NW); b.prism([[-0.3, 0], [0.3, 0], [0.3, 0.45], [-0.3, 0.72]], -w / 2, w / 2, C.woodD); for (let i = 0; i < n; i++) { const x = -w / 2 + (i + 0.5) * (w / n), c = z[i % 5]; b.vis(x - 0.22, 0.46, 0.26, x + 0.22, 0.6, 0.32, C.woodL, { under: true }); b.fine(() => { for (let k = 0; k < 7; k++) b.ball(x - 0.14 + (k % 3) * 0.14, 0.62 + (k > 2 ? 0.09 : 0) + (k > 5 ? 0.06 : 0), 0.16 - Math.floor(k / 3) * 0.17, 0.075, c, { n: 6, m: 4 }); }); } },
 };
 
@@ -1594,7 +1722,7 @@ MapBuilder.prototype.washing = function washing(ax, az, bx, bz, y, items, high =
 /** Pipe along a list of points, with flanges at the corners; decoration. */
 MapBuilder.prototype.pipe = function pipe(pts, r = 0.05, c = C.ash) {
   const id = this.nid();
-  for (let i = 0; i + 1 < pts.length; i++) { this.tube(...pts[i], ...pts[i + 1], r, c, { n: r > 0.12 ? 10 : 7, id, caps: false }); if (i) this.ball(...pts[i], r * 1.3, c, { n: 7, m: 4, id }); }
+  for (let i = 0; i + 1 < pts.length; i++) { this.tube(...pts[i], ...pts[i + 1], r, c, { n: r > 0.12 ? 10 : 7, id, caps: r > 0.08 && (i === 0 || i + 2 === pts.length) }); if (i) this.ball(...pts[i], r * 1.3, c, { n: 7, m: 4, id }); }
   return this;
 };
 

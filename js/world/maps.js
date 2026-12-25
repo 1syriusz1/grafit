@@ -1,14 +1,21 @@
-// GRAFIT's four places, all invented for this game: a tenement yard, an attic, a tenement house and a printing works.
+// GRAFIT's places, all invented for this game: a tenement yard, an attic, a tenement house and a printing works here,
+// the housing estate and the hospital in files of their own. It is always November: see drab() at the end.
 //
 // Axes: x east, z south, y up. North is -z. Every map is drawn with MapBuilder, which makes picture and
 // collider in one go. Heights: door 2.15, sill 0.9-1.0, cover 0.9-1.15, risers 0.185-0.2.
 
 import * as defaults from '../render/materials.js';
 import { MapBuilder, C, DRAW, LETTERS, dim, mix } from './mapbuilder.js';
+import { blokowisko, WEAR } from './map-blokowisko.js';
+import { szpital } from './map-szpital.js';
+import { Rng } from '../core/math.js';
 
 // -------------------------------------------------------------------------------------------- helpers
 
-const LAMP = 0xffe0a6, COLD = 0xe4eef5;
+const COLD = 0xe4eef5;
+
+/** Lime wash of the houses around, decades old: dirty ochre, bruised pink, a green one has to guess. */
+const WASH = { ochre: [0.72, 0.62, 0.46], straw: [0.74, 0.67, 0.52], rose: [0.68, 0.59, 0.53], brown: [0.63, 0.54, 0.47], green: [0.61, 0.66, 0.57], grey: [0.67, 0.67, 0.62] };
 
 /** Position along a facade -> horizontal coordinate of a Face with its origin at 0. */
 const across = (dir, a) => (dir === 'S' || dir === 'W' ? a : -a);
@@ -20,7 +27,7 @@ const across = (dir, a) => (dir === 'S' || dir === 'W' ? a : -a);
 function tenement(b, dir, at, a0, a1, o) {
   const X = dir === 'N' || dir === 'S', s = dir === 'S' || dir === 'E' ? 1 : -1, t = 0.4, y1 = o.y1, y0 = o.y0 || 0;
   const side = { c: o.c, bands: [{ to: 0.5, c: o.base || C.ash }] };
-  const id = b[X ? 'wallX' : 'wallZ'](at - (s * t) / 2, a0, a1, { y0, y1, t, s: ['brick', o.c], id: o.id, [s > 0 ? 'pos' : 'neg']: side, open: o.open, ends: '' });
+  const id = b[X ? 'wallX' : 'wallZ'](at - (s * t) / 2, a0, a1, { y0, y1, t, s: ['brick', o.c], id: o.id, worn: false, [s > 0 ? 'pos' : 'neg']: side, open: o.open, ends: '' });
   const F = X ? b.face(dir, 0, 0, at, id) : b.face(dir, at, 0, 0, id), U = (a) => across(dir, a), r = b.rng;
   const strip = (lo, hi, d, c) => (X ? b.vis(a0, lo, at, a1, hi, at + s * d, c, { under: true }) : b.vis(at, lo, a0, at + s * d, hi, a1, c, { under: true }));
   strip(y1 - 0.45, y1 - 0.15, 0.18, dim(o.c, 1.04)); strip(y1 - 0.15, y1, 0.36, C.white);
@@ -28,16 +35,21 @@ function tenement(b, dir, at, a0, a1, o) {
   const w = o.w || 1.05, h = o.h || 1.5, taken = [];
   for (const y of o.floors || []) for (const a of o.cols || []) {
     if ((o.skip || []).some((k) => Math.abs(k[0] - a) < 0.6 && (k[1] === undefined || Math.abs(k[1] - y) < 0.6))) continue;
-    b.blindWindow(F, U(a) - w / 2, y, w, h, { lit: r.next() < 0.14, flowers: r.next() < 0.3 ? r.pick([C.red, C.violet, C.straw]) : null, curtain: r.next() < 0.25 ? r.pick([C.cream, C.mint, C.pink]) : undefined });
+    b.blindWindow(F, U(a) - w / 2, y, w, h, { lit: r.next() < 0.09, trim: dim(o.c, 0.93), c: r.next() < 0.4 ? C.woodD : C.white, curtain: r.next() < 0.3 ? r.pick([C.cream, C.ash, C.sand]) : undefined });
+    if (r.next() < 0.6) WEAR.streak(b, F, U(a) + r.range(-0.4, 0.4), y - 0.08, r.range(0.5, 1.4), r.range(0.15, 0.4), o.c);
     taken.push([U(a) - w / 2 - 0.3, y - 0.3, U(a) + w / 2 + 0.3, y + h + 0.3]);
   }
   for (const q of o.open || []) taken.push([Math.min(U(q[1]), U(q[1] + q[2])) - 0.4, 0, Math.max(U(q[1]), U(q[1] + q[2])) + 0.4, 3.4]);
-  for (let n = 0, k = 0; n < (o.scars === undefined ? 4 : o.scars) && k < 60; k++) {
-    const u = U(r.range(a0 + 0.8, a1 - 0.8)), v = r.next() < 0.6 ? r.range(1.0, 2.6) : r.range(2.6, y1 - 1.4), ru = r.range(0.3, 0.65), rv = r.range(0.22, 0.45);
+  for (let n = 0, k = 0; n < Math.round((o.scars === undefined ? 4 : o.scars) * 1.5) && k < 90; k++) {
+    const u = U(r.range(a0 + 0.8, a1 - 0.8)), v = r.next() < 0.6 ? r.range(1.0, 2.6) : r.range(2.6, y1 - 1.4), big = r.next() < 0.3, ru = big ? r.range(0.7, 1.05) : r.range(0.3, 0.65), rv = big ? r.range(0.4, 0.7) : r.range(0.22, 0.45);
     if (taken.some((q) => u + ru > q[0] && u - ru < q[2] && v + rv > q[1] && v - rv < q[3])) continue;
     b.scar(F, u, v, ru, rv); taken.push([u - ru - 0.2, v - rv - 0.2, u + ru + 0.2, v + rv + 0.2]); n++;
   }
   for (let k = 0; k < 5; k++) b.crack(F, U(r.range(a0 + 0.6, a1 - 0.6)), r.range(3, y1 - 1), r.range(0.8, 2), dim(o.c, 0.62));
+  const foot = X ? b.face(dir, 0, 0, at, b.kin(id, 1)) : b.face(dir, at, 0, 0, b.kin(id, 1)), wall = (e) => r.range(a0 + e, a1 - e);
+  for (let k = Math.round((a1 - a0) / 5); k > 0; k--) { const w = r.range(1.0, 2.4); WEAR.damp(b, foot, U(wall(w / 2)), y0, w, r.range(0.2, 0.44), o.base || C.ash); if (k & 1) WEAR.damp(b, F, U(wall(w / 2)), y0 + 0.5, w * 1.2, r.range(0.4, 1.1), o.c); }
+  for (let k = Math.round((a1 - a0) / 6); k > 0; k--) WEAR.streak(b, F, U(wall(0.5)), y1 - 0.45, r.range(1.2, 3.6), r.range(0.3, 0.8), o.c, 0.8);
+  for (let k = 0; k < 3; k++) WEAR.peel(b, F, U(wall(0.6)), r.range(y0 + 0.9, y0 + 2.4), r.range(0.2, 0.42), r.range(0.16, 0.36), mix(o.c, C.ash, 0.6));
   return { F, U, id };
 }
 
@@ -92,7 +104,7 @@ function mural(b, F, u, v, w, h) {
 function podworko(b) {
   const D = b.data;
   D.bounds = { min: [-13.4, -2.8, -12.4], max: [13.4, 14.6, 17.2] };
-  b.env({ sun: { dir: [-0.42, 0.78, 0.46], strength: 1 }, ambient: 0.6 });
+  b.env({ sun: { dir: [-0.42, 0.78, 0.46], strength: 0.75 }, ambient: 0.62 });
 
   // Ground. Two holes lead down to the cellar. Slabs run from the gateway to the garages.
   const lanes = [[-1.5, 5, 1.5, 12, 1.5, 1], [-1.5, 3, 4.8, 5, 1.05, 1], [2.95, -5.4, 4.8, 3, 0.92, 1.05], [2.95, -6.4, 13, -5.4, 1.44, 1]];
@@ -105,13 +117,13 @@ function podworko(b) {
   // Houses around the yard.
   for (const q of lanes) b.slabs(...q);
   b.face('U', -0.05, 0, 7.4).rect(-0.42, -0.3, 0.42, 0.3, C.iron, { l: 2 }).rect(-0.36, -0.24, 0.36, 0.24, C.black, { l: 3 }); for (let i = 0; i < 5; i++) b.face('U', -0.05, 0, 7.4).rect(-0.3 + i * 0.13, -0.22, -0.23 + i * 0.13, 0.22, C.ash, { l: 4 });
-  const n = tenement(b, 'S', -12, -4.2, 13, { y1: 10, c: C.straw, floors: [3.6, 6.7], cols: [-2.6, 0.2, 3.4, 6.2, 9, 11.6], strips: [3.05, 6.2], scars: 3 });
+  const n = tenement(b, 'S', -12, -4.2, 13, { y1: 10, c: WASH.straw, floors: [3.6, 6.7], cols: [-2.6, 0.2, 3.4, 6.2, 9, 11.6], strips: [3.05, 6.2], scars: 3 });
   // The gable of the taller house next door, windowless, painted all over.
   const gab = tenement(b, 'S', -12, -13, -4.2, { y1: 13.6, c: C.cream, scars: 0 }); b.vis(-13, 9.4, -17, -4.2, 13.6, -12.4, C.cream, { under: true }); b.vis(-13.2, 13.6, -17.2, -4.0, 13.85, -11.6, C.ash, { under: true });
   mural(b, gab.F, -12.75, 2.95, 8.3, 9.6);
-  const w = tenement(b, 'E', -13, -12, 12, { y1: 9.4, c: C.pink, floors: [1.0, 3.7, 6.6], cols: [-9.6, -6.6, -2, 1.6, 4.4, 9.8], skip: [[-2, 1], [1.6, 1]], strips: [3.1], scars: 4 });
-  const e = tenement(b, 'W', 13, -12, 12, { y1: 10, c: C.mint, floors: [3.6, 6.7], cols: [-10, -5.2, -1.4, 1.4, 5.2, 9.2], skip: [[-5.2, 3.6], [-1.4, 3.6]], strips: [6.2], scars: 3 });
-  const s = tenement(b, 'N', 12, -13, 13, { y1: 9.4, c: C.ochre, open: [['win', -6.85, 1.0, 2.6, 3.85, { flung: -1 }], ['door', -4.7, 1.25, 2.2, 0, { leaf: [1, 1, C.green] }], ['arch', -1.6, 3.2, 3.1]], floors: [1.0, 3.7, 6.6], cols: [-11.2, -8.6, -4.05, -0.2, 3, 6.4, 9.2, 11.6], skip: [[-4.05, 1], [-0.2, 1], [-0.2, 3.7], [6.4, 1], [3, 1]], strips: [6.15], scars: 4 });
+  const w = tenement(b, 'E', -13, -12, 12, { y1: 9.4, c: WASH.rose, floors: [1.0, 3.7, 6.6], cols: [-9.6, -6.6, -2, 1.6, 4.4, 9.8], skip: [[-2, 1], [1.6, 1]], strips: [3.1], scars: 4 });
+  const e = tenement(b, 'W', 13, -12, 12, { y1: 10, c: WASH.green, floors: [3.6, 6.7], cols: [-10, -5.2, -1.4, 1.4, 5.2, 9.2], skip: [[-5.2, 3.6], [-1.4, 3.6]], strips: [6.2], scars: 3 });
+  const s = tenement(b, 'N', 12, -13, 13, { y1: 9.4, c: WASH.ochre, open: [['win', -6.85, 1.0, 2.6, 3.85, { flung: -1 }], ['door', -4.7, 1.25, 2.2, 0, { leaf: [1, 1, C.green] }], ['arch', -1.6, 3.2, 3.1]], floors: [1.0, 3.7, 6.6], cols: [-11.2, -8.6, -4.05, -0.2, 3, 6.4, 9.2, 11.6], skip: [[-4.05, 1], [-0.2, 1], [-0.2, 3.7], [6.4, 1], [3, 1]], strips: [6.15], scars: 4 });
   DRAW.ivy(b, w.F, 4.55, 0.35, 3.5, 7.4, C.green, [[6.0, 0.8, 7.2, 8.4], [1.3, 3.5, 2.7, 8.4], [-9, 0, 3.4, 2.6]]);
   b.town({ cx: 0, cz: 0, r: 36, n: 24, lo: 10, hi: 15, tower: [15, -36, 36], stack: [-36, 6, 31] });
   skyline(b, [[-10.8, -13.4, 13.85, 1.4, 1.3, 1.6], [2, -12.6, 10, 1.9, 1.5, -1.8], [9.5, -12.6, 10, 1.0, 1.1], [-7, 12.6, 9.4, 1.5, 1.4, 1.9], [6, 12.6, 9.4, 1.9, 1.3, -1.9]]);
@@ -125,7 +137,8 @@ function podworko(b) {
   b.washing(-13, 3.6, 11.5, 3.6, 6.1, [['sheet', 2.0, 1.7, 1.5, C.paper, C.sky], ['shirt', 4.3, 0.75, 0.8, C.red], ['shirt', 5.4, 0.75, 0.75, C.straw], ['trousers', 6.7, 0.55, 1.15, C.navy], ['sock', 12.3, 0.16, 0.4, C.green], ['sock', 12.6, 0.16, 0.4, C.green], ['shirt', 13.1, 0.7, 0.8, C.teal], ['sheet', 14.1, 1.8, 1.35, C.pink], ['sheet', 16.2, 1.7, 1.5, C.straw, C.paper], ['trousers', 18.6, 0.55, 1.1, C.wine], ['shirt', 19.8, 0.7, 0.75, C.paper], ['sheet', 21.2, 1.5, 1.2, C.mint]], true);
   b.washing(-1.9, -12, -1.9, 12, 7.0, [['shirt', 2.6, 0.75, 0.8, C.orange], ['sheet', 4.2, 1.8, 1.4, C.mint, C.paper], ['trousers', 7.0, 0.5, 1.1, C.slate], ['sheet', 9.6, 1.6, 1.5, C.paper], ['sock', 12.2, 0.16, 0.4, C.red], ['sock', 12.5, 0.16, 0.4, C.red], ['shirt', 17.5, 0.7, 0.8, C.violet], ['sheet', 19.0, 1.7, 1.3, C.sky]], true);
   DRAW.doodle(b, w.F, w.U(6.2), 1.0, 0.9, 'cat', C.lead); DRAW.poster(b, w.F, w.U(1.0), 1.1, 0.8, 1.15, ['ZAGINĄŁ', 'KOT'], C.ochre);
-  DRAW.poster(b, s.F, s.U(10.8), 1.0, 0.75, 1.1, ['SKUP', 'MAKULATURY'], C.teal);
+  DRAW.poster(b, s.F, s.U(10.8), 1.0, 0.75, 1.1, ['SKUP', 'MAKULATURY'], C.teal); DRAW.scrawl(b, w.F, 'NIC TU NIE MA', w.U(-7.6), 0.72, 0.3, C.lead); DRAW.cable(b, n.F, [[n.U(-4.0), 3.45], [n.U(3.0), 3.4], [n.U(7.4), 3.5], [n.U(7.4), 5.4]], C.black, true); DRAW.cable(b, w.F, [[w.U(11), 3.45], [w.U(4.2), 3.4], [w.U(-3), 3.48]], C.black);
+  for (const [x, z, u, v] of [[-10.2, 10.3, 0.9, 0.5], [-5.4, 9.5, 0.8, 0.4], [6.5, -4.3, 0.8, 0.4], [0.5, 9.6, 0.6, 0.4], [-8.3, 1.4, 0.7, 0.4]]) WEAR.puddle(b, x, z, u, v, 0, C.grey); WEAR.leaves(b, -12.4, 2.4, -3.8, 11.6, 46); WEAR.leaves(b, 5.4, -5.2, 11.2, 7.8, 40); WEAR.litter(b, -10.6, 7.4, 3); WEAR.litter(b, -0.7, 16.0, 2); WEAR.litter(b, 3.6, -9.2, 2); b.rubble(12.3, 9.4, 0.5); b.rubble(-12.4, -10.2, 0.45); b.litter(-6.4, 12.8, -2.2, 16.6, 9, 'paper');
 
   // ---- cellar: a store room under the north-west corner, two flights lead into it
   b.y = -2.4;
@@ -143,6 +156,7 @@ function podworko(b) {
   b.pipe([[-12.7, -0.45, -9.3], [-6.7, -0.45, -9.3], [-6.7, -0.45, -3.7]], 0.06);
   b.lamp(-9.2, 1.75, -5.2, 'bulb', { top: 2.15, r: 6.5, i: 1.1 }); b.lamp(-11.4, 1.75, -7.4, 'bulb', { top: 2.15, r: 5, i: 0.75 });
   b.indoor(-12.8, -2.4, -9.6, -6.5, -0.2, -3.5);
+  WEAR.puddle(b, -9.9, -5.6, 0.9, 0.5, -2.4, C.ash); WEAR.puddle(b, -7.6, -7.4, 0.5, 0.35, -2.4, C.ash); DRAW.mould(b, b.face('S', 0, 0, -9.6), -7.2, -0.6, 0.5, 18); WEAR.soot(b, b.face('E', -12.8, 0, 0), 7.3, -1.8, 1.1, 1.3, C.brick);
   b.y = 0;
   b.rail(-11.4, 0, -4.3, -11.4, 0, 0.2); b.rail(-12.95, 0, -4.3, -11.4, 0, -4.3); b.rail(-7.3, 0, -8.2, -2.8, 0, -8.2); b.rail(-7.3, 0, -9.7, -2.8, 0, -9.7); b.rail(-7.3, 0, -9.7, -7.3, 0, -8.2);
   DRAW.sign(b, b.face('E', -13, 0, 0), 0.75, 1.5, 0.9, 0.3, 'PIWNICA', C.slate);
@@ -278,7 +292,7 @@ const post = (b, x, z, y0, y1, w = 0.2, c = C.woodD) => b.box(x - w / 2, y0, z -
 function strych(b) {
   const D = b.data;
   D.bounds = { min: [-13.3, -2.5, -9.4], max: [13.3, 6.6, 9.4] };
-  b.env({ sun: { dir: [-0.28, 0.72, 0.64], strength: 1.25 }, ambient: 0.56 });
+  b.env({ sun: { dir: [-0.28, 0.72, 0.64], strength: 0.95 }, ambient: 0.56 });
   const E = 1.9, T = 6.1, roofAt = (z) => T - (Math.abs(z) * (T - E)) / 9;
   b.h = 4.5;
 
@@ -339,7 +353,7 @@ function strych(b) {
   // Middle west: chimney, washing, forgotten furniture.
   b.at(-4.7, 0, 0.6, 0, () => b.put('chimney', 0, 0, 0, { w: 1.0, d: 1.7, h: 5.8 }));
   b.washing(-12.9, 1.9, -5.3, 1.9, 2.15, [['sheet', 1.0, 1.7, 1.5, C.paper, C.pink], ['shirt', 3.1, 0.6, 0.65, C.blue], ['sheet', 4.1, 1.5, 1.45, C.mint], ['sock', 6.0, 0.12, 0.3, C.red], ['sock', 6.2, 0.12, 0.3, C.red]]); b.washing(-8.3, -4.2, -8.3, 4.1, 2.2, [['trousers', 0.8, 0.42, 0.95, C.slate], ['sheet', 1.6, 1.5, 1.5, C.sky, C.paper], ['shirt', 6.7, 0.6, 0.65, C.ochre]]);
-  b.put('sofa', -12.4, -1.6, 90, { c: C.wine }); b.rug(-12.0, -2.8, -9.6, -0.6, C.teal, C.cream); b.put('tv', -10.2, 3.75, 180); b.put('crate', -9.4, 0.2, 0, { w: 1.0, h: 1.1, d: 1.0, mark: 'KSIĄŻKI' }); b.put('trunk', -6.2, -3.8, 0, { c: C.green }); b.put('mannequin', -3.4, 3.4, 0); b.put('crate', -1.6, 3.4, 0, { w: 0.95, h: 1.0, d: 0.9 }); b.put('carton', -1.55, 3.4, 10, { y: 1.0, w: 0.5, h: 0.35, d: 0.4, deco: true });
+  b.model('sofaOld', -12.4, -1.6, 270, { core: 'sofa', w: 1.6, c: C.wine }); b.rug(-12.0, -2.8, -9.6, -0.6, C.teal, C.cream); b.model('tvOld', -10.2, 3.75, 0, { core: 'tv' }); b.put('crate', -9.4, 0.2, 0, { w: 1.0, h: 1.1, d: 1.0, mark: 'KSIĄŻKI' }); b.put('trunk', -6.2, -3.8, 0, { c: C.green }); b.put('mannequin', -3.4, 3.4, 0); b.put('crate', -1.6, 3.4, 0, { w: 0.95, h: 1.0, d: 0.9 }); b.put('carton', -1.55, 3.4, 10, { y: 1.0, w: 0.5, h: 0.35, d: 0.4, deco: true });
   b.lamp(-9.6, 3.1, -1.2, 'shade', { top: 5.0, r: 7, i: 0.95, shade: C.teal }); b.lamp(-2.2, 2.9, 0.6, 'bulb', { top: 5.2, r: 6, i: 0.85 });
   // South aisle, west.
   boards(b, false, -10.75, 6.3, 9, { ...cell, open: [['door', 7.1, 1.2, 2.12, 0, { trim: false }]], y1: 2.2 });
@@ -361,7 +375,7 @@ function strych(b) {
   b.y = L; b.put('bed', 6.0, 2.3, 90, { w: 1.1, d: 1.9, c: C.orange }); b.put('trunk', 11.0, -2.9, 0, { c: C.teal }); b.at(11.0, 0.5 + L, -2.9, 0, () => b.put('gramophone', 0, 0, 0)); b.put('crate', 6.6, -2.7, 0, { w: 1.1, h: 0.95, d: 0.9 }); b.put('crate', 11.6, 2.6, 0, { w: 0.9, h: 1.0, d: 0.9, mark: 'LISTY' }); b.put('carton', 12.5, -1.6, 0, { w: 0.6, h: 0.7, d: 0.7 });
   b.lamp(10.6, 2.0, 0, 'shade', { top: 2.55, r: 6, i: 0.9, shade: C.green }); b.y = 0;
   // North-east and south-east.
-  b.put('wardrobe', 3.9, -8.3, 0, { w: 1.5, h: 1.95 }); b.put('wardrobe', 9.6, -5.6, 270, { w: 1.4, c: C.wood }); b.put('crate', 6.0, -5.2, 0, { w: 1.1, h: 1.1, d: 1.0, mark: 'OSTROŻNIE' }); b.put('crate', 6.95, -5.1, 0, { w: 0.7, h: 0.6, d: 0.7 }); b.put('barrel', 1.0, -8.3, 0, { c: C.teal }); b.put('pram', 12.1, -5.35, 200); b.put('trunk', 7.6, -8.6, 0, { c: C.wine }); b.put('carton', 12.4, -8.5, 0, { w: 0.8, h: 0.55, d: 0.6 }); b.put('ladder', 1.0, -4.2, 90, { h: 2.8, lean: 0.6 });
+  b.put('wardrobe', 3.9, -8.3, 0, { w: 1.5, h: 1.95 }); b.put('wardrobe', 9.6, -5.6, 270, { w: 1.4, c: C.wood }); b.put('crate', 6.0, -5.2, 0, { w: 1.1, h: 1.1, d: 1.0, mark: 'OSTROŻNIE' }); b.put('crate', 6.95, -5.1, 0, { w: 0.7, h: 0.6, d: 0.7 }); b.put('barrel', 1.0, -8.3, 0, { c: C.teal }); b.model('pram', 12.1, -5.35, 20, { core: 'pram' }); b.put('trunk', 7.6, -8.6, 0, { c: C.wine }); b.put('carton', 12.4, -8.5, 0, { w: 0.8, h: 0.55, d: 0.6 }); b.put('ladder', 1.0, -4.2, 90, { h: 2.8, lean: 0.6 });
   b.lamp(3.0, 2.9, -6.0, 'bulb', { top: 3.3, r: 6, i: 0.85 }); b.lamp(10.8, 2.6, -6.4, 'bulb', { top: 3.1, r: 5.5, i: 0.85 });
   b.put('workbench', 3.2, 8.6, 180, { w: 1.9 }); b.at(3.2, 1.0, 8.98, 180, () => b.put('toolwall', 0, 0, 0)); b.put('crate', 6.3, 5.7, 0, { w: 1.2, h: 1.05, d: 1.0, mark: 'SZKŁO' }); b.put('crate', 2.6, 5.4, 0, { w: 0.9, h: 0.9, d: 0.9 }); b.put('dresser', 6.9, 8.72, 180, { c: C.blue }); b.put('sacks', 10.7, 8.6, 180, { n: 2 }); b.put('mannequin', 1.0, 3.3, 0, { c: C.teal }); b.put('crate', 2.4, 2.9, 0, { w: 1.0, h: 1.1, d: 1.0 }); b.put('stool', 4.6, 7.6, 0); b.put('carton', 9.72, 4.0, 6, { w: 0.8, h: 0.95, d: 0.6 });
   b.lamp(4.2, 2.7, 6.2, 'bulb', { top: 3.1, r: 6, i: 0.9 }); b.lamp(9.4, 2.5, 6.6, 'bulb', { top: 2.95, r: 5.5, i: 0.85 });
@@ -370,6 +384,10 @@ function strych(b) {
   const nf = b.face('N', 0, 0, 9), sf = b.face('S', 0, 0, -9);
   DRAW.poster(b, nf, 0.6, 0.6, 0.75, 1.05, ['CYRK', 'JUTRO'], C.red); nf.text('HENIO 1961', 11.9, 1.2, 0.17, C.paper); DRAW.doodle(b, sf, 1.5, 0.5, 0.9, 'house', C.paper); DRAW.doodle(b, sf, 9.6, 0.5, 0.9, 'figure', C.paper); DRAW.doodle(b, b.face('E', -13, 0, 0), 5.6, 0.4, 0.9, 'sun', C.straw);
   DRAW.sign(b, b.face('W', -0.15, 0, 0, fire), 5.9, 1.55, 0.9, 0.3, 'NIE PALIĆ', C.red);
+  // The roof leaks: a bucket under each skylight, wet boards around it.
+  for (const [x, z, c] of [[-9.0, 6.5, C.slate], [3.1, 6.3, C.teal], [-3.9, -1.9, C.ash], [9.0, 5.0, C.slate]]) { WEAR.puddle(b, x + 0.1, z + 0.1, 0.55, 0.4, 0, C.wood); b.tube(x, 0, z, x, 0.27, z, 0.12, c, { n: 10, r1: 0.15, caps: false }); b.face('U', x, 0.2, z).ell(0, 0, 0.14, 0.14, [0.45, 0.50, 0.52], { n: 10 }); b.tube(x, 0.27, z, x, 0.29, z, 0.16, C.iron, { n: 10, caps: false }); }
+  b.litter(-12.6, -8.6, -3.8, 8.6, 34, 'paper'); b.litter(0.6, -8.6, 12.6, 8.6, 30, 'paper'); b.litter(-12, -4, 12, 4, 40, 'plaster'); b.rubble(5.0, -8.2, 0.5); b.rubble(-1.2, 7.9, 0.45);
+  DRAW.mould(b, nf, 6.6, 1.55, 0.5, 20); DRAW.mould(b, sf, -11.4, 1.5, 0.5, 20); DRAW.mould(b, b.face('E', -13, 0, 0), -7.6, 1.6, 0.6, 22); DRAW.runs(b, b.face('W', 13, 0, 0), -6.2, 1.15, 0.7, 0.9); DRAW.runs(b, b.face('W', 13, 0, 0), 1.5, 1.05, 0.6, 0.8); DRAW.scrawl(b, b.face('S', 0, 0, -9), 'ZIMNO', 6.6, 0.8, 0.3, C.lead); WEAR.soot(b, b.face('S', 0, 0, 1.45), -4.7, 0.75, 0.7, 1.5, C.brick);
   // Cobwebs in two corners.
   for (const [x, z, s, r] of [[-12.95, -8.95, 1, 1], [12.95, 8.95, -1, -1]]) for (let i = 1; i < 4; i++) { const k = i * 0.22; b.beam(x, 1.85 - k * 0.2, z + r * k, x + s * k, 1.85 - k * 0.2, z, 0.006, 0.006, C.paper, { caps: false }); b.beam(x, 1.85, z, x + s * 0.7 * (i / 3), 1.5, z + r * 0.7 * (1 - i / 4), 0.006, 0.006, C.paper, { caps: false }); }
   b.indoor(-13, -2.1, -9, 13, 6.2, 9);
@@ -388,18 +406,18 @@ function strych(b) {
 function kamienica(b) {
   const D = b.data;
   D.bounds = { min: [-21.4, -0.5, -17.4], max: [21.4, 14.6, 18.6] };
-  b.env({ sun: { dir: [0.5, 0.72, 0.48], strength: 1 }, ambient: 0.6 });
+  b.env({ sun: { dir: [0.5, 0.72, 0.48], strength: 0.75 }, ambient: 0.62 });
   const H = 3.2, S = 0.25, wx = 13.65, wz = 7.65;
 
   // ---- town around the house
   b.keep(-5.2, 10.6, -1.5, 17.8, 0);
-  b.floor(-21, 8, 21, 10.4, 'tiles', { t: S, c: C.grey, w: 0.6, ceil: false }); b.floor(-21, 10.4, 21, 18.2, 'cobbles', { t: S, c: C.ash, ceil: false }); b.floor(-21, -17, 21, -8, 'cobbles', { t: S, c: C.sand, ceil: false, dens: 0.8 });
-  b.floor(-21, -8, -14, 8, 'grass', { t: S, c: C.mint, ceil: false, dens: 0.7 }); b.floor(14, -8, 21, 8, 'concrete', { t: S, c: C.grey, ceil: false });
-  const sh = tenement(b, 'N', 18.2, -21, 21, { y1: 9.8, c: C.sky, floors: [4.1, 7.0], cols: [-19, -16.2, -13.4, -9.6, -6.8, -4, 0, 2.8, 5.6, 9.4, 12.2, 15, 18.6], strips: [3.35, 6.5], scars: 3 });
-  const nh = tenement(b, 'S', -17, -21, 21, { y1: 9.2, c: C.rose, floors: [1.1, 4.0, 6.8], cols: [-19, -15.8, -12.6, -9.4, -3, 0.2, 3.4, 9.8, 13, 16.2, 19.2], skip: [[-12.6, 1.1], [3.4, 1.1], [16.2, 1.1]], strips: [3.4], scars: 6 });
-  const we = tenement(b, 'E', -21, -17, 18.2, { y1: 9.2, c: C.straw, floors: [4.0, 6.8], cols: [-14, -10.6, -7.2, -3.8, -0.4, 3, 6.4, 12.6, 16], strips: [3.4], scars: 5 });
-  const ea = tenement(b, 'W', 21, -17, 18.2, { y1: 9.8, c: C.mint, floors: [1.1, 4.1, 7.0], cols: [-14.4, -11, -7.6, -4.2, 0.6, 4, 12.4, 15.8], strips: [3.4], scars: 5 });
-  b.town({ cx: 0, cz: 0, r: 40, n: 34, lo: 7, hi: 12.5, tower: [-34, -40, 33], stack: [47, -18, 29] });
+  b.floor(-21, 8, 21, 10.4, 'tiles', { t: S, c: C.grey, w: 0.6, ceil: false }); b.floor(-21, 10.4, 21, 18.2, 'cobbles', { t: S, c: C.ash, ceil: false, dens: 0.6 }); b.floor(-21, -17, 21, -8, 'cobbles', { t: S, c: C.sand, ceil: false, dens: 0.42 });
+  b.floor(-21, -8, -14, 8, 'grass', { t: S, c: [0.60, 0.57, 0.44], ceil: false, dens: 0.5 }); b.floor(14, -8, 21, 8, 'concrete', { t: S, c: C.grey, ceil: false });
+  const sh = tenement(b, 'N', 18.2, -21, 21, { y1: 9.8, c: WASH.grey, floors: [4.1, 7.0], cols: [-19, -16.2, -13.4, -9.6, -6.8, -4, 0, 2.8, 5.6, 9.4, 12.2, 15, 18.6], strips: [3.35, 6.5], scars: 3 });
+  const nh = tenement(b, 'S', -17, -21, 21, { y1: 9.2, c: WASH.brown, floors: [1.1, 4.0, 6.8], cols: [-19, -15.8, -12.6, -9.4, -3, 0.2, 3.4, 9.8, 13, 16.2, 19.2], skip: [[-12.6, 1.1], [3.4, 1.1], [16.2, 1.1]], strips: [3.4], scars: 6 });
+  const we = tenement(b, 'E', -21, -17, 18.2, { y1: 9.2, c: WASH.straw, floors: [4.0, 6.8], cols: [-14, -10.6, -7.2, -3.8, -0.4, 3, 6.4, 12.6, 16], strips: [3.4], scars: 5 });
+  const ea = tenement(b, 'W', 21, -17, 18.2, { y1: 9.8, c: WASH.green, floors: [1.1, 4.1, 7.0], cols: [-14.4, -11, -7.6, -4.2, 0.6, 4, 12.4, 15.8], strips: [3.4], scars: 5 });
+  b.town({ cx: 0, cz: 0, r: 40, n: 27, lo: 7, hi: 12.5, tower: [-34, -40, 33], stack: [47, -18, 29] });
   skyline(b, [[-14, 18.9, 9.8, 1.8, 1.4, 2], [6, 18.9, 9.8, 1.4, 1.2, -1.8], [-10, -17.7, 9.2, 1.4, 1.4, 2], [13, -17.7, 9.2, 1.9, 1.2, -2]]);
   for (const [x, z, d, y] of [[-11.4, 18.2, 'N', 9.4], [7.5, 18.2, 'N', 9.4], [-6.2, -17, 'S', 8.8], [6.6, -17, 'S', 8.8], [-21, 9.6, 'E', 8.8], [21, 8.2, 'W', 9.4]]) b.drain(x, z, 0, y, d);
   // Shop fronts across the street: painted on, nobody is in.
@@ -409,10 +427,10 @@ function kamienica(b) {
     b.vis(x - w / 2 + 0.1, 2.28, 17.55, x + w / 2 - 0.1, 2.36, 18.2, c, { under: true });
   }
   shutDoor(nh.F, -13.1, 0, C.green, '3'); shutDoor(nh.F, 2.9, 0, C.wine, '5'); shutDoor(nh.F, 15.7, 0, C.navy, '7'); shutDoor(we.F, 9.0, 0, C.woodD, '21', 1.4, 2.4); shutDoor(ea.F, 7.6, 0, C.teal, '9', 1.3, 2.3);
-  DRAW.poster(b, we.F, -1.0, 0.9, 1.0, 1.4, ['WIELKI BAL', 'SOBOTA'], C.violet); DRAW.poster(b, we.F, 0.2, 0.95, 0.9, 1.3, ['KINO', 'LATO'], C.teal); DRAW.doodle(b, ea.F, -2.4, 0.7, 1.1, 'sun', C.red); DRAW.doodle(b, ea.F, -1.0, 0.6, 1.0, 'figure', C.navy); DRAW.doodle(b, nh.F, -7.6, 0.7, 1.0, 'house', C.lead); nh.F.text('GÓRĄ NASI!', 5.6, 1.3, 0.26, C.navy, { w: 0.03 });
+  DRAW.poster(b, we.F, -1.0, 0.9, 1.0, 1.4, ['ZEBRANIE', 'LOKATORÓW'], C.slate); DRAW.poster(b, we.F, 0.2, 0.95, 0.9, 1.3, ['KINO', 'REMONT'], C.wine); DRAW.doodle(b, ea.F, -2.4, 0.7, 1.1, 'sun', C.red); DRAW.doodle(b, ea.F, -1.0, 0.6, 1.0, 'figure', C.navy); DRAW.doodle(b, nh.F, -7.6, 0.7, 1.0, 'house', C.lead); DRAW.scrawl(b, nh.F, 'KIEDY REMONT', 5.4, 1.2, 0.32, C.lead); DRAW.cable(b, we.F, [[we.U(-12), 3.6], [we.U(-3), 3.66], [we.U(8.4), 3.6]], C.black, true);
 
   // ---- the house: outer walls storey by storey
-  const idF = b.nid(), face = C.ochre, inner = { c: C.cream }, wood = { c: C.woodL };
+  const idF = b.nid(), face = WASH.ochre, inner = { c: C.cream }, wood = { c: C.woodL };
   const O = (k, neg) => ({ t: 0.35, y0: k * H, y1: (k + 1) * H, s: ['brick', face], id: idF, ends: '', [neg ? 'neg' : 'pos']: k ? { c: face } : { c: dim(face, 0.93), bands: [{ to: 0.6, c: C.ash }] }, [neg ? 'pos' : 'neg']: { c: k === 2 ? C.white : C.cream } });
   const gl = { glass: true }, op = {}, fl = { flung: 1 };
   const so = [
@@ -434,17 +452,22 @@ function kamienica(b) {
   }
   for (const y of [3.2, 6.4]) { const d = 0.1, c = dim(face, 1.05); b.vis(-14 - d, y - 0.12, 8, 14 + d, y + 0.08, 8 + d, c, { under: true }); b.vis(-14 - d, y - 0.12, -8 - d, 14 + d, y + 0.08, -8, c, { under: true }); b.vis(-14 - d, y - 0.12, -8, -14, y + 0.08, 8, c, { under: true }); b.vis(14, y - 0.12, -8, 14 + d, y + 0.08, 8, c, { under: true }); }
   const FS = b.face('S', 0, 0, 8, idF), FN = b.face('N', 0, 0, -8, idF), FW = b.face('W', -14, 0, 0, idF), FE = b.face('E', 14, 0, 0, idF);
-  for (const [x0, x1, t, c] of [[-13.2, -6.6, 'KWIATY', C.green], [-1.6, 6.2, 'BAR MLECZNY', C.wine], [6.9, 13.2, 'KRAWIEC', C.navy]]) { FS.rect(x0, 2.42, x1, 3.0, c, { l: 2 }).rect(x0 + 0.05, 2.47, x1 - 0.05, 2.95, dim(c, 1.15), { l: 3 }).text(t, (x0 + x1) / 2, 2.56, 0.3, C.paper, { mid: true, l: 4, w: 0.045 }); }
+  for (const [x0, x1, t, c] of [[-13.2, -6.6, 'KWIATY', C.moss], [-1.6, 6.2, 'BAR MLECZNY', C.wine], [6.9, 13.2, 'KRAWIEC', C.navy]]) { FS.rect(x0, 2.42, x1, 3.0, c, { l: 2 }).rect(x0 + 0.05, 2.47, x1 - 0.05, 2.95, dim(c, 1.15), { l: 3 }).text(t, (x0 + x1) / 2, 2.56, 0.3, C.paper, { mid: true, l: 4, w: 0.045 }); }
   for (const [F, u, v, a, e] of [[FS, -7.6, 5.0, 0.4, 0.35], [FS, 13.4, 8.3, 0.36, 0.4], [FN, 9.6, 5.2, 0.55, 0.4], [FN, -8.2, 8.2, 0.5, 0.35], [FW, 0.6, 1.6, 0.7, 0.5], [FW, -0.4, 5.4, 0.6, 0.4], [FE, 0.8, 1.7, 0.7, 0.45], [FE, -0.6, 7.9, 0.6, 0.4], [FN, 1.2, 1.7, 0.4, 0.45]]) b.scar(F, u, v, a, e);
   for (let i = 0; i < 6; i++) { b.crack(FS, [-10.8, -2.1, 5.8, 10.6, -7.3, 2.9][i], [5.9, 6.1, 5.7, 9.0, 8.9, 9.2][i], 1.2, dim(face, 0.6)); b.crack(FN, [-12, -7, 3.4, 8.8, 11.6, 0.9][i], [2.9, 6.0, 9.0, 3.0, 6.0, 6.2][i], 1.3, dim(face, 0.6)); }
+  // The flower shop has given up: boards over its windows. Rain, soot and forty years on the rest.
+  b.planks(FS, -12.8, 0.6, 2.0, 1.7, { miss: [3], c: C.woodD }); b.planks(FS, -10.4, 0.6, 1.7, 1.7, { miss: [1, 5], c: C.woodD }); DRAW.notice(b, FS, -8.75, 1.3, 0.34, 0.46, 'memo');
+  { const r = b.rng, band = b.kin(idF, 1), SF = b.face('S', 0, 0, 8, band), NF = b.face('N', 0, 0, -8, band); for (const x of [-11.8, -9.2, -5.8, -3.2, -0.4, 4.2, 7.0, 9.6, 12.2]) for (const y of [H + 0.9, H * 2 + 0.9]) if (r.next() < 0.7) { WEAR.streak(b, FS, x + r.range(-0.4, 0.4), y, r.range(0.4, 0.75), 0.3, face); WEAR.streak(b, FN, x + r.range(-0.4, 0.4), y, r.range(0.4, 0.75), 0.3, face); }
+    for (const x of [-13.2, -6.0, 6.4, 13.0]) WEAR.damp(b, SF, x, 0, r.range(0.8, 1.4), 0.5, C.ash); for (const x of [-12.4, -9.4, -1.2, 4.0, 8.2, 12.6]) WEAR.damp(b, NF, x, 0, r.range(1.0, 1.8), 0.55, C.ash); for (const [x, y] of [[-13.4, 9.5], [-7.8, 9.5], [2.6, 9.5], [7.9, 9.5], [13.4, 9.5]]) { WEAR.streak(b, FS, x, y, r.range(1.4, 2.8), 0.5, face); WEAR.streak(b, FN, x, y, r.range(1.4, 2.8), 0.5, face); }
+    for (const u of [-6.4, 0.6, 6.6]) { WEAR.damp(b, FW, u, 0.6, 1.8, 0.9, dim(face, 0.93)); WEAR.damp(b, FE, -u, 0.6, 1.6, 0.8, dim(face, 0.93)); } DRAW.scrawl(b, FW, 'TU BYŁ OGRÓD', -1.6, 1.0, 0.3, C.wine); DRAW.cable(b, FN, [[-5.6, 3.0], [1.4, 3.05], [6.8, 2.98], [6.8, 5.6]], C.black, true); }
   b.drain(-13.8, 8, 0, 9.6, 'S'); b.drain(13.8, 8, 0, 9.6, 'S'); b.drain(-1.5, -8, 0, 9.6, 'N');
   DRAW.sign(b, FS, -5.6, 1.9, 0.42, 0.42, '7', C.navy); DRAW.sign(b, FN, 5.4, 1.7, 0.9, 0.3, 'PODWÓRZE', C.slate);
 
   // ---- slabs
   const well = [-1.8, -wz, 0.9, -3.7], f = (x0, z0, x1, z1, kind, o) => b.floor(x0, z0, x1, z1, kind, { t: S, ceil: C.paper, ...o });
-  b.y = 0; f(-14, 0, -5, 8, 'checker', { c: C.paper, c2: C.sage, w: 0.45, ceil: false }); f(-14, -8, -5, 0, 'concrete', { ceil: false }); f(-5, -8, -2, 8, 'cobbles', { c: C.grey, ceil: false, dens: 1.4 }); f(-2, -8, 3.5, 0, 'checker', { c: C.cream, c2: C.wine, w: 0.42, ceil: false }); f(-2, 0, 6.5, 8, 'checker', { c: C.paper, c2: C.sky, w: 0.5, ceil: false }); f(3.5, -8, 8.7, 0, 'tiles', { c: C.white, w: 0.4, ceil: false }); f(6.5, 0, 14, 8, 'boards', { c: C.wood, ceil: false }); f(8.7, -8, 14, 0, 'boards', { c: C.woodD, ceil: false });
-  b.y = H; f(-wx, 0, -1.9, wz, 'boards', { c: C.wood }); f(-wx, -wz, -6.5, 0, 'boards', { c: C.woodL, dir: 'z' }); f(-6.5, -wz, -1.9, 0, 'checker', { c: C.paper, c2: C.teal, w: 0.42 }); f(-1.9, -wz, 3.5, 0, 'checker', { c: C.cream, c2: C.wine, w: 0.42, holes: [well], edge: C.cream }); f(-1.9, 0, 5.3, wz, 'boards', { c: C.woodL }); f(5.3, 0, wx, wz, 'boards', { c: C.wood, dir: 'z' }); f(3.5, -wz, 8.9, 0, 'checker', { c: C.paper, c2: C.ochre, w: 0.42 }); f(8.9, -wz, wx, 0, 'tiles', { c: C.sky, w: 0.36 });
-  b.y = H * 2; f(-wx, -wz, -1.9, wz, 'boards', { c: C.woodL }); f(-1.9, -wz, 3.5, 0, 'checker', { c: C.cream, c2: C.wine, w: 0.42, holes: [well], edge: C.cream }); f(-1.9, 0, 5.3, wz, 'boards', { c: C.wood, dir: 'z' }); f(3.5, -wz, wx, 0, 'boards', { c: C.woodL }); f(5.3, 0, wx, wz, 'boards', { c: C.woodD });
+  b.y = 0; f(-14, 0, -5, 8, 'checker', { c: C.paper, c2: C.sage, w: 0.54, ceil: false }); f(-14, -8, -5, 0, 'concrete', { ceil: false }); f(-5, -8, -2, 8, 'cobbles', { c: C.grey, ceil: false, dens: 1.4 }); f(-2, -8, 3.5, 0, 'checker', { c: C.cream, c2: C.wine, w: 0.54, ceil: false }); f(-2, 0, 6.5, 8, 'checker', { c: C.paper, c2: C.sky, w: 0.5, ceil: false }); f(3.5, -8, 8.7, 0, 'tiles', { c: C.white, w: 0.5, ceil: false }); f(6.5, 0, 14, 8, 'boards', { c: C.wood, ceil: false }); f(8.7, -8, 14, 0, 'boards', { c: C.woodD, ceil: false });
+  b.y = H; f(-wx, 0, -1.9, wz, 'boards', { c: C.wood }); f(-wx, -wz, -6.5, 0, 'boards', { c: C.woodL, dir: 'z' }); f(-6.5, -wz, -1.9, 0, 'checker', { c: C.paper, c2: C.teal, w: 0.54 }); f(-1.9, -wz, 3.5, 0, 'checker', { c: C.cream, c2: C.wine, w: 0.54, holes: [well], edge: C.cream }); f(-1.9, 0, 5.3, wz, 'boards', { c: C.woodL }); f(5.3, 0, wx, wz, 'boards', { c: C.wood, dir: 'z' }); f(3.5, -wz, 8.9, 0, 'checker', { c: C.paper, c2: C.ochre, w: 0.54 }); f(8.9, -wz, wx, 0, 'tiles', { c: C.sky, w: 0.5 });
+  b.y = H * 2; f(-wx, -wz, -1.9, wz, 'boards', { c: C.woodL }); f(-1.9, -wz, 3.5, 0, 'checker', { c: C.cream, c2: C.wine, w: 0.54, holes: [well], edge: C.cream }); f(-1.9, 0, 5.3, wz, 'boards', { c: C.wood, dir: 'z' }); f(3.5, -wz, wx, 0, 'boards', { c: C.woodL }); f(5.3, 0, wx, wz, 'boards', { c: C.woodD });
   b.y = H * 3; f(-14, -8, 14, 8, 'concrete', { c: C.slate, holes: [well], edge: C.cream, dens: 0.8 });
 
   // ---- main stairs, ground to roof
@@ -483,6 +506,8 @@ function kamienica(b) {
     DRAW.meters(b, pe, 4.4, 1.25, 5); b.pipe([[-4.86, 2.78, -7.6], [-4.86, 2.78, 7.6]], 0.055, C.ash); b.pipe([[-2.14, 2.62, -7.6], [-2.14, 2.62, -2.4], [-2.14, 1.1, -2.4]], 0.04, C.slate);
     b.scar(pw, 0.5, 1.5, 0.55, 0.36); b.scar(pw, -6.1, 1.2, 0.45, 0.3); b.scar(pe, -6.4, 1.45, 0.5, 0.35); b.scar(pe, 6.9, 1.0, 0.4, 0.3);
     pe.text('KOCHAM ZOSIĘ', -5.5, 1.5, 0.17, C.wine, { w: 0.02 }); DRAW.doodle(b, pw, 1.9, 0.75, 0.8, 'cat', C.navy); DRAW.doodle(b, pw, -1.1, 0.8, 0.55, 'heart', C.red); DRAW.poster(b, pw, -5.1, 1.0, 0.8, 1.1, ['ZBIÓRKA', 'ZŁOMU'], C.teal);
+    DRAW.fitting(b, pe, 6.6, 1.7, 'fuse'); DRAW.fitting(b, pw, 3.6, 1.8, 'gas'); DRAW.cable(b, pe, [[-7.4, 2.4], [-1.4, 2.36], [4.2, 2.42]], C.black); DRAW.runs(b, pw, -4.0, 2.7, 1.0, 1.3); WEAR.soot(b, pw, 5.6, 0.7, 0.8, 1.6, C.ochre); DRAW.scrawl(b, pw, 'CIEMNO', 6.0, 1.9, 0.24, C.lead); b.wires(-3.9, 4.9, 0.7, 3, 2.95);
+    for (let k = 0; k < 3; k++) { const F = at(k, 'E', -1.8, 0), E = at(k, 'W', 0.9, 0); DRAW.cable(b, F, [[4.2, 2.5], [7.4, 2.44]], C.black); DRAW.mould(b, E, -6.9, 2.6, 0.4, 14); DRAW.runs(b, F, 5.0, 2.9, 0.7, 1.1); } DRAW.fitting(b, at(0, 'N', 0, -0.1), 1.4, 1.75, 'fuse'); DRAW.fitting(b, at(1, 'N', 0, -0.1), -1.65, 1.4, 'bell'); DRAW.fitting(b, at(2, 'N', 0, -0.1), -2.65, 1.4, 'bell');
     // Stair hall: which floor is it, notices, damp.
     ['0', 'I', 'II'].forEach((t, k) => { const F = at(k, 'N', 0, -0.1); F.ell(-3.0, 1.95, 0.27, 0.27, C.moss, { l: 2, n: 16 }).text(t, -3.0, 1.82, 0.26, C.paper, { mid: true, l: 4, w: 0.036 }); if (!k) b.scar(at(k, 'E', 1.1, 0), 5.3, 1.8, 0.5, 0.34); b.scar(at(k, 'W', 0.9, 0), -6.6, 2.0, 0.42, 0.3); });
     DRAW.board(b, at(0, 'N', 0, -0.1), -1.35, 1.3, 1.25, 0.8); b.crack(at(1, 'E', -1.8, 0), 0.9, 2.7, 1.1, C.ash); b.crack(at(2, 'E', -1.8, 0), 6.4, 2.6, 1.2, C.ash);
@@ -516,7 +541,7 @@ function kamienica(b) {
   b.put('stove', -6.0, -5.0, 90); b.put('sink', -3.2, -7.3, 0, { w: 1.4 }); b.put('table', -4.2, -4.6, 0, { cloth: C.red, set: true }); b.put('chair', -5.1, -4.6, 90); b.put('fridge', -2.4, -4.2, 270); b.lamp(-4.2, 2.1, -4.4, 'dish', { top: 2.95, r: 6, i: 1.0, shade: C.red });
   b.put('shelf', -13.3, -5.8, 90, { w: 1.9, h: 2.1, kind: 'books' }); b.put('shelf', -10.2, -7.45, 0, { w: 1.5, h: 2.1, kind: 'books' }); b.put('desk', -8.6, -4.4, 180, { stuff: 'type' }); b.put('chair', -8.6, -5.1, 0); b.put('piano', -9.2, -0.5, 180); b.rug(-12.2, -5.0, -9.8, -2.0, C.wine, C.straw); b.put('sofa', -13.0, -2.5, 90, { w: 1.1, c: C.ochre }); b.lamp(-9.9, 2.2, -3.8, 'dish', { top: 2.95, r: 6.5, i: 1.0, shade: C.green });
   b.put('bed', -12.6, 3.6, 90, { c: C.violet }); b.put('wardrobe', -8.4, 1.6, 270, { w: 1.5 }); b.put('dresser', -10.4, 0.42, 0, { c: C.white }); b.put('plant', -13.2, 7.1, 0, { h: 1.0 }); b.rug(-11.2, 3.0, -9.2, 6.0, C.navy, C.pink); b.put('trunk', -10.9, 7.1, 180); b.lamp(-10.6, 2.2, 3.8, 'dish', { top: 2.95, r: 6.5, i: 0.95, shade: C.violet });
-  b.put('sofa', -4.8, 4.2, 180, { c: C.sage }); b.put('tv', -5.2, 0.5, 0); b.put('tilestove', -2.4, 7.2, 180); b.rug(-6.8, 1.4, -3.4, 3.6, C.red, C.cream); b.put('shelf', -7.55, 2.6, 90, { w: 1.6, h: 1.9, kind: 'mix' }); b.put('table', -5.9, 6.3, 0, { w: 1.3, cloth: C.paper, set: true }); b.lamp(-4.9, 2.15, 3.8, 'dish', { top: 2.95, r: 7, i: 1.05, shade: C.ochre });
+  b.put('sofa', -4.8, 4.2, 180, { c: C.sage }); b.model('tvOld', -5.2, 0.5, 180, { core: 'tv' }); b.put('tilestove', -2.4, 7.2, 180); b.rug(-6.8, 1.4, -3.4, 3.6, C.red, C.cream); b.put('shelf', -7.55, 2.6, 90, { w: 1.6, h: 1.9, kind: 'mix' }); b.put('table', -5.9, 6.3, 0, { w: 1.3, cloth: C.paper, set: true }); b.lamp(-4.9, 2.15, 3.8, 'dish', { top: 2.95, r: 7, i: 1.05, shade: C.ochre });
   b.put('bathtub', 2.9, -6.6, 0); b.put('basin', 1.4, -7.3, 0); b.put('toilet', 1.5, -5.6, 90); b.lamp(2.2, 2.4, -5.6, 'bulb', { top: 2.95, r: 4.5, i: 0.9 });
   b.put('sofa', 3.7, 2.2, 270, { w: 1.9, c: C.blue }); b.put('table', 0.4, 2.6, 0, { w: 0.9, set: true }); b.put('dresser', -1.5, 1.6, 90, { c: C.woodD }); b.put('crate', -0.9, 5.7, 0, { w: 1.0, h: 0.95, d: 0.9 }); b.rug(0.2, 4.2, 3.0, 6.4, C.teal, C.cream); b.put('shelf', 4.95, 6.0, 270, { w: 1.6, h: 1.9, kind: 'books' }); b.lamp(1.8, 2.15, 4.0, 'dish', { top: 2.95, r: 7, i: 1.05, shade: C.teal });
   b.put('stove', 4.0, -5.6, 90); b.put('sink', 4.5, -3.8, 90, { w: 1.2, c: C.ochre }); b.put('table', 7.4, -3.6, 0, { cloth: C.straw, set: true }); b.put('chair', 7.4, -2.9, 180); b.put('fridge', 8.5, -7.2, 270); b.lamp(6.4, 2.2, -4.0, 'dish', { top: 2.95, r: 6.5, i: 1.0, shade: C.orange });
@@ -525,6 +550,7 @@ function kamienica(b) {
   const pics = [[b.face('S', 0, H, 0.1), -9.0, 1.35, 0.55, 0.7, 1], [b.face('S', 0, H, 0.1), 3.2, 1.3, 0.9, 0.65, 0], [b.face('E', -1.8, H, 0), -5.6, 1.3, 0.6, 0.8, 2], [b.face('N', 0, H, -0.1), 7.3, 1.3, 0.8, 0.6, 0], [b.face('W', -2.0, H, 0), 1.2, 1.35, 0.6, 0.75, 1], [b.face('S', 0, H, 0.1), 6.0, 1.3, 0.5, 0.65, 2], [b.face('E', 5.4, H, 0), -4.4, 1.35, 0.7, 0.55, 0], [b.face('W', 8.8, H, 0), -5.4, 1.35, 0.5, 0.6, 2]]; for (const [F, u, v, w, h, k] of pics) DRAW.frame(b, F, u, v, w, h, k);
 
   // ---- second floor furniture
+  b.litter(3.8, 0.4, 13.2, 7.2, 10, 'paper', H * 2); b.litter(3.8, -7.4, 13.2, -0.4, 26, 'plaster', H * 2); b.rubble(9.0, -6.2, 0.6, C.sand, H * 2); b.rubble(12.4, 6.6, 0.55, C.sand, H * 2);
   b.y = H * 2;
   const easel = (x, z, r, c) => b.at(x, b.y, z, r, () => { b.hull(-0.4, 0, -0.35, 0.4, 1.7, 0.3); for (const s of [-1, 1]) b.beam(s * 0.38, 0, 0.25, s * 0.08, 1.85, -0.05, 0.04, 0.04, C.woodD); b.beam(0, 0, -0.45, 0, 1.8, -0.05, 0.04, 0.04, C.woodD); b.box(-0.45, 0.75, 0.02, 0.45, 1.55, 0.07, 'wood', { c: C.paper, walk: false, under: true }); b.at(0, 0, 0, 0, () => DRAW.doodle(b, b.face('S', -0.35, 0.8, 0.072), 0, 0, 0.7, c, C.navy)); });
   easel(-10.4, -4.6, 30 - 30, 'flower'); easel(-5.6, 3.4, 90, 'cat'); easel(-11.6, 4.6, 0, 'house'); b.put('mannequin', -7.6, -5.0, 0); b.put('table', -7.0, -2.4, 0, { w: 1.8, d: 0.9, c: C.woodL, set: true }); b.put('sofa', -12.9, 0.2, 90, { c: C.rose }); b.put('shelf', -13.3, -6.2, 90, { w: 1.7, h: 2.0, kind: 'jars' }); b.put('crate', -4.0, -6.6, 0, { w: 1.1, h: 1.0, d: 1.0 }); b.put('crate', -2.9, -4.4, 0, { w: 0.9, h: 1.0, d: 0.9 }); b.put('plant', -13.1, 7.0, 0, { h: 1.6, big: true }); b.put('piano', -8.0, 1.85, 0); b.put('crate', -3.0, 1.2, 0, { w: 1, h: 1.05, d: 1 }); b.put('trunk', -6.0, 7.1, 180, { c: C.teal }); b.rug(-12.6, 1.8, -9.9, 4.2, C.violet, C.straw);
@@ -547,11 +573,11 @@ function kamienica(b) {
   for (const [x0, x1, z0, z1] of [[-14.35, 14.35, 8, 8.35], [-14.35, 14.35, -8.35, -8]]) b.vis(x0, R - 0.25, z0, x1, R - 0.02, z1, C.white, { under: true });
   DRAW.roofSign(b, 0, R + 1.0, 7.86, 'BAR MLECZNY', 1.3, C.red);
   b.put('lantern', -1.6, 2.1, 0); b.put('lantern', 4.4, -2.0, 90, { w: 2.6 });
-  b.rug(10.2, -6.4, 12.2, -4.9, C.sky, C.paper); b.put('deckchair', 10.7, -5.7, 200); b.put('deckchair', 11.7, -5.6, 170, { c: C.teal }); b.put('parasol', 11.25, -6.3, 0); { const F = b.face('U', 0, R, 0); for (const [x, z, u, v] of [[-8.2, -3.6, 0.9, 0.5], [2.4, 4.4, 0.7, 0.4], [8.8, 1.0, 0.8, 0.45]]) F.poly(b._blot(x, -z, u, v, 11), C.sky, { l: 2 }).line([[x - u * 0.4, -z], [x + u * 0.3, -z + 0.08]], 0.014, C.paper, { l: 3 }); }
+  b.put('tyres', 10.6, -5.8, 0, { n: 3 }); b.model('tvOld', 11.7, -5.7, 160, { core: 'tv' }); b.rubble(11.2, -6.7, 0.5); WEAR.litter(b, 9.6, -6.6, 2, R); WEAR.leaves(b, -13, 5.6, 13, 7.5, 40, R); WEAR.leaves(b, -13, -7.4, -6, -5.8, 20, R); { const F = b.face('U', 0, R, 0); for (const [x, z, u, v] of [[-8.2, -3.6, 0.9, 0.5], [2.4, 4.4, 0.7, 0.4], [8.8, 1.0, 0.8, 0.45]]) F.poly(b._blot(x, -z, u, v, 11), C.sky, { l: 2 }).line([[x - u * 0.4, -z], [x + u * 0.3, -z + 0.08]], 0.014, C.paper, { l: 3 }); }
   // Stair head on the roof.
   const hut = { y1: R + 2.45, s: ['plaster', C.sand], neg: { c: C.sand }, pos: { c: C.sand } }; b.wallZ(-1.9, -7.7, -2.2, { ...hut, pos: hall }); b.wallZ(1.0, -7.7, -2.2, { ...hut, neg: hall }); b.wallX(-2.3, -1.8, 0.9, { ...hut, neg: hall, open: [d(-0.5, 1.2, { leaf: [1, 1, C.slate] })] }); b.box(-2.2, R + 2.45, -8.05, 1.3, R + 2.6, -1.9, 'concrete', { c: C.slate, under: true }); b.lamp(-0.4, 2.15, -4.8, 'bulb', { top: 2.45, r: 5, i: 0.95 });
   for (const [x, z, w, q, h] of [[-9.0, 1.2, 1.9, 0.9, 1.9], [5.2, 1.0, 1.7, 0.9, 1.8], [10.8, 3.4, 0.9, 1.7, 1.9], [-5.6, -5.0, 0.9, 1.5, 1.8]]) { b.put('chimney', x, z, 0, { w, d: q, h, door: false }); b.vis(x - w / 2 - 0.08, R + h, z - q / 2 - 0.08, x + w / 2 + 0.08, R + h + 0.1, z + q / 2 + 0.08, C.ash, { under: true }); for (let i = 0; i < 3; i++) { const k = (i - 1) * 0.5; b.tube(x + (w > q ? k : 0), R + h + 0.1, z + (w > q ? 0 : k), x + (w > q ? k : 0), R + h + 0.4, z + (w > q ? 0 : k), 0.1, C.tile, { n: 8 }); } }
-  b.box(-12.8, R, -5.6, -10.4, R + 1.05, -4.2, 'metal', { c: C.white }); b.glass(-12.7, R + 1.08, -5.5, -10.5, R + 1.08, -4.3, { solid: false }); b.box(2.6, R, -6.6, 4.2, R + 1.1, -5.6, 'metal', { c: C.ash }); for (let i = 0; i < 4; i++) b.face('S', 2.6, R, -5.6).rect(0.15, 0.2 + i * 0.2, 1.45, 0.3 + i * 0.2, C.slate); b.box(-4.2, R, 4.4, -2.4, R + 1.0, 5.2, 'wood', { c: C.wood }); b.put('crate', 1.8, 5.6, 0, { w: 1.1, h: 1.05, d: 1.1 }); b.put('barrel', 8.0, 6.4, 0, { c: C.blue }); b.put('crate', 9.2, -3.6, 0, { w: 1.4, h: 1.0, d: 0.9 }); b.put('sofa', -7.4, 6.6, 180, { w: 1.0, c: C.orange }); b.put('plant', -6.4, 6.9, 0, { h: 0.9 });
+  b.box(-12.8, R, -5.6, -10.4, R + 1.05, -4.2, 'metal', { c: C.white }); b.glass(-12.7, R + 1.08, -5.5, -10.5, R + 1.08, -4.3, { solid: false }); b.box(2.6, R, -6.6, 4.2, R + 1.1, -5.6, 'metal', { c: C.ash }); for (let i = 0; i < 4; i++) b.face('S', 2.6, R, -5.6).rect(0.15, 0.2 + i * 0.2, 1.45, 0.3 + i * 0.2, C.slate); b.box(-4.2, R, 4.4, -2.4, R + 1.0, 5.2, 'wood', { c: C.wood }); b.put('crate', 1.8, 5.6, 0, { w: 1.1, h: 1.05, d: 1.1 }); b.put('barrel', 8.0, 6.4, 0, { c: C.blue }); b.put('crate', 9.2, -3.6, 0, { w: 1.4, h: 1.0, d: 0.9 }); b.put('sofa', -7.4, 6.6, 180, { w: 1.0, c: C.earth });
   for (const [x, z, r] of [[-12.6, 6.0, 20], [3.0, 6.6, 60], [13.0, -3.0, 100]]) b.at(x, R, z, r, () => { b.put('aerial', 0, 0, 0, { h: 3, deco: true }); }); b.washing(-12.6, 5.9, -6.0, 3.2, 2.2, [['sheet', 1.4, 1.6, 1.4, C.paper, C.straw], ['shirt', 3.6, 0.6, 0.65, C.red], ['trousers', 4.6, 0.42, 0.95, C.navy], ['sock', 5.4, 0.12, 0.3, C.green]].filter((q) => q[0] !== 'sheet')); b.box(-12.65, R, 5.85, -12.55, R + 2.3, 5.95, 'metal'); b.box(-6.05, R, 3.15, -5.95, R + 2.3, 3.25, 'metal');
   for (const [x, z, r] of [[-3.4, 4.8, 10], [-3.0, 4.7, 190], [2.9, -6.1, 60]]) b.at(x, R + (z > 0 ? 1.0 : 1.1), z, r, () => b.put('pigeon', 0, 0, 0, { deco: true }));
 
@@ -560,9 +586,9 @@ function kamienica(b) {
   b.put('car', -10.8, 13.4, 90, { c: C.red }); b.put('car', 9.4, 12.2, 270, { c: C.teal, flat: true }); b.put('truck', -1.4, 15.0, 90, { c: C.navy, word: 'MEBLE' });
   // Advertising pillar, kiosk, bus stop.
   b.cyl(5.6, 13.6, 0, 2.7, 0.62, ['concrete', C.paper], { n: 18 }); b.tube(5.6, 2.7, 13.6, 5.6, 2.85, 13.6, 0.75, C.slate, { n: 18 }); b.tube(5.6, 2.85, 13.6, 5.6, 3.35, 13.6, 0.7, C.green, { n: 18, r1: 0.06 }); b.tube(5.6, 0, 13.6, 5.6, 0.35, 13.6, 0.68, C.ash, { n: 18 }); for (const [dir, x, z, t, c] of [['N', 5.6, 12.96, 'TEATR', C.red], ['S', 5.6, 14.24, 'CYRK', C.violet], ['W', 4.96, 13.6, 'BOKS', C.navy], ['E', 6.24, 13.6, 'JAZZ', C.orange]]) DRAW.poster(b, b.face(dir, x, 0, z), -0.26, 0.9, 0.52, 1.2, [t], c);
-  b.box(14.6, 0, 13.2, 17.4, 2.5, 15.4, 'metal', { c: C.green }); b.box(14.3, 2.5, 12.7, 17.7, 2.65, 15.7, 'metal', { c: C.moss, under: true }); const kf = b.face('N', 17.4, 0, 13.2); kf.rect(0.3, 1.0, 2.5, 2.1, C.glass).rect(1.1, 1.0, 1.7, 1.5, C.black, { l: 2 }).text('KIOSK', 1.4, 2.18, 0.22, C.paper, { mid: true, w: 0.035 }); for (let i = 0; i < 5; i++) kf.rect(0.36 + i * 0.42, 1.62, 0.7 + i * 0.42, 2.02, [C.red, C.straw, C.sky, C.pink, C.paper][i], { l: 2 }); b.vis(15.0, 0.92, 12.95, 17.0, 1.0, 13.2, C.woodL, { under: true }); const kw = b.face('W', 14.6, 0, 13.2); kw.rect(0.4, 1.0, 1.8, 2.1, C.glass); DRAW.poster(b, kw, 0.5, 1.05, 0.55, 0.8, ['LODY'], C.sky);
-  b.box(-17.9, 0, 9.9, -17.8, 2.4, 10.0, 'metal'); b.box(-15.1, 0, 9.9, -15.0, 2.4, 10.0, 'metal'); b.box(-18.1, 2.4, 8.7, -14.8, 2.5, 10.3, 'metal', { c: C.blue, under: true }); b.box(-17.9, 0.25, 8.75, -15.0, 2.2, 8.8, 'glass', { solid: false, c: C.sky, under: true }); b.col(-17.9, 0, 8.72, -15.0, 2.3, 8.82, 'glass'); b.put('bench', -16.4, 9.2, 0, { c: C.woodL }); DRAW.sign(b, b.face('S', 0, 0, 8.805), -17.5, 1.5, 1.4, 0.4, 'LINIA 4', C.straw, C.lead);
-  for (const [x, z] of [[-13.2, 10.8], [-0.9, 10.8], [12.6, 10.6], [19.2, 11.4]]) b.put('tree', x, z, 0, { h: 3.7, r: 0.15, spread: 1.15 }); b.put('bench', 10.2, 9.3, 180); b.put('planter', -9.0, 10.6, 0, { w: 2.2, d: 0.6, h: 0.95 }); b.put('planter', 4.0, 10.7, 0, { w: 2.0, d: 0.6, h: 0.95 }); b.put('easel', 6.9, 8.9, 0, { word: 'ZUPA 3' }); b.put('produce', -11.8, 8.7, 0, { w: 1.8 }); b.put('pallet', -6.4, 15.8, 0, { w: 1.3, d: 1.0, h: 1.1, kind: 'box' }); b.put('pallet', 11.4, 16.4, 0, { w: 1.3, d: 1.0, h: 1.05, kind: 'bricks' }); b.put('bin', 7.6, 10.3, 0); b.put('barrel', -19.6, 16.6, 0, { c: C.red }); b.put('barrel', -19.0, 17.2, 0, { c: C.blue }); b.put('crate', -19.6, 12.6, 0, { w: 1.2, h: 1.1, d: 1.2 }); b.put('crate', 19.6, 16.8, 0, { w: 1.1, h: 1.1, d: 1.1 });
+  b.box(14.6, 0, 13.2, 17.4, 2.5, 15.4, 'metal', { c: C.green }); b.box(14.3, 2.5, 12.7, 17.7, 2.65, 15.7, 'metal', { c: C.moss, under: true }); const kf = b.face('N', 17.4, 0, 13.2); kf.rect(0.3, 1.0, 2.5, 2.1, C.glass).rect(1.1, 1.0, 1.7, 1.5, C.black, { l: 2 }).text('KIOSK', 1.4, 2.18, 0.22, C.paper, { mid: true, w: 0.035 }); for (let i = 0; i < 5; i++) kf.rect(0.36 + i * 0.42, 1.62, 0.7 + i * 0.42, 2.02, [C.red, C.straw, C.sky, C.pink, C.paper][i], { l: 2 }); b.vis(15.0, 0.92, 12.95, 17.0, 1.0, 13.2, C.woodL, { under: true }); const kw = b.face('W', 14.6, 0, 13.2); kw.rect(0.4, 1.0, 1.8, 2.1, C.glass); DRAW.poster(b, kw, 0.5, 1.05, 0.55, 0.8, ['PRASA'], C.slate); b.planks(kf, 0.34, 1.02, 0.72, 1.06, { c: C.woodD });
+  b.box(-17.9, 0, 9.9, -17.8, 2.4, 10.0, 'metal'); b.box(-15.1, 0, 9.9, -15.0, 2.4, 10.0, 'metal'); b.box(-18.1, 2.4, 8.7, -14.8, 2.5, 10.3, 'metal', { c: C.slate, under: true }); b.box(-17.9, 0.25, 8.75, -15.0, 2.2, 8.8, 'glass', { solid: false, c: C.sky, under: true }); b.col(-17.9, 0, 8.72, -15.0, 2.3, 8.82, 'glass'); b.model('bench', -16.4, 9.2, 180, { core: 'bench', w: 1.7 }); DRAW.sign(b, b.face('S', 0, 0, 8.805), -17.5, 1.5, 1.4, 0.4, 'LINIA 4', C.straw, C.lead);
+  for (const [x, z] of [[-13.2, 10.8], [-0.9, 10.8], [12.6, 10.6], [19.2, 11.4]]) b.put('tree', x, z, 0, { h: 3.7, r: 0.15, spread: 1.15 }); b.put('bench', 10.2, 9.3, 180); b.put('planter', -9.0, 10.6, 0, { w: 2.2, d: 0.6, h: 0.95 }); b.put('planter', 4.0, 10.7, 0, { w: 2.0, d: 0.6, h: 0.95 }); b.put('easel', 6.9, 8.9, 0, { word: 'ZUPA 3' }); b.put('crate', -12.2, 8.6, 0, { w: 0.8, h: 0.55, d: 0.7 }); b.put('crate', -11.2, 8.65, 0, { w: 0.9, h: 0.7, d: 0.7 }); b.put('carton', -11.25, 8.65, 12, { y: 0.7, w: 0.5, h: 0.3, d: 0.4, open: true, deco: true }); b.put('pallet', -6.4, 15.8, 0, { w: 1.3, d: 1.0, h: 1.1, kind: 'box' }); b.put('pallet', 11.4, 16.4, 0, { w: 1.3, d: 1.0, h: 1.05, kind: 'bricks' }); b.put('bin', 7.6, 10.3, 0); b.put('barrel', -19.6, 16.6, 0, { c: C.red }); b.put('barrel', -19.0, 17.2, 0, { c: C.blue }); b.put('crate', -19.6, 12.6, 0, { w: 1.2, h: 1.1, d: 1.2 }); b.put('crate', 19.6, 16.8, 0, { w: 1.1, h: 1.1, d: 1.1 });
   const road = b.face('U', 0, 0, 0); for (let i = 0; i < 9; i++) road.rect(-18.6 + i * 4.4, -14.35, -16.8 + i * 4.4, -14.2, C.paper, { l: 2 }); for (let i = 0; i < 5; i++) road.rect(-4.9 + i * 0.68, -17.6, -4.5 + i * 0.68, -10.8, C.paper, { l: 2 });
   // Street lamps.
   for (const [x, z] of [[-6.4, 10.2], [7.2, 11.0]]) { b.cyl(x, z, 0, 3.9, 0.06, 'metal', { n: 8 }); b.tube(x, 3.9, z, x, 4.3, z, 0.16, C.light, { n: 8, r1: 0.22 }); b.tube(x, 4.3, z, x, 4.5, z, 0.27, C.iron, { n: 8, r1: 0.04 }); b.tube(x, 0, z, x, 0.5, z, 0.12, C.iron, { n: 8, r1: 0.07 }); }
@@ -571,7 +597,9 @@ function kamienica(b) {
   b.box(-12.4, 0, -14.6, -8.2, 2.3, -14.45, 'wood', { c: C.wood }); b.box(-12.4, 0, -11.75, -10.9, 2.3, -11.6, 'wood', { c: C.wood }); b.box(-9.6, 0, -11.75, -8.2, 2.3, -11.6, 'wood', { c: C.wood }); b.box(-12.4, 0, -14.45, -12.25, 2.3, -11.75, 'wood', { c: C.wood }); b.box(-8.35, 0, -14.45, -8.2, 2.3, -13.6, 'wood', { c: C.wood }); b.box(-8.35, 0, -12.4, -8.2, 2.3, -11.75, 'wood', { c: C.wood }); b.box(-12.7, 2.3, -14.9, -7.9, 2.45, -11.3, 'wood', { c: C.slate, under: true });
   for (const [dir, x, z, w] of [['S', -12.4, -11.6, 1.5], ['S', -9.6, -11.6, 1.4], ['W', -12.4, -14.6, 3.0], ['E', -8.2, -11.6, 0.8], ['N', -8.2, -14.6, 4.2]]) { const F = b.face(dir, x, 0, z); for (let u = 0.2; u < w; u += 0.2) F.line([[u, 0.02], [u, 2.28]], 0.014, C.woodD); }
   b.put('shelf', -10.4, -14.2, 0, { w: 1.8, h: 1.7, kind: 'boxes' }); b.put('crate', -11.7, -12.4, 0, { w: 0.9, h: 0.95, d: 0.9 }); b.at(-9.1, 0, -13.5, 20, () => b.put('bicycle', 0, 0, 0, { deco: true, c: C.green })); b.lamp(-10.3, 1.95, -13.0, 'bulb', { top: 2.3, r: 4.5, i: 0.9 }); DRAW.sign(b, b.face('S', -9.6, 0, -11.6), 0.2, 1.6, 1.0, 0.3, 'SZOPA', C.straw, C.lead);
-  b.put('trzepak', -3.4, -12.6, 0, { rug: C.navy }); b.put('tree', 1.6, -12.4, 0, { h: 4.2, r: 0.24, spread: 1.9, c: C.moss }); b.put('bench', 1.6, -13.4, 180); b.put('dumpster', 4.2, -16.2, 0); b.put('dumpster', 5.8, -16.2, 0, { c: C.blue }); b.put('bin', 7.0, -16.4, 0); b.put('car', 16.6, -12.6, 0, { c: C.violet }); b.put('pallet', 10.4, -14.2, 0, { w: 1.4, d: 1.0, h: 1.1, kind: 'bricks' }); b.put('sacks', -5.6, -16.2, 0, { n: 3 }); b.put('crate', -6.4, -9.2, 0, { w: 1.1, h: 1.1, d: 1.1 }); b.put('barrel', 4.8, -8.9, 0, { c: C.teal }); b.put('crate', 13.2, -16.0, 0, { w: 1.2, h: 1.1, d: 1.1 }); b.put('crate', 19.8, -16.0, 0, { w: 1.2, h: 1.2, d: 1.2 });
+  b.put('trzepak', -3.4, -12.6, 0, { rug: C.navy }); b.put('tree', 1.6, -12.4, 0, { h: 4.2, r: 0.24, spread: 1.9, c: C.moss }); b.model('bench', 1.6, -13.4, 0, { core: 'bench', w: 1.7 }); b.put('dumpster', 4.2, -16.2, 0); b.put('dumpster', 5.8, -16.2, 0, { c: C.blue }); b.put('bin', 7.0, -16.4, 0); b.put('car', 16.6, -12.6, 0, { c: C.violet }); b.put('pallet', 10.4, -14.2, 0, { w: 1.4, d: 1.0, h: 1.1, kind: 'bricks' }); b.put('sacks', -5.6, -16.2, 0, { n: 3 }); b.put('crate', -6.4, -9.2, 0, { w: 1.1, h: 1.1, d: 1.1 }); b.put('barrel', 4.8, -8.9, 0, { c: C.teal }); b.put('crate', 13.2, -16.0, 0, { w: 1.2, h: 1.1, d: 1.1 }); b.put('crate', 19.8, -16.0, 0, { w: 1.2, h: 1.2, d: 1.2 });
+  for (const [x, z, u, v] of [[-8.6, 14.9, 1.3, 0.6], [4.6, 16.6, 1.0, 0.5], [16.2, 11.6, 0.9, 0.5], [-1.0, -14.6, 1.1, 0.6], [9.0, -12.4, 0.9, 0.5], [-13.4, -10.6, 0.9, 0.5], [17.4, 2.8, 1.0, 0.6]]) WEAR.puddle(b, x, z, u, v, 0, C.ash); WEAR.leaves(b, -20.6, 8.6, 20.6, 17.8, 90); WEAR.leaves(b, -7.8, -16.6, 8.8, -10.8, 50); WEAR.leaves(b, -20.6, -5.8, -14.4, 5.2, 40);
+  WEAR.litter(b, 5.0, -15.2, 4); WEAR.litter(b, 8.0, 16.9, 3); WEAR.litter(b, 19.4, 4.4, 3); b.rubble(-15.4, 6.6, 0.6); b.rubble(20.0, -9.4, 0.6); b.rubble(-19.8, -16.0, 0.5); b.litter(-4.6, -7.2, -2.4, 7.2, 12, 'paper');
   // Water pump.
   b.cyl(-0.9, -10.8, 0, 1.15, 0.11, 'metal', { c: C.green, n: 8 }); b.tube(-0.9, 1.15, -10.8, -0.9, 1.3, -10.8, 0.14, C.moss, { n: 8, r1: 0.03 }); b.beam(-0.9, 0.95, -10.8, -0.5, 1.35, -10.8, 0.035, 0.035, C.iron); b.beam(-0.9, 0.8, -10.8, -0.9, 0.72, -10.45, 0.06, 0.06, C.iron); b.tube(-0.9, 0, -10.35, -0.9, 0.28, -10.35, 0.13, C.ash, { n: 10, r1: 0.16, c2: C.sky });
   // Garden: beds, cabbages, a frame of glass, low walls to slide behind.
@@ -598,7 +626,7 @@ function kamienica(b) {
 function drukarnia(b) {
   const D = b.data;
   D.bounds = { min: [-22.4, -1.5, -16.4], max: [22.4, 8.4, 19.6] };
-  b.env({ sun: { dir: [-0.36, 0.74, 0.56], strength: 1.1 }, ambient: 0.57 });
+  b.env({ sun: { dir: [-0.36, 0.74, 0.56], strength: 0.85 }, ambient: 0.58 });
   const U = 3.4, T = 6.8;
 
   // ---- floors
@@ -617,7 +645,7 @@ function drukarnia(b) {
   // Yard walls: the depot, the street wall with a closed gate, a house next door.
   b.wallZ(8.1, 7.2, 19, { t: 0.3, y0: -1.2, y1: 5.2, s: ['brick', brick], neg: out, pos: { c: C.white, bands: [{ to: 1.5, c: C.slate }] }, open: [['hole', 7.9, 1.6, 1.2, 3.5], ['win', 11.4, 2.0, 2.2, 3.4, { bars: false, c: C.slate }], ['win', 15.2, 2.0, 2.2, 3.4, { ...big }]] });
   b.wallX(19.2, 8, 22.4, { t: 0.4, y1: 5.2, s: ['brick', brick], neg: dep, pos: out, open: [['win', 10.4, 2.2, 2.6, 4.2, big], ['win', 17.4, 2.2, 2.6, 4.2, big]] });
-  const nb = tenement(b, 'N', 19, -22, 8, { y0: -1.2, y1: 8.4, c: C.pink, floors: [3.2, 5.9], cols: [-20, -17, -14, -11, -8, -5, -2, 1, 4, 6.6], strips: [2.5], scars: 5 }), wb = tenement(b, 'E', -22, 7.2, 19, { y0: -1.2, y1: 8.4, c: C.straw, floors: [3.2, 5.9], cols: [9, 12, 15, 17.8], scars: 2 });
+  const nb = tenement(b, 'N', 19, -22, 8, { y0: -1.2, y1: 8.4, c: WASH.rose, floors: [3.2, 5.9], cols: [-20, -17, -14, -11, -8, -5, -2, 1, 4, 6.6], strips: [2.5], scars: 5 }), wb = tenement(b, 'E', -22, 7.2, 19, { y0: -1.2, y1: 8.4, c: WASH.straw, floors: [3.2, 5.9], cols: [9, 12, 15, 17.8], scars: 2 });
   nb.F.rect(8.0, -1, 12.6, 2.3, C.iron).rect(8.1, -0.95, 10.25, 2.2, C.teal, { l: 2 }).rect(10.35, -0.95, 12.5, 2.2, C.teal, { l: 2 }); for (let i = 0; i < 10; i++) nb.F.line([[8.3 + i * 0.44, -0.9], [8.3 + i * 0.44, 2.15]], 0.016, C.navy, { l: 3 }); nb.F.text('WJAZD', 10.3, 1.4, 0.36, C.paper, { mid: true, l: 4, w: 0.05 });
   DRAW.poster(b, nb.F, 1.2, -0.2, 1.1, 1.5, ['ŚWIEŻE', 'GAZETY'], C.red); DRAW.poster(b, nb.F, 2.5, -0.1, 0.9, 1.3, ['PRACA'], C.navy); DRAW.doodle(b, nb.F, -3.4, -0.6, 1.2, 'cat', C.lead); DRAW.doodle(b, wb.F, wb.U(14.4), -0.6, 1.2, 'house', C.lead);
   const FO = b.face('S', 0, 0, 7.2, idO), FD = b.face('W', 7.95, 0, 0); FO.rect(-15.0, 4.3, -2.2, 5.9, C.paper, { l: 2 }).text('DRUKARNIA', -8.6, 4.62, 0.95, C.navy, { mid: true, l: 3, w: 0.13 }); b.bricks(FO, -21.6, 0.1, 7.6, 3.6, 30, brick, [[-19, 0, -15.6, 3.1], [-15, 0.8, -12.1, 2.6], [-11.4, 0, -8, 3.1], [-7.2, 0.8, -4.3, 2.6], [-3.2, 0, 0.2, 3.1], [5.2, 0, 7.4, 2.6]]); b.bricks(FD, 7.6, -0.9, 18.6, 4.8, 22, brick, [[7.6, -1, 9.9, 2.6], [11, 0.8, 13.8, 2.6], [14.9, 0.8, 17.6, 2.6]]); DRAW.sign(b, FD, 9.95, 1.6, 1.2, 0.36, 'MAGAZYN', C.slate);
@@ -643,6 +671,10 @@ function drukarnia(b) {
   b.put('barrel', -21.4, -6.4, 0, { c: C.black }); b.put('barrel', -21.4, -5.7, 0, { c: C.wine }); b.put('barrel', -20.8, -6.05, 0, { c: C.navy }); b.put('workbench', -21.5, -2.4, 90, { w: 2.0 }); b.at(-21.97, 1.15, -2.4, 90, () => b.put('toolwall', 0, 0, 0)); b.put('shelf', -21.6, 4.8, 90, { w: 2.0, h: 2.0, kind: 'jars' }); b.put('crate', -8.2, 5.9, 0, { w: 1.1, h: 1.1, d: 1.1, mark: 'FARBA' }); b.put('crate', -0.4, 5.9, 0, { w: 1.1, h: 1.1, d: 1.0 }); b.put('workbench', -13.0, -15.55, 0, { w: 2.0 }); b.put('crate', 0.4, -5.6, 0, { w: 1.0, h: 1.05, d: 1.1 });
   const hw = b.face('S', 0, 0, -16); hw.text('CISZA I PORZĄDEK', -12.0, 2.4, 0.42, C.navy, { mid: true, w: 0.055 }); DRAW.poster(b, hw, -5.6, 1.6, 0.9, 1.25, ['UWAGA', 'WAŁKI!'], C.red); DRAW.poster(b, hw, -19.0, 1.6, 0.9, 1.25, ['MYJ RĘCE'], C.teal); const wf = b.face('E', -22, 0, 0); DRAW.poster(b, wf, 8.2, 1.6, 0.9, 1.3, ['NORMA', '120%'], C.orange); wf.text('HALA A', 11.6, 2.5, 0.5, C.navy, { w: 0.06 });
   b.pipe([[-21.7, 3.1, -15.7], [3.6, 3.1, -15.7], [3.6, 3.1, -14]], 0.09, C.ash); b.pipe([[-21.7, 6.0, -15.6], [-21.7, 6.0, 6.6], [3.0, 6.0, 6.6]], 0.16, C.sky); for (const x of [-18, -12, -6, 0]) b.vis(x - 0.2, 5.72, 6.44, x + 0.2, 5.86, 6.76, C.ash, { under: true });
+  // What dripped, leaked and blew in since the last shift.
+  for (const x of [-20.4, -16.4, -12.4, -8.4, -4.4, -0.4]) { DRAW.runs(b, hw, x + 0.3, 3.55, 2.2, 1.6); WEAR.soot(b, hw, x + 1.4, 5.85, 2.4, 0.9, C.white); } for (const z of [-13.6, -9.6, -5.6, -1.6, 2.4]) DRAW.runs(b, wf, -z - 2.5, 3.55, 2.2, 1.4); DRAW.mould(b, hw, 2.6, 5.4, 0.9, 30); DRAW.mould(b, wf, -5.8, 6.4, 0.9, 30);
+  for (const [x, z, u, v] of [[-9.6, -10.6, 0.8, 0.5], [-16.6, 5.4, 0.7, 0.5], [-3.2, 2.8, 0.9, 0.5], [-1.4, -8.6, 0.6, 0.4], [-19.6, -8.0, 0.6, 0.4]]) mark.poly(b._blot(x, -z, u, v, 11), [0.36, 0.36, 0.38], { l: 1.4 }).poly(b._blot(x + 0.1, -z, u * 0.6, v * 0.6, 9), [0.28, 0.28, 0.31], { l: 2.2 }); WEAR.puddle(b, -4.8, -10.9, 0.9, 0.6, 0, C.grey); WEAR.puddle(b, -13.0, 0.6, 0.8, 0.5, 0, C.grey);
+  b.litter(-21, -15, 3, 6, 60, 'paper'); b.litter(4.6, -15, 21, 6, 40, 'paper'); b.rubble(2.4, -14.6, 0.55); b.rubble(-20.8, 2.6, 0.5); DRAW.scrawl(b, FO, 'ZAMKNIĘTE NA ZAWSZE', -13.2, 3.3, 0.42, C.wine); DRAW.runs(b, FO, -14.6, 4.3, 12, 0.8);
   // A clock everyone can see from the floor.
   hw.ell(-0.6, 4.6, 0, 0, C.paper); b.at(-2.0, 0, -15.98, 0, () => { b.tube(0, 3.05, 0, 0, 3.05, 0.1, 0.42, C.iron, { n: 20 }); const c = b.face('S', 0, 3.05, 0.1); c.ell(0, 0, 0.37, 0.37, C.paper, { n: 20 }).line([[0, 0], [0.13, 0.19]], 0.03, C.black, { l: 3 }).line([[0, 0], [-0.05, 0.3]], 0.02, C.black, { l: 3 }); for (let i = 0; i < 12; i++) c.line([[Math.cos(i * 0.5236) * 0.3, Math.sin(i * 0.5236) * 0.3], [Math.cos(i * 0.5236) * 0.35, Math.sin(i * 0.5236) * 0.35]], 0.016, C.black, { l: 2 }); });
   b.h = 5; for (const [x, z] of [[-17.6, -10.6], [-7.6, -9.6], [-14.2, -2.0], [-6.6, -2.8], [-17.2, 5.4], [-7.4, 4.4], [-0.8, -11.4], [-0.8, 3.4]]) b.lamp(x, 4.1, z, 'dish', { top: 5.45, r: 8.5, i: 0.85, color: COLD, shade: C.navy }); b.h = 3;
@@ -706,6 +738,8 @@ function drukarnia(b) {
   for (const [x, z] of [[10.2, 17.8], [11.5, 18.0], [10.4, 16.6], [21.38, 7.85], [21.38, 9.05], [20.2, 7.85], [15.2, 12.6], [16.4, 12.9], [15.4, 13.8]]) b.put('paperroll', x, z, 0, { r: 0.58, h: 1.35 }); for (const [x, z, c] of [[19.2, 14.6, C.paper], [19.2, 15.7, C.cream], [12.0, 10.4, C.paper]]) b.put('paperlog', x, z, 0, { c, w: 1.5 }); b.put('paperlog', 19.2, 15.15, 0, { y: 0.92, w: 1.5 }); b.put('pallet', 11.2, 13.4, 90, { w: 1.4, d: 1.0, h: 1.15 }); b.put('pallet', 15.6, 17.2, 0, { w: 1.4, d: 1.0, h: 1.1, c: C.sky }); b.put('pallet', 17.2, 9.4, 0, { w: 1.3, d: 1.0, h: 0.85, c: C.pink }); b.put('crate', 21.3, 18.2, 0, { w: 1.1, h: 1.1, d: 1.1 }); b.put('shelf', 14.6, 7.42, 0, { w: 2.2, h: 1.9, kind: 'boxes' }); b.put('crate', 9.0, 11.0, 0, { w: 1.0, h: 1.05, d: 1.0 });
   b.h = 5.2; for (const [x, z] of [[12.2, 12.0], [18.2, 12.0], [15.2, 16.0]]) b.lamp(x, 3.8, z, 'dish', { r: 8, i: 0.9, color: COLD, shade: C.teal }); b.h = 3; const mf = b.face('N', 0, 0, 19); mf.text('PAPIER', -15.0, 1.8, 0.6, C.navy, { mid: true, w: 0.075 }); b.bricks(b.face('W', 22, 0, 0), 8, 0.5, 18.6, 2.8, 8); for (const x of [12.6, 17.6]) b.box(x - 0.13, 0, 14.4, x + 0.13, 5.2, 14.66, 'metal', { c: C.sage });
 
+  for (const [x, z, u, v] of [[-13.0, 15.6, 1.2, 0.6], [-4.4, 17.2, 1.0, 0.5], [1.0, 13.4, 1.1, 0.6], [-19.6, 14.8, 0.8, 0.5]]) WEAR.puddle(b, x, z, u, v, -1, C.ash); WEAR.leaves(b, -21.6, 11.6, 7.6, 18.6, 80, -1); WEAR.leaves(b, -21.6, 7.6, 7.6, 9.6, 26, 0); WEAR.litter(b, -13.2, 16.9, 4, -1); WEAR.litter(b, 6.4, 17.2, 3, -1); b.rubble(-21.2, 12.6, 0.5, C.sand, -1);
+
   // ---- ramp and yard
   b.stairs(-21.9, 10, -20.2, 11.4, -1, 0, 'z-', { s: ['concrete', C.grey] }); b.stairs(6.2, 10, 7.9, 11.4, -1, 0, 'z-', { s: ['concrete', C.grey] }); b.y = -1; b.put('truck', -9.7, 12.93, 0, { c: C.teal }); b.put('truck', -1.5, 12.93, 0, { c: C.red, word: 'KURIER' }); b.put('car', 4.4, 15.4, 90, { c: C.straw }); b.put('car', -17.4, 16.4, 270, { c: C.sage }); b.put('dumpster', -14.0, 18.2, 180); b.put('dumpster', -12.4, 18.2, 180, { c: C.blue }); b.put('pallet', -5.4, 15.4, 0, { w: 1.4, d: 1.0, h: 1.1, kind: 'box' }); b.put('barrel', 7.3, 18.3, 0, { c: C.red }); b.put('crate', -14.4, 12.6, 0, { w: 1.2, h: 1.1, d: 1.2 }); b.put('crate', 3.0, 11.6, 0, { w: 1.2, h: 1.1, d: 1.1 }); b.put('tyres', -5.0, 11.0, 0, { n: 4 }); b.put('tree', -20.2, 17.4, 0, { h: 3.6, r: 0.16, spread: 1.2 }); b.put('bush', 0.8, 18.4, 0, { r: 0.5 }); b.y = 0;
   b.put('pallet', -14.2, 8.3, 0, { w: 1.4, d: 1.0, h: 1.1 }); b.put('paperroll', -6.2, 8.0, 0); b.put('paperroll', -5.0, 8.1, 0); b.put('crate', 1.6, 8.0, 0, { w: 1.1, h: 1.1, d: 1.0 }); b.put('sacks', 4.4, 7.7, 0, { n: 2 }); b.put('barrel', -20.9, 7.8, 0, { c: C.teal }); b.lamp(-17.3, 2.9, 8.4, 'dish', { top: 3.75, r: 6, i: 0.6 }); b.lamp(-1.5, 2.9, 8.4, 'dish', { top: 3.75, r: 6, i: 0.6 });
@@ -723,17 +757,90 @@ const BOOKC = [C.red, C.navy, C.green, C.ochre, C.wine, C.teal, C.slate];
 
 // ------------------------------------------------------------------------------------------- registry
 
+/** raw: the map brings its own faded colours and wear, see DrabBuilder. worn: how much the walls age. dark: 0 daylight .. 1 pitch black. */
 export const MAPS = [
-  { id: 'podworko', name: 'Podwórko', desc: 'Trzepak, garaże, gołębnik i piwnica pod brukiem.', size: 'duel', maxPlayers: 6, seed: 12, chunk: 11, build: podworko },
-  { id: 'strych', name: 'Strych', desc: 'Komórki lokatorskie, pranie, stara klatka schodowa i antresola.', size: 'duel', maxPlayers: 6, seed: 31, chunk: 9, build: strych },
-  { id: 'kamienica', name: 'Kamienica', desc: 'Trzy piętra mieszkań, dach, ulica i ogród.', size: 'medium', maxPlayers: 10, seed: 47, chunk: 14, build: kamienica },
-  { id: 'drukarnia', name: 'Drukarnia', desc: 'Hala maszyn, kładka, biura na piętrze i rampa.', size: 'medium', maxPlayers: 10, seed: 63, chunk: 15, build: drukarnia },
+  { id: 'szpital', name: 'Szpital', desc: 'Prąd ledwo się tli: mrugające świetlówki, a między nimi ciemność.', size: 'medium', maxPlayers: 10, dark: 0.96, raw: true, seed: 88, chunk: 14, build: szpital },
+  { id: 'podworko', name: 'Podwórko', desc: 'Trzepak, garaże, gołębnik i piwnica pod brukiem.', size: 'duel', maxPlayers: 6, dark: 0, worn: 1, seed: 12, chunk: 11, build: podworko },
+  { id: 'strych', name: 'Strych', desc: 'Komórki lokatorskie, pranie, stara klatka schodowa i antresola.', size: 'duel', maxPlayers: 6, dark: 0, worn: 0.8, seed: 31, chunk: 9, build: strych },
+  { id: 'kamienica', name: 'Kamienica', desc: 'Trzy piętra mieszkań, dach, ulica i ogród.', size: 'medium', maxPlayers: 10, dark: 0, worn: 0.8, seed: 47, chunk: 14, build: kamienica },
+  { id: 'blokowisko', name: 'Blokowisko', desc: 'Dwie klatki, mieszkania, piwnice z komórkami, plac zabaw i garaże.', size: 'medium', maxPlayers: 10, dark: 0, worn: 0.25, seed: 74, chunk: 15, build: blokowisko },
+  { id: 'drukarnia', name: 'Drukarnia', desc: 'Hala maszyn, kładka, biura na piętrze i rampa.', size: 'medium', maxPlayers: 10, dark: 0, worn: 0.8, seed: 63, chunk: 15, build: drukarnia },
 ];
+
+/**
+ * Late autumn for every pencil. The renderer bleaches the whole world evenly; this decides what each colour turns into
+ * first: strong ones are pulled back (the more, the stronger they are), bright ones are a little soiled, leaves turn.
+ * Lamps keep their light. Colours that are dull already pass almost unchanged.
+ */
+function drab(c) {
+  if (c[0] >= 0.999 && c[1] < 0.96 && c[2] < 0.8) return c;
+  let r = c[0], g = c[1], b = c[2];
+  const L = 0.3 * r + 0.59 * g + 0.11 * b, s = Math.max(r, g, b) - Math.min(r, g, b), k = s <= 0.17 ? 1 : (0.17 + (s - 0.17) * 0.42) / s;
+  const t = Math.min(1, Math.max(0, (L - 0.42) / 0.55)), M = L - 0.09 * t * (0.6 + 0.4 * t), leaf = Math.min(1, Math.max(0, (g - Math.max(r, b)) / 0.12));
+  r = M + (r - L) * k; g = M + (g - L) * k; b = M + (b - L) * k;
+  return [r * (1 + 0.09 * leaf), g, b * (1 - 0.09 * leaf)];
+}
+/** What leaves, vines and flowers have become by November. */
+function wither(c) {
+  const L = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2], s = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]);
+  return s < 0.12 || (c[0] >= c[1] && c[1] >= c[2] && s < 0.36) ? drab(c) : [L * 0.98, L * 0.84, L * 0.60];
+}
+const faded = new WeakMap();                 // sculpted props: their colours, graded once
+const STALE = { arbor: 1, planter: 1 };
+
+/**
+ * The builder most maps are drawn with. Fades every colour and ages every plastered wall by itself: rising damp, patches
+ * under the ceiling, flaking paint, cracks. Ageing has a random stream of its own, so nothing else moves because of it.
+ */
+class DrabBuilder extends MapBuilder {
+  constructor(world, materials, opts) { super(world, materials, opts); this.worn = opts.worn || 0; this.dry = false; this.age = new Rng((opts.seed || 1) * 977 + 5); }
+  _fan(pts, n, c, id) { return super._fan(pts, n, this.dry ? wither(c) : drab(c), id); }
+  _mesh(m, k, tone) {
+    let d = faded.get(m);
+    if (!d) {
+      d = { ...m, color: new Uint8Array(m.color.length) };
+      for (let i = 0; i < m.color.length; i += 3) { const c = drab([m.color[i] / 255, m.color[i + 1] / 255, m.color[i + 2] / 255]); for (let e = 0; e < 3; e++) d.color[i + e] = Math.round(Math.min(1, c[e]) * 255); }
+      faded.set(m, d);
+    }
+    return super._mesh(d, k, tone);
+  }
+  glass(x0, y0, z0, x1, y1, z1, o = {}) { return super.glass(x0, y0, z0, x1, y1, z1, { ...o, c: drab(o.c || C.glass) }); }
+  tuft(x, y, z, h, c = [0.52, 0.48, 0.33]) { return super.tuft(x, y, z, h, c); }
+  put(name, x, z, deg = 0, o = {}) {
+    if (name === 'tree') { WEAR.bareTree(this, x, z, { h: (o.h || 4.2) * 1.35, r: o.r || 0.17, y: o.y || 0 }); WEAR.leaves(this, x - 1.5, z - 1.5, x + 1.5, z + 1.5, 26, this.y + (o.y || 0)); return this; }
+    if (name === 'bush') { WEAR.scrub(this, x, z, (o.r || 0.6) * 1.5); return this; }
+    const was = this.dry; this.dry = was || !!STALE[name];
+    super.put(name, x, z, deg, o); this.dry = was;
+    return this;
+  }
+  _wall(X, c, a0, a1, o) { const id = super._wall(X, c, a0, a1, o); if (this.worn && o.worn !== false && !this.distant) this._weather(X, c, a0, a1, o, id); return id; }
+  _weather(X, c, a0, a1, o, id) {
+    const y0 = o.y0 === undefined ? this.y : o.y0, y1 = o.y1 === undefined ? this.y + this.h : o.y1, st = this._style(o.s || 'plaster'), t = (o.t || 0.2) / 2, k = this.worn;
+    if (y1 - y0 < 1.9 || !['plaster', 'brick', 'concrete'].includes(st[0])) return;
+    const was = this.rng, r = this.rng = this.age, gaps = []; let from = a0;
+    for (const q of [...(o.open || [])].sort((p, e) => p[1] - e[1])) { if (q[1] - 0.2 - from > 0.8) gaps.push([from, q[1] - 0.2]); from = Math.max(from, q[1] + q[2] + 0.2); }
+    if (a1 - from > 0.8) gaps.push([from, a1]);
+    for (let s = 0; s < 2; s++) {
+      const S = (s ? o.pos : o.neg) || {}, base = S.c || o.c || st[1], B = S.bands || o.bands || [], dir = X ? (s ? 'S' : 'N') : s ? 'E' : 'W', at = c + (s ? t : -t);
+      const F = (i) => (X ? this.face(dir, 0, 0, at, i) : this.face(dir, at, 0, 0, i)), up = F(id), low = B.length ? F(this.kin(id, 1)) : up, lc = B.length ? B[0].c : base, to = B.length ? B[0].to : 9;
+      for (const [p, q] of gaps) {
+        const L = q - p, spot = (w) => across(dir, r.range(p + Math.min(w, L) / 2, q - Math.min(w, L) / 2));
+        if (r.next() < 0.5 * k && to > 0.2) { const w = Math.min(L * 0.9, r.range(0.7, 1.8)); WEAR.damp(this, low, spot(w), y0, w, Math.min(r.range(0.25, 0.8), to * 0.94), lc); }
+        if (r.next() < 0.36 * k) { const w = Math.min(L * 0.9, r.range(0.6, 1.5)); WEAR.damp(this, up, spot(w), y1, w, r.range(0.25, 0.6), base, true); }
+        if (r.next() < 0.42 * k) { const e = r.range(0.14, 0.32), painted = to > 0.9 && to < 2; WEAR.peel(this, painted ? low : up, spot(e * 2 + 0.1), y0 + (painted ? r.range(0.4, to - 0.32) : r.range(1.5, 2.2)), e, e * r.range(0.7, 1.2), mix(painted ? base : lc, C.ash, 0.5)); }
+        if (r.next() < 0.3 * k) this.crack(up, spot(0.6), y1 - 0.04, r.range(0.5, 1.3), dim(base, 0.6));
+      }
+    }
+    this.rng = was;
+  }
+}
 
 /** Builds a map into `world` and returns its MapData (docs/ARCHITECTURE.md). Call world.build() afterwards. */
 export function buildMap(id, world, materials = defaults) {
-  const def = MAPS.find((m) => m.id === id) || MAPS[0];
-  const b = new MapBuilder(world, materials && materials.sketchMaterial ? materials : defaults, { seed: def.seed, chunk: def.chunk });
+  const def = MAPS.find((m) => m.id === id) || MAPS[0], Builder = def.raw ? MapBuilder : DrabBuilder;
+  const b = new Builder(world, materials && materials.sketchMaterial ? materials : defaults, { seed: def.seed, chunk: def.chunk, worn: def.worn });
   def.build(b);
-  return b.finish(def.id, def.name);
+  const d = b.finish(def.id, def.name);
+  if (d.dark === undefined) d.dark = Number(def.dark) || 0;
+  return d;
 }

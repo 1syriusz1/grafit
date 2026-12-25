@@ -6,7 +6,7 @@ import { MAX_PLAYERS, single } from './net.js';
 import { COLORS, MODES, MAPS, cleanLoadout, cleanName, makePlayers } from '../game/game.js';
 import { WEAPONS, MELEE, THROWABLES } from '../weapons/defs.js';
 
-const VERSION = 2;
+const VERSION = 3;
 const GRACE = 12;            // seconds a lost player's seat is kept during a match
 const LOAD_LIMIT = 20;       // seconds the host waits for slow computers
 const HELLO_LIMIT = 8;       // seconds a connection may stay anonymous

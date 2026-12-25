@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT test: shader compile times</title>
+<script type="importmap">{"imports":{"three":"../vendor/three.module.min.js"}}</script>
+</head>
+<body><pre id="out">await compileTimes()</pre>
+<script type="module">
+import * as C from "./renderer.compile.js"; window.C = C;
+// With #regex in the address it runs by itself; the open frame keeps the page "loading" until the numbers are there.
+if (location.hash) {
+  const f = document.body.appendChild(document.createElement("iframe")); f.style.display = "none"; f.contentDocument.open();
+  const out = document.getElementById("out"); out.textContent = "...";
+  C.compileTimes({ only: new RegExp(decodeURIComponent(location.hash.slice(1))) }).then((r) => { out.textContent = JSON.stringify(r, null, 1); }, (e) => { out.textContent = String(e && e.stack || e); }).finally(() => f.contentDocument.close());
+}
+</script>
+</body>
+</html>

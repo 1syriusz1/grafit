@@ -40,19 +40,21 @@ async function boot() {
   const fx = new FX({ scene: renderer.scene, world, renderer, audio, settings });
   const projectiles = new Projectiles({ scene: renderer.scene, world, fx, audio });
   const stickmen = new StickmanSystem(renderer.scene, { max: 16, world, materials });
+  fx.figures = stickmen;                               // paint sticks to whoever it hits
   ui.showLoading('Składam arsenał', 0.3);
   await nextFrame();
   const viewmodel = new ViewModel({ viewRoot: renderer.viewRoot, settings, world, audio, fx });
   ui.showLoading('Temperuję patyczaki', 0.45);
   await nextFrame();
-  await loadProps();
+  await Promise.all([loadProps(), stickmen.loadSculpted()]);
   preloadStickmen();
   const player = new Player({ settings, input, renderer, viewmodel, world, audio });
   const game = new Game({ settings, renderer, audio, ui, bus, input, net, fx, projectiles, stickmen, player, viewmodel, world, materials });
   const preview = new WeaponPreview();
   audio.occlusion = (x, y, z) => { const p = renderer.camera.position; return world.losClear(p.x, p.y, p.z, x, y, z) ? 0 : 0.75; };
 
-  let last = performance.now(), slow = 1, torch = false, clickT = 0;
+
+  let last = performance.now(), slow = 1, clickT = 0;
   let paused = false, menu = true, busy = false;
   let flow = 0;                  // bumped whenever the player goes somewhere else; late continuations check it
   let ready = null;              // { map, done: Promise<boolean> } the map being prepared or already prepared
@@ -205,7 +207,6 @@ async function boot() {
   // ---------------------------------------------------------------- loop
   const fxState = { time: 0, exposure: 1, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0.5, grain: 0.5, indoor: 0 };
   const hud = {};
-  const spotDir = new THREE.Vector3();
 
   const tick = (now, draw) => {
     let dt = (now - last) / 1000; last = now;
@@ -219,8 +220,8 @@ async function boot() {
     if (!halt) {
       if (inGame && game.local) {
         const w = game.local.weapon;
-        if (input.locked && input.pressed('light')) { w.light = !w.light; audio.foley('light', 0.6); }
-        if (input.locked && input.pressed('laser')) { w.laser = !w.laser; audio.foley('safety', 0.4); viewmodel.setLaser?.(w.laser); }
+        if (input.locked && input.pressed('light')) game.toggleTorch();
+        if (input.locked && input.pressed('laser')) game.toggleLaser();
         if (input.locked && input.pressed('check') && game.local.alive && !game.local.busy()) { viewmodel.checkMag(w.ammo / w.def.mag); game.ammoShow = 2.2; }
         if (input.locked && input.pressed('inspect') && game.local.alive && !game.local.busy()) viewmodel.inspect();
       }
@@ -238,8 +239,7 @@ async function boot() {
     }
     input.endFrame();
     if (!draw) return;
-    const me = game.local, on = !!(me && me.alive && me.weapon.light);
-    if (on || torch) { renderer.setFlashlight(on, renderer.camera.position, spotDir.set(0, 0, -1).transformDirection(renderer.camera.matrixWorld)); torch = on; }
+    game.torches(dt);
     slow = damp(slow, halt ? 0 : 1, 6, dt);
     game.fillFx(fxState);
     renderer.render(dt, fxState);

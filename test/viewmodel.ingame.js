@@ -45,7 +45,8 @@ const V = window.V = {
     const a = G.game.local, d = G.game.local.weapon.def.id && id;
     V.keys();
     const pistol = ['szpak', 'dzieciol', 'kruk', 'kos'].includes(id);
-    a.loadout = { primary: pistol ? 'sokol' : id, secondary: pistol ? id : 'szpak', sight: o.sight || 'iron', suppressor: !!o.suppressor, laser: !!o.laser, light: false, throwable: o.throwable || 'frag' };
+    a.loadout = { primary: pistol ? 'sokol' : id, secondary: pistol ? id : 'szpak', throwable: o.throwable || 'frag',
+      mods: { [id]: { sight: o.sight || 'iron', muzzle: o.muzzle || (o.suppressor ? 'suppressor' : 'none'), grip: o.grip || 'none', mag: o.mag || 'std', laser: !!o.laser, light: !!o.light } } };
     a.reset(); a.hp = 100; a.alive = true; a.frozen = false; a.cmd.yaw = G.player.aimYaw;
     if (pistol) { a.slot = 2; a.weapon = a.slots[2]; }
     if (o.ammo !== undefined) a.weapon.ammo = o.ammo;

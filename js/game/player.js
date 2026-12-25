@@ -4,8 +4,14 @@
 // Everything the body does to the camera is a spring in real units (metres, radians) that is pushed by an event:
 // a foot that lands, a bullet, a ledge. `punch(spring, peak)` gives the push that reaches `peak` at any frame rate.
 // The arms hold the gun steadier than the chest carries the camera: ARMS is the share of that wobble they take out.
+//
+// Recoil has three parts. The weapon itself jumps in the hands (viewmodel). The aim climbs with every round and wanders the
+// way this weapon always wanders (drift() in defs.js): that part stays until the mouse pulls it down, and how big it is
+// depends on actor.brace(). When the trigger is let go, a share of what was not pulled down sinks back by itself.
+// The chest takes one dull shove per round, a slow push of a body and never a rattle.
 import { approach, clamp, clamp01, damp, lerp, smoothstep, smooth01, wrapAngle, Spring, DEG, PI, TAU, fbm1, rng } from '../core/math.js';
 import { LEAN_OFFSET } from './actor.js';
+import { drift } from '../weapons/defs.js';
 
 const HIP_ZONE_X = 7.5 * DEG, HIP_ZONE_Y = 4.6 * DEG;
 const ADS_ZONE = 0.8 * DEG;
@@ -45,8 +51,9 @@ export class Player {
     this.hurtP = new Spring(4.6, 0.5); this.hurtR = new Spring(4.2, 0.48); this.hurtX = new Spring(3.6, 0.6); this.hurtZ = new Spring(3.6, 0.6);
     this.duckP = new Spring(3.4, 0.62); this.duckY = new Spring(3.0, 0.7);
     this.tiltR = new Spring(2.4, 0.72); this.tiltP = new Spring(2.4, 0.72);
+    this.buttZ = new Spring(3.4, 0.82); this.buttP = new Spring(3.0, 0.85); this.buttY = new Spring(2.8, 0.85); this.buttR = new Spring(2.6, 0.8);
     this.springs = [this.landY, this.landP, this.landR, this.stairs, this.heelP, this.heelY, this.heelR, this.hurtP, this.hurtR, this.hurtX, this.hurtZ,
-      this.duckP, this.duckY, this.tiltR, this.tiltP];
+      this.duckP, this.duckY, this.tiltR, this.tiltP, this.buttZ, this.buttP, this.buttY, this.buttR];
     this.out = { yaw: 0, pitch: 0, roll: 0, x: 0, y: 1.5, z: 0 };
     this.p = {
       vx: 0, vz: 0, speed: 0, grounded: true, crouch: 0, lean: 0, ads: 0, sprint: 0, airborne: 0, yawRate: 0, pitchRate: 0,
@@ -57,9 +64,10 @@ export class Player {
 
   reset() {
     this.aimYaw = 0; this.aimPitch = 0; this.offX = 0; this.offY = 0;
-    this.climbP = 0; this.climbY = 0; this.trauma = 0; this.quake = 0; this.t = 0;
+    this.climbP = 0; this.climbY = 0; this.owedP = 0; this.owedY = 0; this.quiet = 9; this.trauma = 0; this.quake = 0; this.t = 0;
     this.camYawVel = 0; this.camPitchVel = 0; this.wall = 0; this.zoom = 1; this.scope = 0; this.bobAmp = 0;
     this.crouchOn = false; this.adsOn = false; this.leanOn = 0; this.leanCmd = 0; this.holdBreath = 3; this.steady = 0;
+    this.careful = 0; this.pickUp = 1; this.stillness = 0;
     this.fireBuf = 0; this.reloadBuf = 0; this.wheelT = 0; this.dead = 0; this.fall = null; this.exertion = 0;
     this.zx = HIP_ZONE_X; this.zy = HIP_ZONE_Y;
     this.gait = 0; this.gaitErr = 0; this.pace = 0; this.stride = 1; this.strideTo = 1; this.breathPh = 0; this.climbSide = 1; this.climbK = 0;
@@ -92,12 +100,16 @@ export class Player {
     this.aimPitch = clamp(pitch - my, -1.42, 1.42);
     this._lead(mx, this.aimPitch - pitch);
     this.mouseX = mx; this.mouseY = my;
+    // Whatever the hand takes back of the climb need not sink back by itself later.
+    if (my > 0) this.owedP = Math.max(0, this.owedP - my);
+    if (mx * this.owedY > 0) this.owedY = Math.abs(mx) >= Math.abs(this.owedY) ? 0 : this.owedY - mx;
 
     c.mx = live ? (i.down('right') ? 1 : 0) - (i.down('left') ? 1 : 0) : 0;
     c.mz = live ? (i.down('forward') ? 1 : 0) - (i.down('back') ? 1 : 0) : 0;
     c.jump = live && (i.down('jump') || i.pressed('jump'));
     c.walk = live && i.down('walk');
     c.sprint = live && i.down('sprint');
+    this._tread(dt, a, c);
     if (s.toggleCrouch) {
       if (live && i.pressed('crouch')) this.crouchOn = !this.crouchOn;
       if (this.crouchOn && live && c.sprint && c.mz > 0) this.crouchOn = false;
@@ -112,7 +124,8 @@ export class Player {
       if (c.sprint && c.mz > 0) this.leanOn = 0;
     } else this.leanOn = (r ? 1 : 0) - (l ? 1 : 0);
     // Weight has to shift before the torso can follow: a short ramp takes the jerk out of both ends of a lean.
-    c.lean = this.leanCmd = approach(this.leanCmd, this.leanOn, dt * 9);
+    // Holding the walk key, the body goes round the corner a hand's breadth at a time.
+    c.lean = this.leanCmd = approach(this.leanCmd, this.leanOn, dt * (c.walk && !c.sprint ? 1.5 : 9));
 
     if (s.toggleAds) {
       if (live && i.codePressed('Mouse2')) this.adsOn = !this.adsOn;
@@ -143,6 +156,16 @@ export class Player {
     this.steady = damp(this.steady, hold ? 1 : 0, 6, dt);
     this.holdBreath = clamp(this.holdBreath + (hold ? -dt : dt * 0.5), 0, 3);
     return live;
+  }
+
+  /** Sneaking and crouch-walking: shorter steps, taken up slowly and set down again without a lurch. */
+  _tread(dt, a, c) {
+    const slow = (c.walk || a.crouch > 0.5) && !c.sprint && a.sprint < 0.1, go = c.mx !== 0 || c.mz !== 0;
+    this.careful = damp(this.careful, slow ? 1 : 0, 6, dt);
+    this.pickUp = go ? approach(this.pickUp, 1, dt * (slow ? 2.6 : 9)) : slow ? 0.35 : 1;
+    if (!slow || !go) return;
+    const pace = (c.walk ? (a.crouch > 0.5 ? 0.62 : 0.74) : 0.86) * (1 - 0.22 * Math.abs(a.lean)) * this.pickUp;
+    c.mx *= pace; c.mz *= pace;
   }
 
   /**
@@ -190,15 +213,22 @@ export class Player {
 
   // ------------------------------------------------------------------ events
   onShot(def) {
-    const a = this.actor;
-    const k = DEG * def.recoil.climb * (1 - 0.18 * a.crouch) * (1 + 0.2 * (1 - a.ads));
-    this.climbP += def.recoil.pitch * k * rng.range(0.85, 1.15);
-    this.climbY += def.recoil.yaw * k * rng.range(-1, 1) * 1.3;
-    // The butt shoves the chest back and the mount rattles; heavy cartridges shake everything.
-    const c = 1 - 0.2 * a.crouch;
-    punch(this.hurtZ, def.recoil.back * 0.34 * c);
-    punch(this.heelP, def.recoil.pitch * 0.055 * DEG * c); punch(this.heelR, rng.range(-1, 1) * def.recoil.roll * 0.11 * DEG * c);
-    this.trauma = Math.min(1, this.trauma + clamp(def.recoil.back * 5 - 0.06, 0, 0.26));
+    const a = this.actor, r = def.recoil, loose = 1 - clamp01(a.brace() + 0.14 * this.steady), n = a.spray || 0;
+    // The first rounds of a burst climb least, then the shoulder gives way, then the body has found its lean.
+    const run = clamp01(n / 3), settled = 0.60 + 0.52 * run - 0.16 * clamp01((n - 6) / 5);
+    const share = DEG * r.climb;
+    // A loose hold multiplies a light kick more than a heavy one: nobody lets a shotgun go completely.
+    const wild = 1.7 / (0.38 + r.pitch * r.climb);
+    const up = r.pitch * share * settled * (0.98 + wild * Math.pow(loose, 1.35)) * (1 + rng.range(-1, 1) * (0.05 + 0.32 * loose));
+    const way = drift(def.id, n) * (0.35 + 0.65 * run), side = r.yaw * share * (way * (1 + 2.2 * wild * loose) + rng.range(-1, 1) * (0.16 + 0.7 * wild * loose * loose));
+    this.climbP += up; this.climbY += side;
+    const back = lerp(0.28, 0.6, 1 - loose);
+    this.owedP += up * back; this.owedY += side * back;
+    this.quiet = 0;
+    // The butt pushes the right shoulder back, the chest turns and sinks with it. A pistol only reaches it through the arms.
+    const s = (def.cls === 'pistol' ? 0.35 : 1) * (0.75 + 0.7 * loose) * (1 - 0.2 * a.crouch), room = 1 / (1 + Math.max(0, this.buttZ.x) * 55);
+    punch(this.buttZ, r.back * 0.62 * s * room);
+    punch(this.buttP, r.back * 13 * s * room * DEG); punch(this.buttY, -r.back * 9 * s * room * DEG); punch(this.buttR, -r.back * 15 * s * room * rng.range(0.85, 1.15) * DEG);
   }
   /** speed = how fast the feet met the floor. The chest goes on falling and is caught by the legs. */
   onLand(speed) {
@@ -269,6 +299,7 @@ export class Player {
     this.climbP -= cp; this.climbY -= cy;
     this.aimPitch = clamp(this.aimPitch + cp, -1.42, 1.42); this.aimYaw = wrapAngle(this.aimYaw + cy);
     this.offY += cp; this.offX -= cy;
+    this._settle(dt, a, def);
 
     // Free aim: the camera drifts after the gun, faster the further apart they are.
     const scoped = w.sight === 'scope', aim = smooth01(a.ads);
@@ -300,8 +331,10 @@ export class Player {
     const A = this.bobAmp * S * this.stride, ph = this.gait * TAU;
     // The body is lowest just after the foot lands when walking and in the middle of the support when running.
     const u = ph - lerp(0.5, 1.15, pace);
-    const bobY = -(Math.cos(u) + 0.2 * Math.cos(2 * u + 0.7)) * (0.011 + 0.0265 * pace) * A;
-    const swing = Math.sin(ph * 0.5 - 0.25), twist = Math.cos(ph * 0.5 - 0.1);
+    // Careful steps: the foot is rolled down instead of dropped, and the body waits over the standing leg before it goes on.
+    const care = this.careful * clamp01(1.6 - sp * 0.5), side0 = Math.sin(ph * 0.5 - 0.25);
+    const bobY = -(Math.cos(u) + 0.2 * (1 - care) * Math.cos(2 * u + 0.7)) * (0.011 + 0.0265 * pace) * (1 - 0.35 * care) * A;
+    const swing = lerp(side0, Math.tanh(1.9 * side0) * 1.05, care), twist = Math.cos(ph * 0.5 - 0.1);
 
     // ---- everything that was pushed
     this.stairs.x = clamp(this.stairs.x - b.stepDelta, -0.45, 0.45);
@@ -318,9 +351,16 @@ export class Player {
       else if (q === this.tiltP) q.step(dt, -az * 0.028 * DEG * hip + land);
       else q.step(dt, 0);
     }
-    this.exertion = damp(this.exertion, 1 - a.stamina, a.stamina < 0.6 ? 2 : 0.25, dt);
-    this.breathPh += dt * (0.24 + 0.36 * this.exertion);
-    const breath = Math.sin(this.breathPh * TAU) * S * (1 - 0.6 * a.ads);
+    // Out of breath: the chest that carries the camera heaves, quick in and slower out, and calms down over half a minute.
+    const spent = clamp01((1 - a.stamina) * 1.3);
+    this.exertion = damp(this.exertion, spent, spent > this.exertion ? 1.4 : 0.16, dt);
+    const ex = this.exertion;
+    this.breathPh += dt * (0.23 + 0.40 * ex);
+    if (this.breathPh > 1024) this.breathPh -= 1024;
+    const bu = this.breathPh - Math.floor(this.breathPh), breath = (bu < 0.4 ? -Math.cos(bu / 0.4 * PI) : Math.cos((bu - 0.4) / 0.6 * PI)) * S * (1 - 0.45 * a.ads) * (1 - 0.7 * this.steady) * (1 - 0.6 * a.sprint);
+    // Nobody stands quite still: the weight drifts from leg to leg.
+    this.stillness = damp(this.stillness, b.grounded && sp < 0.25 ? 1 : 0, 2, dt);
+    const idle = this.stillness * S * (1 - 0.65 * a.ads) * (1 - 0.4 * a.crouch) * (1 + 0.8 * ex), idleX = fbm1(this.t * 0.23, 13) * idle, idleZ = fbm1(this.t * 0.19, 17) * idle;
 
     // Decaying shake from shots and blasts.
     this.trauma = Math.max(0, this.trauma - dt * 1.25);
@@ -339,12 +379,14 @@ export class Player {
     this.climbK = m ? Math.max(1e-3, ck) : 0;
 
     const kick = this.vm.camKick;
-    const side = a.lean * (LEAN_OFFSET + PEEK) + swing * (0.006 + 0.012 * pace) * A + (this.hurtX.x + kick.x) * S + fbm1(n, 9) * 0.03 * tr + climbX * legs;
+    const side = a.lean * (LEAN_OFFSET + PEEK) + swing * (0.006 + 0.012 * pace + 0.015 * care) * A + idleX * 0.014 + (this.hurtX.x + kick.x) * S + fbm1(n, 9) * 0.03 * tr + climbX * legs;
     // The camera sits on the chest: a little ahead of the spine, swinging with the torso.
-    const fwd = 0.05 + a.crouch * 0.05 - (this.hurtZ.x + kick.z) * S + climbZ * legs;
+    // The hands pass on every round as a tap; most of it drowns in the slow push of the shoulder.
+    const butt = soft(this.buttZ.x, 0.055) * S;
+    const fwd = 0.05 + a.crouch * 0.05 - (this.hurtZ.x + kick.z * 0.35) * S - butt + breath * (0.0015 + 0.008 * ex) + idleZ * 0.010 + climbZ * legs;
     o.x = b.x + cs * side - sn * fwd;
     o.z = b.z - sn * side - cs * fwd;
-    o.y = b.y + a.eyeHeight() + 0.05 * (aim - a.ads) * (1 - a.crouch) - Math.abs(a.lean) * 0.05 + this.stairs.x + bobY + this.heelY.x * S + fbm1(n, 11) * 0.03 * tr + breath * (0.0016 + 0.004 * this.exertion)
+    o.y = b.y + a.eyeHeight() + 0.05 * (aim - a.ads) * (1 - a.crouch) - Math.abs(a.lean) * 0.05 + this.stairs.x + bobY + this.heelY.x * S + fbm1(n, 11) * 0.03 * tr + breath * (0.0018 + 0.0085 * ex) - butt * 0.22
       + (soft(this.landY.x, 0.15) + this.duckY.x + kick.y + climbY) * legs;
     // Never let the lens poke through a wall or a low ceiling.
     this._keepOut(b, dt);
@@ -353,10 +395,11 @@ export class Player {
     const swayP = fbm1(this.t * 0.55, 2) * 0.34 * DEG * sway, swayY = fbm1(this.t * 0.47, 6) * 0.4 * DEG * sway;
     // Body motion that the arms partly take out again (see ARMS), then recoil, which gun and camera share.
     const nod = -Math.sin(u + 0.5) * (0.10 + 0.42 * pace) * DEG * A, bend = a.crouch > 0 && a.crouch < 1 ? hill(a.crouch, 0, 1) * -1.6 * DEG * S : 0;
-    const wobP = soft((this.heelP.x + this.hurtP.x + this.tiltP.x + this.duckP.x) * S + this.landP.x * legs + nod + bend
-      + breath * (0.05 + 0.3 * this.exertion) * DEG + fbm1(n, 1) * 3.2 * DEG * tr, 7 * DEG) + climbP * legs;
-    const wobY = twist * (0.12 + 0.85 * pace * pace) * DEG * A + fbm1(n, 7) * 2.6 * DEG * tr;
-    const rotR = soft((this.heelR.x + this.hurtR.x + this.tiltR.x) * S + this.landR.x * legs + swing * (0.12 + 0.95 * pace) * DEG * A
+    const wobP = soft((this.heelP.x + this.hurtP.x + this.tiltP.x + this.duckP.x + this.buttP.x) * S + this.landP.x * legs + nod + bend
+      + breath * (0.06 + 0.72 * ex) * DEG + idleZ * 0.16 * DEG + fbm1(n, 1) * 3.2 * DEG * tr, 7 * DEG) + climbP * legs;
+    const wobY = twist * (0.12 + 0.85 * pace * pace) * DEG * A + this.buttY.x * S + idleX * 0.22 * DEG + fbm1(n, 7) * 2.6 * DEG * tr;
+    const rotR = soft((this.heelR.x + this.hurtR.x + this.tiltR.x + this.buttR.x) * S + this.landR.x * legs + swing * (0.12 + 0.95 * pace + 0.55 * care) * DEG * A
+      + (idleX * 0.30 + breath * 0.10 * ex) * DEG
       + kick.roll + fbm1(n, 4) * 4 * DEG * tr, 7 * DEG) + climbR * legs;
     const steady = ARMS * (scoped ? 1 - aim : 1);
     this.shakeP = wobP * steady; this.shakeY = wobY * steady;
@@ -375,6 +418,17 @@ export class Player {
     }
     this._wall(dt, a, def);
     this._viewmodel(dt, a);
+  }
+
+  /** The trigger is released: the gun sinks back part of the way it climbed, at the pace of its own weight. */
+  _settle(dt, a, def) {
+    this.quiet += dt;
+    if (this.quiet < clamp(80 / def.rpm, 0.09, 0.2)) return;
+    if (Math.abs(this.owedP) + Math.abs(this.owedY) < 1e-6) return;
+    const e = 1 - Math.exp(-clamp(def.recoil.rec * 1.25, 4.5, 9) * dt), p = this.owedP * e, y = this.owedY * e;
+    this.owedP -= p; this.owedY -= y;
+    this.aimPitch = clamp(this.aimPitch - p, -1.42, 1.42); this.aimYaw = wrapAngle(this.aimYaw - y);
+    this.offY -= p; this.offX += y;
   }
 
   _keepOut(b, dt) {

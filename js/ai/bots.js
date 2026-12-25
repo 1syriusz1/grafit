@@ -20,6 +20,9 @@ export const THROW_SPEED = 13.5, THROW_LIFT = 2.6;
 
 const GRAVITY = 9.81;        // of a thrown item; env.throwGravity overrides it
 const FORGET = 16;           // seconds until an old sighting stops mattering
+const LIT = 0.6;             // this much light is as good as day (LightField.at)
+const BEAM = 0.885;          // cosine of half a torch beam
+const FLASH_LIFE = 0.13;     // seconds a muzzle flash lights up its surroundings
 const EYE_STAND = 1.54;      // eye heights of the Actor
 const EYE_CROUCH = 0.98;
 
@@ -89,6 +92,7 @@ export class BotBrain {
     this.crouchy = clamp01(0.4 + rng.gauss() * 0.22);
     this.lane = rng.int(0, 11);
     this.seed = rng.range(0, 500);
+    this.night = lerp(2.2, 3.8, skill);          // metres at which a figure can be made out in pitch darkness
 
     // An Actor with recoilP/recoilY kicks the barrel itself and the bot only pulls against it. Without those
     // fields the bot adds the recoil to its own aim.
@@ -174,6 +178,7 @@ export class BotBrain {
     this.burst = 0; this.gapT = 0; this.pressT = 0; this.nextPress = 0; this.lastAmmo = -1; this.lastId = '';
     this.adsT = 0; this.laneOk = true; this.reloadAsk = 0; this.slotAsk = 0; this.slotT = 0; this.switchT = 0; this.primaryDry = -1e9; this.meleeT = 0;
     this.shotsAt = 0;
+    this.torchT = this.now + this.phase * 0.5; this.dim = false; this.glare = 0; this.beamT = this.phase * 0.2;
 
     this.nade = 0; this.nadeTime = 0; this.nadeYaw = 0; this.nadePitch = 0; this.nadeT = this.now + rng.range(1.5, 5);
     this.nadeCount = 0; this.nadeType = '';
@@ -205,7 +210,8 @@ export class BotBrain {
     const a = this.actor;
     if (!a.alive || sourceActor === a) return;
     if (sourceActor && !this.env.isEnemy(a, sourceActor)) return;
-    const dx = x - this.ex, dy = y - this.ey, dz = z - this.ez;
+    // Another storey counts double; the height of a body between the ears and somebody's feet does not count at all.
+    const dx = x - this.ex, dy = Math.max(0, Math.abs(y - this.ey) - 1.5), dz = z - this.ez;
     const d = Math.sqrt(dx * dx + dy * dy * 4 + dz * dz);
     let radius = loudness;
     if (d > radius) return;
@@ -222,6 +228,20 @@ export class BotBrain {
     m.conf = Math.max(0.35, 0.8 - d / 80);
     this.alertT = this.now;
     this.contactT = this.now;
+  }
+
+  /** A muzzle flash in the dark: if it was in view, the bot knows exactly where the shooter stood. */
+  sawFlash(x, y, z, power, from) {
+    const a = this.actor;
+    if (!a.alive || this.blind > 0.2 || !this.env.isEnemy(a, from)) return;
+    const dx = x - this.ex, dz = z - this.ez, d = Math.hypot(dx, dz);
+    if (d > 12 + 60 * power || Math.abs(wrapAngle(bearingTo(dx, dz) - this.outYaw)) > 1.35) return;
+    const m = this._mem(from);
+    if (m.aware || !this.env.world.losClear(this.ex, this.ey, this.ez, x, y, z)) return;
+    const err = 0.15 + d * lerp(0.06, 0.02, this.skill), b = from.body;
+    m.x = b.x + rng.gauss() * err; m.y = b.y; m.z = b.z + rng.gauss() * err; m.vx = m.vz = 0; m.eye = from.eyeY() - b.y;
+    m.t = this.now; m.conf = 0.95; m.charge = Math.max(m.charge, m.react * 0.5);
+    this.alertT = this.contactT = this.now;
   }
 
   /** The bot was hit by fromActor (may be null for falls and explosions without an owner). */
@@ -295,6 +315,7 @@ export class BotBrain {
     this.sawBlind = a.blind || 0;
     this.flinch = damp(this.flinch, 0, lerp(3, 6, this.skill), dt);
     this.stress = damp(this.stress, 0, 0.9, dt);
+    this.glare = damp(this.glare, 0, 2.5, dt);
     this._eye();
     this._countShots();
 
@@ -323,8 +344,9 @@ export class BotBrain {
   _sense(step) {
     const a = this.actor, env = this.env, acts = env.actors, world = env.world, fx = env.fx, now = this.now;
     const ex = this.ex, ey = this.ey, ez = this.ez;
-    const half = now - this.alertT < 6 ? 1.3 : 1.08;
+    const half = now - this.alertT < 6 ? 1.3 : 1.08, dark = env.dark > 0;
     let best = null, bs = Infinity, con = null, cs = Infinity;
+    if (dark) { this.beamT -= step; if (this.beamT <= 0) { this.beamT = 0.22; this._beams(half); } }
 
     for (let i = 0; i < acts.length; i++) {
       const o = acts[i];
@@ -336,11 +358,11 @@ export class BotBrain {
       const d = Math.sqrt(dx * dx + dz * dz + (ty - ey) * (ty - ey));
       m.dist = d;
       const off = Math.abs(wrapAngle(bearingTo(dx, dz) - this.outYaw));
-      let vis = false;
+      let vis = false, hx0 = 0, hz0 = 0;
       m.smoke = false;
       if (this.blind <= 0 && (off < half || d < 1.3)) {
         const ol = (o.lean || 0) * LEAN_OFFSET;
-        const hx = tb.x + Math.cos(o.yaw) * ol, hz = tb.z - Math.sin(o.yaw) * ol;
+        const hx = hx0 = tb.x + Math.cos(o.yaw) * ol, hz = hz0 = tb.z - Math.sin(o.yaw) * ol;
         const cy = tb.y + (ty - tb.y) * 0.7;
         m.head = world.losClear(ex, ey, ez, hx, ty, hz);
         m.body = world.losClear(ex, ey, ez, tb.x, cy, tb.z);
@@ -348,6 +370,12 @@ export class BotBrain {
           if (fx && fx.smokeBlocks && fx.smokeBlocks(ex, ey, ez, hx, ty, hz) > 0.45) m.smoke = true;
           else vis = true;
         }
+      }
+      let clear = 1;
+      if (vis && dark) {
+        // In the dark the eyes only reach as far as there is light on the other one.
+        const reach = this._sight(o, hx0, ty, hz0, d);
+        if (d > reach) vis = false; else clear = clamp((reach - d) / (reach * 0.45), 0.35, 1);
       }
       m.visible = vis;
 
@@ -357,6 +385,7 @@ export class BotBrain {
         if (d > 28) rate *= 0.75;
         if (ty - tb.y < 1.2 && Math.abs(tb.vx) + Math.abs(tb.vz) < 0.6) rate *= 0.8;
         if (now - m.t < 4 && rate < 1) rate = Math.min(1, rate * 1.4);
+        rate *= clear;
         m.charge += step * rate;
         m.lost = 0;
         if (!m.aware && m.charge >= m.react) { m.aware = true; m.pvx = tb.vx * 0.5; m.pvz = tb.vz * 0.5; }
@@ -364,7 +393,7 @@ export class BotBrain {
         m.charge = Math.max(0, m.charge - step * 2);
         if (m.aware) {
           m.lost += step;
-          if (m.smoke || this.blind > 0 || m.lost > 0.14) { m.aware = false; m.charge = 0; m.react = this._reaction(); }
+          if (m.smoke || this.blind > 0 || m.lost > (dark ? 0.34 : 0.14)) { m.aware = false; m.charge = 0; m.react = this._reaction(); }
         }
       }
 
@@ -389,6 +418,98 @@ export class BotBrain {
     }
     if (best) { this.targetT = now; this.contactT = now; this.alertT = now; this.laneOk = this._laneClear(best); }
     this.contact = best || con;
+  }
+
+  /**
+   * How far away a figure whose head is at (x, y, z) can still be made out: by the light of the place, our own torch,
+   * the torch it carries, somebody else's beam on it, or the flash of a shot.
+   */
+  _sight(o, x, y, z, d) {
+    const env = this.env, a = this.actor, acts = env.actors;
+    let l = env.light ? env.light.at(x, y - 0.4, z) : 1 - env.dark;
+    if (l < LIT) {
+      const k = 1 / Math.max(0.3, d), dx = (x - this.ex) * k, dy = (y - this.ey) * k, dz = (z - this.ez) * k;
+      if (a.weapon.light) l += this._cone(a, dx, dy, dz) * clamp01(1.3 - d / 19);
+      if (o.weapon.light) {
+        const cp = Math.cos(o.pitch), f = Math.sin(o.yaw) * cp * dx - Math.sin(o.pitch) * dy + Math.cos(o.yaw) * cp * dz;
+        // Straight into the lamp it is seen from anywhere, and it blinds; from the side only the glow round it shows.
+        l += f > BEAM ? 1 : f > 0 ? 0.26 + 0.2 * f : 0.14;
+        if (f > 0.93 && d < 15) this.glare = Math.max(this.glare, (1 - d / 16) * (a.weapon.light ? 0.6 : 1));
+      }
+      const fl = env.flashes;
+      if (fl && l < LIT) for (let i = 0; i < fl.length; i += 5) {
+        if (this.now - fl[i + 3] > FLASH_LIFE) continue;
+        if (fl[i + 4] < 0.12) continue;                                                     // a suppressor leaves nothing to see by
+        const r = 9 * fl[i + 4], q = Math.hypot(fl[i] - x, fl[i + 1] - y, fl[i + 2] - z);
+        if (q < r) l += (1 - q / r) * 1.2;
+      }
+      if (l < LIT) for (let i = 0; i < acts.length; i++) {
+        const q = acts[i];
+        if (q === a || q === o || !q.alive || !q.weapon.light) continue;
+        const qx = x - q.body.x, qy = y - 0.35 - q.eyeY(), qz = z - q.body.z, r = Math.hypot(qx, qy, qz);
+        if (r > 20 || r < 0.3 || this._cone(q, qx / r, qy / r, qz / r) < 0.3) continue;
+        if (env.world.losClear(q.body.x, q.eyeY(), q.body.z, x, y - 0.35, z)) l += clamp01(1.25 - r / 19);
+      }
+    }
+    return this.night + 70 * Math.pow(Math.min(1, l / LIT), 1.6);
+  }
+
+  /** 0..1: how well the torch of `q` covers a unit direction. */
+  _cone(q, dx, dy, dz) {
+    const cp = Math.cos(q.pitch), f = -Math.sin(q.yaw) * cp * dx + Math.sin(q.pitch) * dy - Math.cos(q.yaw) * cp * dz;
+    return clamp01((f - BEAM + 0.02) / 0.07);
+  }
+
+  /** A strange patch of light on a wall: somebody with a torch is about to come round that corner. */
+  _beams(half) {
+    const env = this.env, a = this.actor, acts = env.actors, now = this.now;
+    if (this.blind > 0) return;
+    for (let i = 0; i < acts.length; i++) {
+      const o = acts[i], q = o.beam;
+      if (o === a || !o.alive || !q || !q.on || !env.isEnemy(a, o)) continue;
+      const m = this._mem(o);
+      if (m.aware || now - m.t < 1) continue;
+      const dx = q.x - this.ex, dz = q.z - this.ez, d = Math.hypot(dx, dz);
+      if (d > 26 || Math.abs(wrapAngle(bearingTo(dx, dz) - this.outYaw)) > half) continue;
+      if (env.light && env.light.at(q.x, q.y, q.z) > LIT) continue;                        // washed out by the lamps
+      if (!env.world.losClear(this.ex, this.ey, this.ez, q.x, q.y, q.z)) continue;
+      // The patch says where the beam ends; the way back along it is a guess that gets better with experience.
+      const b = o.body, err = 1 + q.d * lerp(0.22, 0.09, this.skill);
+      m.x = b.x + rng.gauss() * err; m.y = b.y; m.z = b.z + rng.gauss() * err; m.vx = m.vz = 0; m.eye = EYE_STAND;
+      m.t = now; m.conf = 0.55;
+      this.alertT = this.contactT = now;
+      if (!this.target) this._glanceAt(bearingTo(dx, dz), 0.9);
+      if (a.torch && !this.target && chance(this.cunning * 0.8)) this._setTorch(false, rng.range(1.5, 4));
+    }
+  }
+
+  _setTorch(on, hold) {
+    this.torchT = this.now + hold;
+    if (this.actor.setTorch && this.actor.torch !== on) this.actor.setTorch(on);
+  }
+
+  /** Light shows the way and shows the owner. Beginners leave it burning; the others know when to stand in the dark. */
+  _torchCare(t, c, age) {
+    const env = this.env, a = this.actor, now = this.now;
+    if (!(env.dark > 0)) { this.dim = false; if (a.torch) this._setTorch(false, 2); return; }
+    const here = env.light ? env.light.at(this.ex, this.ey - 0.4, this.ez) : 0;
+    this.dim = here < 0.3 && !a.weapon.light;
+    if (t) {
+      // Somebody in the open who shines himself, or stands in the light, can be fought from the dark.
+      if (now < this.torchT) return;
+      const given = t.actor.weapon.light || (env.light && env.light.at(t.x, t.y + 1, t.z) > LIT);
+      this._setTorch(!given || chance(0.75 - this.cunning * 0.6), rng.range(0.7, 1.6));
+      return;
+    }
+    if (now < this.torchT) return;
+    const sly = this.cunning * clamp01(this.skill * 1.5 + 0.1);
+    let p = 0.97 - sly * 0.3;
+    if (here > 0.5) p = 0.12;
+    else if (this.state === HOLD || (this.state === PATROL && this.arrived && this.pauseT > 1) || this._waiting()) p = 0.55 - sly * 0.55;
+    else if ((this.state === COVER && this.arrived) || this.state === PEEK) p = 0.4 - sly * 0.35;
+    else if (c && age < 6) p = 0.85 - sly * 0.7;
+    const on = chance(p);
+    this._setTorch(on, on ? rng.range(2.5, 7) : rng.range(1.4, 3.8));
   }
 
   /** The first look at a new target always lands beside it. */
@@ -467,6 +588,7 @@ export class BotBrain {
     const age = c ? now - c.t : 1e9;
 
     this._weaponCare(t, age);
+    this._torchCare(t, c, age);
     if (this.nade > 0) return;
     if (this.env.mode === 'waves') this._rank(t);
 
@@ -710,11 +832,14 @@ export class BotBrain {
       if (this.burst <= 0) {
         this.burst = 0;
         const d = this.target ? this.target.dist : 12;
-        this.gapT = (d < 8 ? rng.range(0.08, 0.22) : d < 20 ? rng.range(0.18, 0.42) : rng.range(0.32, 0.7)) * lerp(3.2, 0.8, Math.sqrt(this.skill));
+        this.gapT = (d < 8 ? rng.range(0.08, 0.22) : d < 20 ? rng.range(0.18, 0.42) : rng.range(0.32, 0.7)) * lerp(3.2, 0.8, Math.sqrt(this.skill)) * lerp(1.3, 0.92, this._hold01());
         if (this.second) this.gapT += rng.range(0.5, 1.4);
       }
     }
   }
+
+  /** How firmly the weapon sits in the hands right now, 0..1. */
+  _hold01() { return this.actor.brace ? this.actor.brace() : 0.75; }
 
   // --------------------------------------------------------------------------------------- grenades
 
@@ -932,6 +1057,7 @@ export class BotBrain {
       }
       default: this._movePatrol(dt);
     }
+    if (this.dim && !t) { this.sprint = false; if (this.env.mode !== 'waves') this.walk = true; }     // nobody runs blind
     this._avoidOthers();
     this._unstick(dt);
   }
@@ -1059,6 +1185,8 @@ export class BotBrain {
     let side = this.strafe;
     if (this.crouchT > 0 && d > 6) { side = 0; along *= 0.3; }
     if (d > 13 && this.burst > 0) { side *= 0.15; along = 0; }
+    // An automatic is only worth its rounds from firm feet: whoever knows that stops for the burst.
+    else if (d > 7 && this.burst > 1 && this.skill > 0.45) { side *= 0.35; along *= 0.4; }
     let wx = fx * along - fz * side, wz = fz * along + fx * side;
 
     this.moveCheckT -= dt;
@@ -1216,7 +1344,7 @@ export class BotBrain {
       // Tracking error: grows with how fast the target crosses, with own movement, pain and stress.
       const cross = Math.abs((tb.vx - a.body.vx) * dz - (tb.vz - a.body.vz) * dx) / (flat * flat);
       const own = Math.hypot(a.body.vx, a.body.vz);
-      const amp = this.errAmp * (0.55 + 0.55 * Math.min(2, cross) + 0.09 * own + this.flinch * 1.2 + this.stress * 0.9) * (a.cmd.ads ? 0.85 : 1.2) * (this.second ? 1.6 : 1);
+      const amp = this.errAmp * (0.55 + 0.55 * Math.min(2, cross) + 0.09 * own + this.flinch * 1.2 + this.stress * 0.9) * (a.cmd.ads ? 0.85 : 1.2) * (this.second ? 1.6 : 1) * (1 + 1.1 * this.glare);
       yaw = bearingTo(dx, dz) + this.acqY + fbm1(now * 1.15 + this.seed, this.lane) * amp * 1.5;
       pitch = Math.atan2(dy, flat) + this.acqP + fbm1(now * 1.05 + this.seed + 40, this.lane + 1) * amp * 1.1;
       freq = this.aimFreq; zeta = lerp(0.72, 0.86, s);
@@ -1250,8 +1378,9 @@ export class BotBrain {
     } else {
       // The Actor kicks the barrel; hands pull it back, a little late and never completely.
       const k = 1 - Math.exp(-lerp(6, 15, this.skill) * dt);
-      this.pullP += (a.recoilP * this.comp - this.pullP) * k;
-      this.pullY += (a.recoilY * this.comp * 0.6 - this.pullY) * k;
+      const comp = this.comp * lerp(0.72, 1.06, this._hold01());
+      this.pullP += (a.recoilP * comp - this.pullP) * k;
+      this.pullY += (a.recoilY * comp * 0.6 - this.pullY) * k;
       this.outYaw = ys.x - this.pullY;
       this.outPitch = clamp(ps.x - this.pullP, -1.5, 1.5);
     }
@@ -1375,7 +1504,7 @@ export class BotBrain {
     const err = Math.hypot(ey, ep * (head ? 1 : 0.6));
     const tol = (size * lerp(1.75, 1.15, this.skill) + 0.35 * DEG) * cls.tol * (def.cycle ? 0.7 : 1);   // a wasted round costs a whole cycle
     // Never through smoke or a friend, and only for a blink after the target slipped behind something.
-    const clear = this.laneOk && t.dist < this._reach() * 1.3 && !t.smoke && (t.visible || t.lost < 0.12);
+    const clear = this.laneOk && t.dist < this._reach() * 1.3 && !t.smoke && (t.visible || t.lost < (this.env.dark > 0 ? 0.3 : 0.12));
     const up = a.ads !== undefined ? a.ads : clamp01(this.adsT / def.ads);
     const settled = near <= cls.ads || up > (t.dist > 12 ? 0.9 : 0.55);
 
@@ -1384,7 +1513,9 @@ export class BotBrain {
         if (this.gapT > 0 || err > tol || !clear || !settled) return;
         const tab = BURST[def.cls] || BURST.rifle, i = t.dist < 8 ? 0 : t.dist < 20 ? 2 : 4;
         // Beginners let go of the trigger early and need a while to find the target again.
-        this.burst = Math.max(tab[i] > 1 ? 2 : 1, Math.round(rng.range(tab[i], tab[i + 1]) * lerp(0.4, 1.1, this.skill)));
+        // On the move or from the hip the rounds go anywhere after the third one, so good shooters keep it short.
+        const firm = lerp(1, lerp(0.45, 1.2, this._hold01()), i ? 0.4 + 0.6 * this.skill : 0.35);
+        this.burst = Math.max(tab[i] > 1 ? 2 : 1, Math.round(rng.range(tab[i], tab[i + 1]) * lerp(0.4, 1.1, this.skill) * firm));
       }
       if (err > tol * 2.4 || !clear) { this.burst = 0; this.gapT = 0.1; return; }
       cmd.fire = true;

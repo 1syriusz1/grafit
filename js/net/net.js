@@ -2,6 +2,8 @@
 // Events travel as JSON text on a reliable ordered channel, state on a lossy unordered one.
 // Nothing in here trusts the other side: sizes and rates are capped before anybody reads a message.
 
+import { modBits } from '../weapons/defs.js';
+
 const PEER_URL = new URL('../../vendor/peerjs.min.js', import.meta.url).href;
 const PREFIX = 'grafit-patyczaki-2-';   // public id of a room = prefix + random code, nothing personal in it
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -290,7 +292,8 @@ export class Net {
 }
 
 // ---------------------------------------------------------------------- state packets
-export const REC = 24;
+export const REC = 25;
+const FORMAT = 2;                                   // first byte of every packet; anything else is refused
 export const HEAD = 6;
 const ACTIONS = ['none', 'draw', 'cycle', 'reload', 'melee', 'throw'];
 const SIGHTS = ['iron', 'dot', 'holo', 'scope'];
@@ -300,7 +303,7 @@ const i16 = (v) => Math.max(-32767, Math.min(32767, Math.round(v)));
 
 export class Packer {
   constructor(max = 24) { this.buf = new ArrayBuffer(HEAD + REC * max); this.dv = new DataView(this.buf); this.n = 0; }
-  begin(timeMs) { this.n = 0; this.dv.setUint8(0, 1); this.dv.setUint32(1, timeMs >>> 0); }
+  begin(timeMs) { this.n = 0; this.dv.setUint8(0, FORMAT); this.dv.setUint32(1, timeMs >>> 0); }
   /** People on other machines are skipped: the host passes their own packets on untouched, which is fresher. */
   add(a, weaponIds) {
     if (a.kind === 'remote') return;
@@ -319,6 +322,7 @@ export class Packer {
     d.setInt16(o + 16, i16(a.yaw / Math.PI * 32767)); d.setInt16(o + 18, i16(a.pitch / Math.PI * 32767));
     d.setInt8(o + 20, i8(b.vx * 10)); d.setInt8(o + 21, i8(b.vy * 8)); d.setInt8(o + 22, i8(b.vz * 10));
     d.setUint8(o + 23, a.epoch & 255);
+    d.setUint8(o + 24, modBits(w.mods));
   }
   bytes() { this.dv.setUint8(5, this.n); return new Uint8Array(this.buf, 0, HEAD + REC * this.n); }
 }
@@ -326,12 +330,12 @@ export class Packer {
 /** Calls fn(record) for each entry; the record object is reused. Returns the sender time or -1 when malformed. */
 const rec = {
   id: 0, alive: false, grounded: true, light: false, laser: false, suppressor: false, sight: 'iron', weapon: 0, action: 'none',
-  actionT: 0, crouch: 0, lean: 0, ads: 0, sprint: 0, hp: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, vx: 0, vy: 0, vz: 0, epoch: 0,
+  actionT: 0, crouch: 0, lean: 0, ads: 0, sprint: 0, hp: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, vx: 0, vy: 0, vz: 0, epoch: 0, mods: 0,
 };
 export function unpack(buffer, fn) {
   if (buffer.byteLength < HEAD) return -1;
   const d = new DataView(buffer), n = d.getUint8(5);
-  if (d.getUint8(0) !== 1 || buffer.byteLength < HEAD + REC * n) return -1;
+  if (d.getUint8(0) !== FORMAT || buffer.byteLength < HEAD + REC * n) return -1;
   const time = d.getUint32(1);
   for (let k = 0; k < n; k++) {
     const o = HEAD + REC * k, f = d.getUint8(o + 1);
@@ -342,7 +346,7 @@ export function unpack(buffer, fn) {
     rec.sprint = d.getUint8(o + 8) / 255; rec.hp = d.getUint8(o + 9);
     rec.x = d.getInt16(o + 10) / 200; rec.y = d.getInt16(o + 12) / 200; rec.z = d.getInt16(o + 14) / 200;
     rec.yaw = d.getInt16(o + 16) / 32767 * Math.PI; rec.pitch = d.getInt16(o + 18) / 32767 * Math.PI;
-    rec.vx = d.getInt8(o + 20) / 10; rec.vy = d.getInt8(o + 21) / 8; rec.vz = d.getInt8(o + 22) / 10; rec.epoch = d.getUint8(o + 23);
+    rec.vx = d.getInt8(o + 20) / 10; rec.vy = d.getInt8(o + 21) / 8; rec.vz = d.getInt8(o + 22) / 10; rec.epoch = d.getUint8(o + 23); rec.mods = d.getUint8(o + 24);
     fn(rec, time);
   }
   return time;
@@ -352,16 +356,16 @@ export function unpack(buffer, fn) {
 export function single(buffer) {
   if (buffer.byteLength !== HEAD + REC) return -1;
   const d = new DataView(buffer);
-  if (d.getUint8(0) !== 1 || d.getUint8(5) !== 1) return -1;
+  if (d.getUint8(0) !== FORMAT || d.getUint8(5) !== 1) return -1;
   return d.getUint8(HEAD) | (d.getUint8(HEAD + 23) << 8);
 }
 
 const N = 32, W = 12;
 const before = new Float32Array(W), after = new Float32Array(W);
-const newMeta = () => ({ alive: false, grounded: true, light: false, laser: false, action: 'none', actionT: 0, weapon: 0, sight: 'iron', suppressor: false, hp: 100 });
+const newMeta = () => ({ alive: false, grounded: true, light: false, laser: false, action: 'none', actionT: 0, weapon: 0, sight: 'iron', suppressor: false, hp: 100, mods: 0 });
 function copyMeta(m, r) {
   m.alive = r.alive; m.grounded = r.grounded; m.light = r.light; m.laser = r.laser; m.action = r.action; m.actionT = r.actionT;
-  m.weapon = r.weapon; m.sight = r.sight; m.suppressor = r.suppressor; m.hp = r.hp;
+  m.weapon = r.weapon; m.sight = r.sight; m.suppressor = r.suppressor; m.hp = r.hp; m.mods = r.mods;
 }
 const turn = (d) => (d > Math.PI ? d - 2 * Math.PI : d < -Math.PI ? d + 2 * Math.PI : d);
 /** Cubic through two positions with the velocities at both ends. */

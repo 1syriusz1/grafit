@@ -5,9 +5,12 @@
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
 <pre id="out">Testy trwają…</pre>
 <script type="module">
-import { World } from '../js/world/world.js';
-import { Actor } from '../js/game/actor.js';
-import { WEAPONS, WEAPON_IDS } from '../js/weapons/defs.js';
+import { World, LightField } from '../js/world/world.js';
+import { lampLevel } from '../js/world/lamps.js';
+
+import { Actor, stepLoudness } from '../js/game/actor.js';
+import { WEAPONS, WEAPON_IDS, MODS, modBits, modsFromBits, modChoices, modsOf, tunedDef, defaultMods } from '../js/weapons/defs.js';
+import { cleanLoadout } from '../js/game/game.js';
 import { Packer, Track, unpack, cleanCode } from '../js/net/net.js';
 
 const lines = [];
@@ -67,6 +70,68 @@ for (const id of WEAPON_IDS) {
   run(q, 0.03, { fire: false, reload: true }); const dur = q.stateDur; run(q, dur + 0.2, { reload: false });
   const full = Math.min(d.mag, before);
   check(`${d.name}: przeładowanie`, wpn.ammo === full && wpn.ammo + wpn.reserve === before && wpn.state === 'idle', `${wpn.ammo}/${wpn.reserve}, ${dur.toFixed(2)} s`);
+}
+
+// Sneaking, light, sound round corners.
+const steps = (cmd) => { const heard = []; const q = new Actor(1, 'local', { name: 'T', color: '#000', team: 1, loadout }, w, new Proxy({}, { get: (_, k) => (...x) => { if (k === 'onStep') heard.push(x[1]); } })); q.spawn(-6, 0, 15, 0); run(q, 2.2, cmd); return heard.slice(2).reduce((m, v) => Math.max(m, v), 0); };
+{
+  const sprint = steps({ mz: 1, sprint: true }), jog = steps({ mz: 1 }), aim = steps({ mz: 1, ads: true }), walk = steps({ mz: 1, walk: true }), low = steps({ mz: 1, crouch: true });
+  check('głośność kroków: bieg > trucht > celowanie > kucanie > cichy chód', sprint > 0.95 && jog < 0.72 && jog > 0.5 && aim < 0.25 && low < aim && walk < 0.115 && walk < low, [sprint, jog, aim, low, walk].map((v) => v.toFixed(2)).join(' '));
+  check('prawo głośności: ciągłe, rosnące, znane z samej prędkości', stepLoudness(9, 0) === 1 && stepLoudness(0.9, 1) < 0.08 && Array.from({ length: 80 }, (_, i) => i * 0.1).every((v) => { const d = stepLoudness(v + 0.1, 0) - stepLoudness(v, 0); return d >= 0 && d < 0.05; }));
+}
+{
+  a = make({ mods: { sokol: { ...defaultMods('sokol'), light: true } } });
+  check('latarka zaczyna zgaszona', !a.weapon.light && a.weapon.mods.light); a.setTorch(true); check('latarka świeci na obu broniach', a.slots[1].light && a.slots[2].light);
+  a.spawn(0, 0, 0, 0); check('po odrodzeniu zostaje, jak była', a.weapon.light);
+  a = make({ mods: { sokol: { ...defaultMods('sokol'), light: false } } }); a.setTorch(true); check('bez zamontowanej latarki nic nie świeci', !a.slots[1].light && a.slots[2].light);
+  const room = new World(); room.addBox(-12, -0.2, -12, 12, 0, 12); room.addBox(-12, 3, -12, 12, 3.2, 12); room.addBox(-0.1, 0, -12, 0.1, 3, 9); room.build();
+  const map = { bounds: { min: [-12, -1, -12], max: [12, 4, 12] }, lamps: [{ x: -6, y: 2.4, z: 0, radius: 6, intensity: 1 }] };
+  const f = new LightField(room, map, 1), day = new LightField(room, map, 0);
+  check('pole światła: pod lampą jasno, za ścianą ciemno, za dnia bez liczenia', f.at(-6, 1.2, 0) > 0.6 && f.at(3, 1.2, 0) < 0.1 && day.at(3, 1.2, 0) === 1, f.at(-6, 1.2, 0).toFixed(2) + ' / ' + f.at(3, 1.2, 0).toFixed(2));
+
+  // Dying lamps: the same for everybody, never outside 0..1, really dark at times, and bots see what is there right now.
+  let ok = true, sum = 0, out = 0, flips = 0, worst = 0, n = 0, calmFlips = 0;
+  for (let i = 0; i < 24; i++) {
+    let was = 1, soft = 1, recent = [];
+    for (let k = 0; k < 7200; k++) {
+      const t = k / 60, v = lampLevel(i, 0.9, t), c = lampLevel(i, 0.9, t, 1);
+      if (!(v >= 0 && v <= 1.001) || v !== lampLevel(i, 0.9, t) || !(c >= 0 && c <= 1.001)) ok = false;
+      sum += v; n++; if (v < 0.1) out++;
+      if ((v > 0.5) !== (was > 0.5)) { flips++; recent.push(t); while (recent[0] < t - 1) recent.shift(); worst = Math.max(worst, recent.length); }
+      if (Math.abs(c - soft) > 0.3) calmFlips++;
+      was = v; soft = c;
+    }
+  }
+  check('mrugające lampy: powtarzalne i w granicach', ok);
+  check('mrugające lampy: świecą większość czasu, ale naprawdę gasną', sum / n > 0.5 && sum / n < 0.85 && out / n > 0.12, 'średnio ' + (sum / n).toFixed(2) + ', zgaszone ' + (out / n * 100).toFixed(0) + '%, zmian na minutę ' + (flips / 48).toFixed(0) + ', najwięcej w sekundzie ' + worst);
+  check('spokojny obraz mruga dużo rzadziej', calmFlips < flips * 0.45, calmFlips + ' / ' + flips);
+  check('zwykła lampa świeci równo, świeca nie gaśnie', lampLevel(3, 0, 5) === 1 && Array.from({ length: 400 }, (_, i) => lampLevel(3, 0.4, i * 0.05)).every((v) => v > 0.5));
+  const dying = new LightField(room, { ...map, lamps: [{ ...map.lamps[0], flicker: 0.9 }] }, 1);
+  let lo = 9, hi = 0; for (let i = 0; i < 1200; i++) { dying.tick(i / 20); const v = dying.at(-6, 1.2, 0); lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  check('pole światła idzie za mruganiem', lo < 0.08 && hi > 0.6, lo.toFixed(2) + ' .. ' + hi.toFixed(2));
+
+}
+// Parts: every combination keeps its shape through the packet byte, and nothing is free of charge.
+{
+  let bad = 0, free = [];
+  for (const id of WEAPON_IDS) {
+    const c = modChoices(id), base = tunedDef(id, defaultMods(id));
+    for (const muzzle of c.muzzle) for (const grip of c.grip) for (const mag of c.mag) {
+      const m = { sight: c.sight[0], muzzle, grip, mag, laser: c.laser, light: true }, r = modsFromBits(id, modBits(m), m.sight), d = tunedDef(id, m);
+      for (const k in m) if (r[k] !== m[k]) bad++;
+      if (!(d.mag >= 1 && d.ads > 0.1 && d.recoil.pitch > 0 && Number.isFinite(d.mass + d.reload.tactical + d.hip))) bad++;
+      if (d === base) continue;
+      const worse = d.ads > base.ads || d.recoil.pitch > base.recoil.pitch || d.recoil.yaw > base.recoil.yaw || d.recoil.back > base.recoil.back || d.recoil.climb > base.recoil.climb || d.hip > base.hip || d.mag < base.mag || d.reload.tactical > base.reload.tactical || d.range[1] < base.range[1] || d.flash > 1;
+      if (!worse) free.push(id + ' ' + [muzzle, grip, mag].join('/'));
+    }
+  }
+  check('dodatki przechodzą przez pakiet bez zmian', bad === 0, bad);
+  check('każdy dodatek coś kosztuje', free.length === 0, free.slice(0, 4).join(', '));
+  const old = modsOf({ primary: 'sokol', sight: 'holo', suppressor: true, laser: true, light: false }, 'sokol');
+  check('stare ustawienia działają', old.sight === 'holo' && old.muzzle === 'suppressor' && old.laser && old.light && old.grip === 'none');
+  const evil = cleanLoadout({ primary: 'sokol', secondary: 'szpak', mods: { sokol: { muzzle: '__proto__', grip: 7, mag: 'ext', sight: 'scope', laser: 'x' }, constructor: 1 } }, loadout);
+  check('obce dodatki są czyszczone', evil.mods.sokol.muzzle === 'none' && evil.mods.sokol.grip === 'none' && evil.mods.sokol.mag === 'ext' && evil.mods.sokol.laser === false && Object.keys(evil.mods).length === 1);
+  check('nazwy części', Object.values(MODS).every((s) => Object.values(s).every((p) => p.name)));
 }
 
 // Network packets.

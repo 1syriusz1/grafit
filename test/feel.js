@@ -222,3 +222,125 @@ export function clicks(id, times, hz, held = () => []) {
   }, hz, times[times.length - 1] + 0.8);
   return n - w.ammo;
 }
+
+// ------------------------------------------------------------------------------------------------ recoil
+//   F.pattern('sokol', { keys: ['Mouse2'], pull: 'best' })   one weapon: where the rounds of a burst go, at 15 m
+//   F.patterns()                                            the table for every weapon; F.drawPatterns() draws it
+let shots = null;
+/** Records the direction of every round the player fires, exactly as the game uses it (without the spread cone). */
+function listen() {
+  if (shots) return;
+  shots = [];
+  const g = G.game, shoot = g._shoot;
+  g._shoot = function (a, id, quiet, o, d, ...rest) { if (a === g.local) shots.push(Math.atan2(-d.x, -d.z), Math.asin(d.y)); return shoot.call(this, a, id, quiet, o, d, ...rest); };
+}
+/** One burst. pull = degrees per second the hand draws the mouse down, side = to the right. */
+function burst(id, o, pull, side) {
+  const a = G.game.local, p = G.player, st = G.settings, spot = o.spot || { x: -8, y: 0, z: -5, yaw: -Math.PI / 2 };
+  place(spot.x, spot.y, spot.z, spot.yaw, 0);
+  a.weapon.state = 'idle'; a.weapon.ammo = 200; a.weapon.needCycle = false; a.fireTimer = 0; a.spray = 0;
+  if (o.crouch && !p.crouchOn) p.crouchOn = true;
+  const dt = 1 / (o.hz || 120), held = o.keys || ['Mouse2'];
+  keys(...held); tick(dt, Math.ceil(1.25 / dt));
+  G.viewmodel.getShot(_p, _d); _d.transformDirection(G.renderer.camera.matrixWorld);
+  const y0 = Math.atan2(-_d.x, -_d.z), p0 = Math.asin(_d.y), auto = a.weapon.mode === 'auto' || a.weapon.mode === 'burst', gap = Math.max(60 / a.weapon.def.rpm, 0.17);
+  shots.length = 0;
+  let next = 0, end = -1, t = 0;
+  for (; t < 30; t += dt) {
+    if (shots.length >= o.rounds * 2 && end < 0) { end = t; G.input.keys.delete('Mouse0'); G.input.dx = G.input.dy = 0; }
+    if (end >= 0 && t > end + 0.7) break;
+    if (end < 0) {
+      if (auto) G.input.keys.add('Mouse0'); else if (t >= next && a.weapon.state === 'idle' && !a.weapon.needCycle) { G.input.hits.add('Mouse0'); next = t + gap; }
+      if (shots.length) {
+        const zoom = Math.max(1, 1 + (p.zoom - 1) * a.ads), k = 0.0021 * st.sens * (1 + (st.adsSens - 1) * a.ads) / zoom;
+        G.input.dy = (pull * 0.0174533 * dt) / k; G.input.dx = (side * 0.0174533 * dt) / k;
+      }
+    }
+    a.stamina = 1; tick(dt);
+  }
+  keys(); p.crouchOn = false;
+  const out = [];
+  for (let i = 0; i < o.rounds; i++) out.push([Math.atan2(Math.sin(y0 - shots[i * 2]), Math.cos(y0 - shots[i * 2])) * 57.2958, (shots[i * 2 + 1] - p0) * 57.2958]);
+  G.viewmodel.getShot(_p, _d); _d.transformDirection(G.renderer.camera.matrixWorld);
+  return { pts: out, time: Math.max(end, dt), rest: (Math.asin(_d.y) - p0) * 57.2958 };
+}
+/** Largest distance between two holes, metres at `dist`. */
+function group(pts, dist = 15) {
+  let m = 0;
+  for (let i = 0; i < pts.length; i++) for (let j = 0; j < i; j++) m = Math.max(m, Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]));
+  return m * 0.0174533 * dist;
+}
+export function pattern(id, o = {}) {
+  listen();
+  o = { rounds: 10, tries: 5, sight: 'iron', ...o };
+  if (o.mods) G.game.local.loadout.mods = { ...G.game.local.loadout.mods, [id]: o.mods };
+  arm(id, o.sight, { mods: o.mods ? { [id]: o.mods } : {} });
+  const w = G.game.local.weapon;
+  if (o.mode && w.def.modes.includes(o.mode)) { w.mode = o.mode; w.modeIdx = w.def.modes.indexOf(o.mode); }
+  let pull = 0, side = 0;
+  const free = burst(id, o, 0, 0), last = free.pts[o.rounds - 1];
+  if (o.pull === 'best') {
+    // Somebody who knows the weapon: one steady pull that cancels what this weapon does on average.
+    for (let k = 0; k < 3; k++) {
+      let sx = 0, sy = 0, sw = 0, t = 0;
+      for (let q = 0; q < 3; q++) { const b = burst(id, o, pull, side); t += b.time / 3; b.pts.forEach((v, i) => { const u = i / (o.rounds - 1) - 0.5; sx += v[0] * u; sy += v[1] * u; sw += u * u; }); }
+      pull += sy / sw / t; side -= sx / sw / t;
+    }
+  }
+  let mean = 0, worst = 0, pts = free.pts, rest = free.rest;
+  for (let k = 0; k < o.tries; k++) { const b = burst(id, o, pull, side), g = group(b.pts); mean += g / o.tries; if (g > worst) { worst = g; pts = b.pts; } rest = b.rest; }
+  return { id, climb: +last[1].toFixed(1), drift: +last[0].toFixed(1), pull: +pull.toFixed(1), side: +side.toFixed(1), group: +mean.toFixed(2), worst: +worst.toFixed(2), rest: +rest.toFixed(1), pts };
+}
+/** Every weapon: a free burst, the same burst held by a steady pull, and the hip while walking. 10 rounds, 15 m. */
+export function patterns(ids = ['szpak', 'dzieciol', 'kruk', 'kos', 'jaskolka', 'wrobel', 'kawka', 'sokol', 'jastrzab', 'orlik', 'myszolow', 'puchacz', 'bocian', 'dudek', 'krogulec', 'orzel', 'zuraw', 'bielik'], o = {}) {
+  return ids.map((id) => {
+    const heavy = ['puchacz', 'dudek', 'orzel', 'kruk'].includes(id), rounds = heavy ? 4 : 10;
+    const held = pattern(id, { rounds, pull: 'best', ...o }), hip = pattern(id, { rounds, keys: ['KeyW'], tries: 3, ...o });
+    return { id, climb: held.climb, drift: held.drift, pull: held.pull, held: held.group, worst: held.worst, hipClimb: hip.climb, hip: hip.group, held_pts: held.pts, hip_pts: hip.pts };
+  });
+}
+/** The table as targets of 2 x 2 m at 15 m: red = held, blue = from the hip on the move. */
+export function drawPatterns(rows) {
+  plot([], [], '');
+  const g = document.getElementById('feelplot').getContext('2d'), S = 205;
+  g.fillStyle = '#fff'; g.fillRect(0, 0, 1280, 720); g.font = '12px sans-serif';
+  rows.forEach((r, i) => {
+    const cx = (i % 6) * 213 + 106, cy = Math.floor(i / 6) * 238 + 150, m = (S / 2) * 0.0174533 * 15;
+    g.strokeStyle = '#bbb'; g.strokeRect(cx - S / 2, cy - S / 2 - 30, S, S);
+    for (const [pts, col] of [[r.hip_pts, '#26c'], [r.held_pts, '#c22']]) {
+      g.strokeStyle = g.fillStyle = col; g.beginPath();
+      pts.forEach((p, k) => { const x = cx + p[0] * m, y = cy - p[1] * m; if (k) g.lineTo(x, y); else g.moveTo(x, y); });
+      g.stroke(); pts.forEach((p) => g.fillRect(cx + p[0] * m - 2, cy - p[1] * m - 2, 4, 4));
+    }
+    g.fillStyle = '#000'; g.fillText(`${r.id}  ${r.held} m`, cx - S / 2 + 4, cy - S / 2 - 17);
+  });
+}
+
+// ------------------------------------------------------------------------------------------------ body
+/** Numbers for the way the body moves: speed and sway of every gait, and the breath after a sprint. Angles in degrees. */
+export function gaits(spot = { x: -8, y: 0, z: -5, yaw: -Math.PI / 2 }) {
+  const a = G.game.local, out = {};
+  const go = (name, held, crouch, seconds = 3) => {
+    place(spot.x, spot.y, spot.z, spot.yaw);
+    G.player.crouchOn = crouch; keys(...held); tick(1 / 120, 120);
+    const r = run(() => { keys(...held); }, 120, seconds), last = Math.min(r.n - 1, 240), bx = r.col('bx'), bz = r.col('bz'), j = judge(r, ['y', 'roll', 'pitch']);
+    out[name] = { speed: +(Math.hypot(bx[last] - bx[0], bz[last] - bz[0]) / (last / 120)).toFixed(2), bobMm: +(j.y.span * 1000).toFixed(1), roll: j.roll.span, pitch: j.pitch.span };
+    G.player.crouchOn = false;
+  };
+  go('stand', [], false); go('sneak', ['KeyW', 'AltLeft'], false); go('crouchWalk', ['KeyW'], true); go('crouchSneak', ['KeyW', 'AltLeft'], true); go('jog', ['KeyW'], false, 2);
+  for (const s of [1, 0.55, 0.05]) {
+    place(spot.x, spot.y, spot.z, spot.yaw); G.player.exertion = Math.min(1, (1 - s) * 1.3);
+    const j = judge(run(() => { a.stamina = s; keys(); }, 120, 5), ['x', 'y', 'pitch']);
+    out['breath' + s] = { heaveMm: +(j.y.span * 1000).toFixed(1), pitch: j.pitch.span };
+  }
+  a.stamina = 1;
+  return out;
+}
+/** What one burst does to the picture itself (not to the aim): shove in mm, tilt in degrees, and how often it changes direction. */
+export function shove(id, seconds = 1) {
+  arm(id); place(-8, 0, -5, -Math.PI / 2); G.game.local.weapon.ammo = 200; keys('Mouse2'); tick(1 / 120, 120);
+  const r = run(() => { keys('Mouse2', 'Mouse0'); }, 120, seconds), x = r.col('x'), roll = r.col('roll');
+  let turns = 0;
+  for (let i = 2; i < x.length; i++) if ((x[i] - x[i - 1]) * (x[i - 1] - x[i - 2]) < 0) turns++;
+  return { id, shoveMm: +((Math.max(...x) - Math.min(...x)) * 1000).toFixed(1), roll: +((Math.max(...roll) - Math.min(...roll)) * 57.3).toFixed(2), turnsPerSecond: Math.round(turns / seconds) };
+}

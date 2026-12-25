@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT test: rekwizyty</title>
+<script type="importmap">{"imports":{"three":"../vendor/three.module.min.js"}}</script>
+<style>
+  html, body { margin: 0; height: 100%; background: #333; overflow: hidden; }
+  #game { position: absolute; left: 0; top: 0; width: 1280px; height: 720px; visibility: hidden; }
+  #shot { position: absolute; left: 0; top: 0; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<canvas id="shot"></canvas>
+<script type="module">
+// Shows every sculpted prop with the real pencil material, merged the way the map builder does it (flat normals,
+// one aId per prop). Works in a background tab: nothing here waits for requestAnimationFrame.
+//   P.sheet(ids?, { yaw, cols, solids, plain })   contact sheet, one close view per prop. yaw may be a list; plain: true
+//                                          draws without the pencil renderer, to judge the bare shape.
+//                                          props.html?plain never starts the pencil renderer at all.
+//   P.room(yaw?)                           all props side by side on one floor
+//   P.check()                              file, size, winding and solids checks -> [{ id, tris, kb, ok, notes }]
+import * as THREE from 'three';
+import { SketchRenderer } from '../js/render/renderer.js';
+import { sketchMaterial } from '../js/render/materials.js';
+import { DEFAULTS } from '../js/core/settings.js';
+import { PROPS, loadProps, propMesh } from '../js/world/props3d.js';
+
+const errors = [];
+window.addEventListener('error', (e) => errors.push(String(e.message)));
+window.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason && e.reason.stack || e.reason)));
+
+const canvas = document.getElementById('game'), out = document.getElementById('shot'), cx = out.getContext('2d');
+const settings = structuredClone(DEFAULTS); settings.quality = 'high';
+let R = null;
+const PLAIN = new URLSearchParams(location.search).has('plain');
+try { if (PLAIN) throw 'wyłączony'; R = new SketchRenderer(canvas, settings); R.setQuality('high'); } catch (e) { if (!PLAIN) errors.push('renderer: ' + e); R = { scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(40, 16 / 9, 0.05, 200), render() {}, bakeShadows() {}, setEnvironment() {}, warmup: () => Promise.resolve() }; }
+await loadProps();
+
+const P = [], N = [], C = [], A = [];
+const tri = (a, b, c, col, id) => {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; const l = Math.hypot(nx, ny, nz) || 1;
+  nx /= l; ny /= l; nz /= l; P.push(...a, ...b, ...c); for (let k = 0; k < 3; k++) { N.push(nx, ny, nz); C.push(...col); A.push(id); }
+};
+const box = (x0, y0, z0, x1, y1, z1, col, id) => {
+  const v = []; for (let i = 0; i < 8; i++) v.push([i & 1 ? x1 : x0, i & 2 ? y1 : y0, i & 4 ? z1 : z0]);
+  for (const f of [[1, 3, 7, 5], [4, 6, 2, 0], [2, 6, 7, 3], [0, 1, 5, 4], [5, 7, 6, 4], [0, 2, 3, 1]]) { tri(v[f[0]], v[f[1]], v[f[2]], col, id); tri(v[f[0]], v[f[2]], v[f[3]], col, id); }
+};
+const mesh = (material) => {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(C, 3)); g.setAttribute('aId', new THREE.Float32BufferAttribute(A, 1));
+  P.length = N.length = C.length = A.length = 0; const m = new THREE.Mesh(g, material); R.scene.add(m); return m;
+};
+
+const ids = Object.keys(PROPS).filter((id) => propMesh(id)), PITCH = 4, cols = 5, place = {};
+const rows = Math.max(1, Math.ceil(ids.length / cols)), W = cols * PITCH, D = rows * PITCH;
+box(-2, -0.2, -D - 1, W + 2, 0, 3, [0.86, 0.85, 0.81], 1);
+box(-2, 0, -D - 1.2, W + 2, 3.4, -D - 1, [0.80, 0.82, 0.78], 2);
+mesh(sketchMaterial('static'));
+ids.forEach((id, i) => {
+  const m = propMesh(id), ox = (i % cols + 0.5) * PITCH, oz = -(Math.floor(i / cols) + 0.5) * PITCH; place[id] = [ox, oz];
+  const v = (k) => [m.position[k * 3] + ox, m.position[k * 3 + 1], m.position[k * 3 + 2] + oz];
+  for (let t = 0; t < m.index.length; t += 3) { const a = m.index[t]; tri(v(a), v(m.index[t + 1]), v(m.index[t + 2]), [m.color[a * 3] / 255, m.color[a * 3 + 1] / 255, m.color[a * 3 + 2] / 255], 10 + i * 7); }
+});
+if (P.length) mesh(sketchMaterial('static'));
+ids.forEach((id, i) => { for (const s of PROPS[id].solids) box(s[0] + place[id][0], s[1], s[2] + place[id][1], s[3] + place[id][0], s[4], s[5] + place[id][1], [0.95, 0.55, 0.45], 200 + i); });
+const solids = P.length ? mesh(sketchMaterial('static')) : new THREE.Object3D(); solids.visible = false;
+
+const map = { bounds: { min: [-2, -0.2, -D - 1.2], max: [W + 2, 3.4, 3] }, sun: { dir: [0.45, 0.75, 0.5], strength: 1 }, ambient: 0.62, indoor: [], lamps: [] };
+R.bakeShadows(map.bounds, map.sun.dir); R.setEnvironment(map, { losClear: () => true });
+const fx = { time: 0, exposure: 1, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0, grain: 0.3, indoor: 0 };
+let soft = null;
+/** Draws one prop in software, no WebGL: flat shading, z-buffer, back faces left out exactly like the game does. */
+const plain = (id, boxes) => {
+  const w = 640, h = 360, m = propMesh(id), c = R.camera, [ox, oz] = place[id];
+  if (!soft) { soft = document.createElement('canvas'); soft.width = w; soft.height = h; soft.cx = soft.getContext('2d'); soft.img = soft.cx.createImageData(w, h); soft.z = new Float32Array(w * h); }
+  const px = soft.img.data, z = soft.z; z.fill(Infinity); for (let i = 0; i < px.length; i += 4) { px[i] = px[i + 1] = px[i + 2] = 205; px[i + 3] = 255; }
+  c.aspect = w / h; c.updateProjectionMatrix(); c.updateMatrixWorld(); const M = new THREE.Matrix4().multiplyMatrices(c.projectionMatrix, c.matrixWorldInverse), q = new THREE.Vector4();
+  const S = []; for (let i = 0; i < m.position.length; i += 3) { q.set(m.position[i] + ox, m.position[i + 1], m.position[i + 2] + oz, 1).applyMatrix4(M); S.push([(q.x / q.w + 1) * w / 2, (1 - q.y / q.w) * h / 2, q.w]); }
+  const e = [0, 0, 0], f = [0, 0, 0];
+  for (let t = 0; t < m.index.length; t += 3) {
+    const [i, j, k] = [m.index[t], m.index[t + 1], m.index[t + 2]], a = S[i], b = S[j], d = S[k], ar = (b[0] - a[0]) * (d[1] - a[1]) - (d[0] - a[0]) * (b[1] - a[1]); if (ar >= 0) continue;
+    for (let n = 0; n < 3; n++) { e[n] = m.position[j * 3 + n] - m.position[i * 3 + n]; f[n] = m.position[k * 3 + n] - m.position[i * 3 + n]; }
+    const nx = e[1] * f[2] - e[2] * f[1], ny = e[2] * f[0] - e[0] * f[2], nz = e[0] * f[1] - e[1] * f[0], l = Math.hypot(nx, ny, nz) || 1, lit = 0.62 + 0.28 * ny / l + 0.2 * Math.abs(nx * 0.5 - nz * 0.8) / l;
+    for (let y = Math.max(0, Math.floor(Math.min(a[1], b[1], d[1]))); y <= Math.min(h - 1, Math.max(a[1], b[1], d[1])); y++) for (let x = Math.max(0, Math.floor(Math.min(a[0], b[0], d[0]))); x <= Math.min(w - 1, Math.max(a[0], b[0], d[0])); x++) {
+      const u = ((x + 0.5 - a[0]) * (d[1] - a[1]) - (d[0] - a[0]) * (y + 0.5 - a[1])) / ar, v = ((b[0] - a[0]) * (y + 0.5 - a[1]) - (x + 0.5 - a[0]) * (b[1] - a[1])) / ar; if (u < -0.01 || v < -0.01 || u + v > 1.01) continue;
+      const depth = a[2] + u * (b[2] - a[2]) + v * (d[2] - a[2]), o = y * w + x; if (depth >= z[o]) continue; z[o] = depth;
+      for (let n = 0; n < 3; n++) px[o * 4 + n] = lit * (m.color[i * 3 + n] * (1 - u - v) + m.color[j * 3 + n] * u + m.color[k * 3 + n] * v);
+    }
+  }
+  soft.cx.putImageData(soft.img, 0, 0);
+  if (boxes) for (const s of PROPS[id].solids) { // collider outlines
+    const v = []; for (let i = 0; i < 8; i++) { q.set(s[i & 1 ? 3 : 0] + ox, s[i & 2 ? 4 : 1], s[i & 4 ? 5 : 2] + oz, 1).applyMatrix4(M); v.push([(q.x / q.w + 1) * w / 2, (1 - q.y / q.w) * h / 2]); }
+    soft.cx.strokeStyle = '#d02010'; soft.cx.beginPath(); for (let i = 0; i < 8; i++) for (const b of [1, 2, 4]) if (!(i & b)) { soft.cx.moveTo(...v[i]); soft.cx.lineTo(...v[i | b]); } soft.cx.stroke();
+  }
+  return soft;
+};
+const eye = new THREE.Vector3(), at = new THREE.Vector3();
+const draw = (n = 2) => { for (let i = 0; i < n; i++) { fx.time += 1 / 120; R.render(1 / 120, fx); } };
+const look = (x, y, z, tx, ty, tz, fov = 40) => { R.camera.fov = fov; R.camera.updateProjectionMatrix(); eye.set(x, y, z); at.set(tx, ty, tz); R.camera.position.copy(eye); R.camera.lookAt(at); };
+
+window.P = {
+  R, THREE, PROPS, ids, errors, place, look, draw, fx,
+  sheet(list = ids, o = {}) {
+    if (Array.isArray(o.yaw)) { const yaws = o.yaw; list = list.flatMap((id) => yaws.map((y) => [id, y])); o = { cols: yaws.length, ...o, yaw: 0 }; } else list = list.map((id) => [id, o.yaw ?? 0.6]);
+    const n = o.cols || Math.ceil(Math.sqrt(list.length)), cw = Math.floor(innerWidth / n), ch = Math.round(cw * 9 / 16);
+    out.width = cw * n; out.height = ch * Math.ceil(list.length / n); cx.imageSmoothingQuality = 'high'; cx.font = '13px sans-serif'; solids.visible = !!o.solids;
+    list.forEach(([id, yaw], i) => {
+      const [w, h, d] = PROPS[id].size, r = Math.hypot(w, h, d) / 2, [ox, oz] = place[id], dist = r / Math.sin(0.35) * (o.zoom || 0.92), up = o.up ?? 0.3;
+      look(ox + Math.sin(yaw) * dist * Math.cos(up), h / 2 + Math.sin(up) * dist, oz - Math.cos(yaw) * dist * Math.cos(up), ox, h / 2, oz); const pic = o.plain || !R.gl ? plain(id, o.solids) : (draw(3), canvas);
+      const x = (i % n) * cw, y = Math.floor(i / n) * ch; cx.drawImage(pic, 0, 0, pic.width, pic.height, x, y, cw, ch);
+      cx.fillStyle = '#a00'; cx.fillText(id, x + 6, y + 16);
+    });
+    solids.visible = false; return errors.slice(0, 4);
+  },
+  room() { if (!R.gl) return ['brak WebGL']; look(W / 2, 3.2, 5.5, W / 2, 0.2, -D / 2, 62); draw(4); out.width = innerWidth; out.height = Math.round(innerWidth * 9 / 16); cx.drawImage(canvas, 0, 0, out.width, out.height); return errors.slice(0, 4); },
+  check() {
+    return Object.keys(PROPS).map((id) => {
+      const m = propMesh(id), p = PROPS[id], notes = []; if (!m) return { id, ok: false, notes: ['brak pliku'] };
+      const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9]; let vol = 0, area = 0;
+      for (let i = 0; i < m.position.length; i++) { const k = i % 3, v = m.position[i]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+      for (const i of m.index) if (i * 3 >= m.position.length) { notes.push('indeks poza zakresem'); break; }
+      for (let t = 0; t < m.index.length; t += 3) {
+        const [a, b, c] = [0, 1, 2].map((k) => new THREE.Vector3().fromArray(m.position, m.index[t + k] * 3)); vol += a.dot(b.clone().cross(c)) / 6; area += b.sub(a).cross(c.sub(a)).length() / 2;
+      }
+      const tris = m.index.length / 3; if (tris > 1500) notes.push('za dużo trójkątów'); if (vol <= 0) notes.push('odwrócone ściany');
+      if (Math.abs(lo[1]) > 0.01) notes.push('nie stoi na podłodze: ' + lo[1].toFixed(3));
+      p.size.forEach((s, k) => { if (Math.abs(hi[k] - lo[k] - s) > 0.02) notes.push('zły wymiar ' + 'xyz'[k] + ': ' + (hi[k] - lo[k]).toFixed(3)); });
+      if (Math.abs(lo[0] + hi[0]) > 0.03 || Math.abs(lo[2] + hi[2]) > 0.03) notes.push('nie na środku');
+      for (const s of p.solids) for (let k = 0; k < 3; k++) if (!(s[k] < s[k + 3]) || s[k] < lo[k] - 0.03 || s[k + 3] > hi[k] + 0.03) { notes.push('bryła poza rekwizytem: ' + s.join(' ')); break; }
+      return { id, tris, kb: +((8 + m.position.length / 3 * 9 + m.index.length * 2) / 1024).toFixed(1), vol: +vol.toFixed(3), area: +area.toFixed(1), ok: !notes.length, notes };
+    });
+  },
+};
+R.warmup().then(() => { window.P.sheet(); window.P.ready = true; });
+</script>
+</body>
+</html>

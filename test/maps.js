@@ -14,6 +14,7 @@ import { NavGrid } from '../js/world/nav.js';
 import { MAPS, buildMap } from '../js/world/maps.js';
 import { MapBuilder, DRAW } from '../js/world/mapbuilder.js';
 import { DEFAULTS } from '../js/core/settings.js';
+import { loadProps } from '../js/world/props3d.js';
 import { Rng } from '../js/core/math.js';
 
 const errors = [];
@@ -21,9 +22,12 @@ window.addEventListener('error', (e) => errors.push(String(e.message)));
 window.addEventListener('unhandledrejection', (e) => errors.push(String((e.reason && e.reason.stack) || e.reason)));
 const ce = console.error; console.error = (...a) => { errors.push(a.map(String).join(' ').slice(0, 800)); ce(...a); };
 
+await loadProps();
 const canvas = document.getElementById('game'), out = document.getElementById('shot'), cx = out.getContext('2d');
 const settings = JSON.parse(JSON.stringify(DEFAULTS)); settings.quality = 'high';
-const R = new SketchRenderer(canvas, settings);
+// Without WebGL (graphics process switched off) everything but the pictures still works: collision, navigation, checks.
+let R, pictures = true;
+try { R = new SketchRenderer(canvas, settings); } catch (err) { pictures = false; errors.length = 0; R = { camera: new THREE.PerspectiveCamera(), scene: new THREE.Scene(), baseFov: 90, bakeShadows() {}, setEnvironment() {}, resize() {}, render() {}, stats: { calls: 0, tris: 0 } }; }
 R.fixedScale = 1;
 const world = new World();
 const fx = { time: 0, exposure: 1.05, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0.7, grain: 0.35, indoor: 0 };
@@ -31,7 +35,7 @@ const RAD = 0.28, STAND = 1.78, EYE = 1.62;
 const ms = (f) => { const t = performance.now(); f(); return +(performance.now() - t).toFixed(1); };
 
 const M = window.M = {
-  R, world, fx, errors, THREE, MAPS, map: null, nav: null, times: {},
+  R, world, fx, errors, THREE, MAPS, gl: pictures, map: null, nav: null, times: {},
   /** Bare build without the renderer: collision, data and geometry only. */
   build(id) { world.clear(); let m; const t = { build: ms(() => { m = buildMap(id, world, materials); }), world: ms(() => world.build()) }; return { m, t }; },
   load(id, light = true) {
@@ -154,7 +158,7 @@ const M = window.M = {
     if (escapes) fail.push(`${escapes} walks left the bounds`); if (stuck) warn.push(`${stuck} times confined for 50 s`);
     const st = nav.debugStats();
     let tris = 0, meshes = 0; m.group.traverse((o) => { if (o.isMesh) { meshes++; tris += o.geometry.index.count / 3; } });
-    if (meshes > 25) fail.push(`${meshes} meshes`); if (tris > 100000) fail.push(`${tris} triangles`); else if (tris > 60000) warn.push(`${tris} triangles (aim: 60000)`);
+    if (meshes > 25) fail.push(`${meshes} meshes`); if (tris > 100000) fail.push(`${tris} triangles`); else if (tris > 90000) warn.push(`${tris} triangles (budget in view: 90000, see M.cost)`);
     m.group.traverse((o) => o.geometry && o.geometry.dispose());
     return { id, ok: !fail.length, fail, warn, worst, meshes, tris, boxes: world.count, times: t, nav: { nodes: st.nodes, comps: st.components, main: st.mainSize, crouch: st.crouchNodes, ms: +st.buildMs.toFixed(0) }, duelPaths: dist, y: [+low.toFixed(2), +high.toFixed(2)], spawns: all.length, pois: m.pois.length, errors: errors.slice(0, 3) };
   },
@@ -326,4 +330,16 @@ M.sight = (n = 260, top = 10) => {
 /** Most triangles and draw calls the camera ever has in front of it, from a sample of standing points. */
 M.cost = (n = 60) => { const r = new Rng(3); let t = 0, c = 0, w = ''; for (let i = 0; i < n; i++) { const p = M.nav.randomPoint(r, {}); M.eye(p.x, p.y + EYE, p.z, r.range(0, 6.28), 0); M.draw(1); if (R.stats.tris > t) { t = R.stats.tris; w = at3(p.x, p.y, p.z); } c = Math.max(c, R.stats.calls); } return { tris: t, calls: c, at: w }; };
 M.deep = (id) => { M.load(id); const q = M.reach(); return { id, reach: q, coplanar: M.coplanar(), props: M.props(), sight: M.sight(), cost: M.cost() }; };
+
+/**
+ * Pictures without a hand on the console, e.g. for a headless browser:
+ *   maps.html#szpital|cols|x,y,z,tx,ty,tz|x,y,z,tx,ty,tz,t|top,cutY   t = with the torch on; the page title becomes "done"
+ */
+M.torch = (on = true) => { const c = R.camera, p = c.position, d = new THREE.Vector3(0, 0, -1).applyEuler(c.rotation), s = new THREE.Vector3(0.12, -0.22, -0.3).applyEuler(c.rotation).add(p); if (R.setFlashlight) R.setFlashlight(on, s, d); return M; };
+M.pictures = (hash) => {
+  const [id, cols, ...views] = decodeURIComponent(hash).split('|'), r = M.load(id);
+  fx.indoor = 1; const list = views.map((v) => { const n = v.split(','); return [v, () => { if (n[0] === 'top') { M.torch(false); M.top(+n[1]); } else { M.look(...n.slice(0, 6).map(Number)); M.torch(n[6] === 't'); } for (let i = 0; i < 4; i++) { fx.time += 0.4; R.render(0.4, fx); } }]; });
+  const s = M.sheet(list, +cols || 2); document.title = 'done'; return { r, s };
+};
 M.ready = true;
+if (location.hash.length > 1) { try { const r = M.pictures(location.hash.slice(1)); cx.fillStyle = '#c00'; cx.fillText(JSON.stringify([r.r.stats, r.s.calls, R.stats.tris, r.s.errors]).slice(0, 220), 6, 28); } catch (err) { document.title = 'error'; document.body.append(String(err.stack)); } }

@@ -23,7 +23,7 @@ export const WEAPONS = {
     sound: { body: 190, crack: 0.55, tail: 0.35, len: 0.16, gain: 0.8 },
   }),
   dzieciol: W({
-    name: 'K45 Dzięcioł', cls: 'pistol', slot: 2, desc: 'Ciężki pistolet .45. Mało nabojów, każdy się liczy.',
+    name: 'K45 Dzięcioł', cls: 'pistol', slot: 2, desc: 'Ciężki pistolet .45. Mało kulek, każda się liczy.',
     mass: 1.1, length: 0.22, rpm: 390, dmg: 46, range: [10, 34], minDmg: 0.58, velocity: 260, spread: 0.32, hip: 1.1,
     mag: 8, reserve: 48, ads: 0.19, draw: 0.42, pen: 0.1,
     reload: { style: 'pistol', tactical: 1.6, empty: 2.05 },
@@ -39,11 +39,11 @@ export const WEAPONS = {
     sound: { body: 120, crack: 0.85, tail: 0.6, len: 0.28, gain: 1.0 },
   }),
   kos: W({
-    name: 'MP9 Kos', cls: 'pistol', slot: 2, desc: 'Pistolet maszynowy do kabury. Pluje ogniem i podrywa lufę.',
+    name: 'MP9 Kos', cls: 'pistol', slot: 2, desc: 'Pistolet maszynowy do kabury. Pluje farbą i podrywa lufę.',
     mass: 1.15, length: 0.24, rpm: 1050, dmg: 23, range: [7, 24], minDmg: 0.48, velocity: 360, spread: 0.8, hip: 1.5,
     modes: ['auto', 'semi'], mag: 20, reserve: 80, ads: 0.19, draw: 0.42, pen: 0.1,
     reload: { style: 'pistol', tactical: 1.65, empty: 2.1 },
-    recoil: { pitch: 3.2, yaw: 1.6, roll: 1.8, back: 0.018, climb: 0.34, rec: 6.2 },
+    recoil: { pitch: 3.2, yaw: 1.6, roll: 1.8, back: 0.018, climb: 0.24, rec: 6.2 },
     sound: { body: 210, crack: 0.5, tail: 0.3, len: 0.13, gain: 0.78 },
   }),
 
@@ -87,7 +87,7 @@ export const WEAPONS = {
     mass: 3.7, length: 0.88, rpm: 600, dmg: 46, range: [30, 88], minDmg: 0.65, velocity: 715, spread: 0.2, hip: 1.1,
     modes: ['auto', 'semi'], mag: 30, reserve: 90, ads: 0.28, draw: 0.68, pen: 0.42, sights: ['iron', 'dot', 'holo', 'scope'],
     reload: { style: 'mag', rock: true, tactical: 2.35, empty: 3.1 },
-    recoil: { pitch: 1.95, yaw: 0.7, roll: 1.3, back: 0.023, climb: 0.45, rec: 5.8 },
+    recoil: { pitch: 2.1, yaw: 0.78, roll: 1.3, back: 0.024, climb: 0.45, rec: 5.8 },
     sound: { body: 115, crack: 0.85, tail: 0.66, len: 0.24, gain: 1.0 },
   }),
   orlik: W({
@@ -154,18 +154,18 @@ export const WEAPONS = {
   // ---------------------------------------------------------------- machine guns
   zuraw: W({
     name: 'LK5 Żuraw', cls: 'lmg', slot: 1, desc: 'Lekki karabin maszynowy na taśmę. Ciężki, wolny, nie do zatrzymania.',
-    mass: 7.4, length: 1.03, rpm: 740, dmg: 34, range: [24, 100], minDmg: 0.62, velocity: 900, spread: 0.44, hip: 1.5,
+    mass: 7.4, length: 1.03, rpm: 740, dmg: 34, range: [24, 100], minDmg: 0.62, velocity: 900, spread: 0.52, hip: 1.7,
     modes: ['auto'], mag: 100, reserve: 200, ads: 0.46, draw: 1.1, pen: 0.4, chamber: false, sights: ['iron', 'dot', 'holo'],
     reload: { style: 'belt', tactical: 5.2, empty: 5.9 },
-    recoil: { pitch: 0.95, yaw: 0.55, roll: 0.9, back: 0.018, climb: 0.34, rec: 5 },
+    recoil: { pitch: 1.1, yaw: 0.66, roll: 1.0, back: 0.019, climb: 0.36, rec: 5 },
     sound: { body: 125, crack: 0.9, tail: 0.66, len: 0.22, gain: 1.0 },
   }),
   bielik: W({
     name: 'LK7 Bielik', cls: 'lmg', slot: 1, desc: 'Ręczny karabin maszynowy z długim magazynkiem. Kompromis z pazurem.',
-    mass: 5.2, length: 1.04, rpm: 590, dmg: 36, range: [20, 95], minDmg: 0.62, velocity: 745, spread: 0.42, hip: 1.35,
+    mass: 5.2, length: 1.04, rpm: 590, dmg: 36, range: [20, 95], minDmg: 0.62, velocity: 745, spread: 0.48, hip: 1.45,
     modes: ['auto', 'semi'], mag: 45, reserve: 135, ads: 0.37, draw: 0.9, pen: 0.45, sights: ['iron', 'dot', 'holo'],
     reload: { style: 'mag', rock: true, tactical: 2.8, empty: 3.6 },
-    recoil: { pitch: 1.5, yaw: 0.65, roll: 1.1, back: 0.02, climb: 0.38, rec: 5.4 },
+    recoil: { pitch: 1.7, yaw: 0.76, roll: 1.2, back: 0.022, climb: 0.4, rec: 5.4 },
     sound: { body: 110, crack: 0.86, tail: 0.7, len: 0.25, gain: 1.02 },
   }),
 };
@@ -199,19 +199,20 @@ export function damageAt(def, dist) {
 
 // ---------------------------------------------------------------------------------------------- gunsmith
 // Every weapon keeps its own set of modifications: loadout.mods[weaponId] = { sight, muzzle, grip, mag, laser, light }.
-// `fx` holds multipliers on the bare weapon; `kg` is added to its mass. Every part gives something and takes something.
+// `fx` holds multipliers on the bare weapon; `kg` is added to its mass. Every part gives something and takes something:
+// two equal shooters with and without a part win about as often (SIM.modLeague in test/world.match.js).
 export const MODS = {
   muzzle: {
     none: { name: 'Bez dodatku', fx: {} },
-    suppressor: { name: 'Tłumik', text: 'Cichy strzał bez błysku. Dłuższa broń, wolniejsze celowanie.', kg: 0.45, len: 0.16, fx: { pitch: 0.92, ads: 1.1, range: 0.94 } },
-    brake: { name: 'Hamulec wylotowy', text: 'Mocno zbija podrzut lufy. Huk i błysk zdradzają cię bardziej.', kg: 0.15, len: 0.05, fx: { pitch: 0.78, back: 0.86, yaw: 1.08, flash: 1.45 } },
-    comp: { name: 'Kompensator', text: 'Trzyma lufę w poziomie, trochę słabiej w pionie.', kg: 0.12, len: 0.04, fx: { yaw: 0.68, pitch: 0.93, flash: 1.15 } },
+    suppressor: { name: 'Tłumik', text: 'Cichy strzał bez błysku. Dłuższa broń, wolniejsze celowanie.', kg: 0.45, len: 0.16, fx: { pitch: 0.93, ads: 1.1, range: 0.94 } },
+    brake: { name: 'Hamulec wylotowy', text: 'Mocno zbija podrzut lufy, ale szarpie nią na boki. Huk i błysk zdradzają cię z daleka.', kg: 0.15, len: 0.05, fx: { pitch: 0.8, back: 0.88, yaw: 1.14, ads: 1.03, flash: 1.45 } },
+    comp: { name: 'Kompensator', text: 'Lufa nie ucieka na boki, za to mocniej kopie w bark. Błysk trochę większy.', kg: 0.12, len: 0.04, fx: { yaw: 0.7, back: 1.08, ads: 1.02, flash: 1.15 } },
   },
   grip: {
     none: { name: 'Bez chwytu', fx: {} },
-    vertical: { name: 'Chwyt pionowy', text: 'Pewne trzymanie: mniejszy podrzut w serii.', kg: 0.16, fx: { pitch: 0.87, climb: 0.9, ads: 1.05 } },
-    angled: { name: 'Chwyt skośny', text: 'Szybsze składanie się do strzału.', kg: 0.1, fx: { ads: 0.87, yaw: 0.93, pitch: 1.03 } },
-    stubby: { name: 'Krótki chwyt', text: 'Spokojniejsza broń przy strzelaniu z biodra.', kg: 0.08, fx: { hip: 0.78, yaw: 0.9, draw: 0.95 } },
+    vertical: { name: 'Chwyt pionowy', text: 'Pewne trzymanie: mniejszy podrzut w serii. Trochę wolniej składasz się do strzału.', kg: 0.16, fx: { pitch: 0.89, climb: 0.92, ads: 1.06, draw: 1.04 } },
+    angled: { name: 'Chwyt skośny', text: 'Szybciej składasz się do strzału, ale lufa skacze wyżej.', kg: 0.1, fx: { ads: 0.86, pitch: 1.04 } },
+    stubby: { name: 'Krótki chwyt', text: 'Ciaśniejszy rozrzut z biodra i szybsze dobycie. W długiej serii trzyma słabiej.', kg: 0.08, fx: { hip: 0.78, draw: 0.94, climb: 1.07 } },
   },
   mag: {
     std: { name: 'Zwykły', fx: {} },
@@ -231,12 +232,23 @@ export function modChoices(id) {
     laser: d.reload.style !== 'break', light: true,
   };
 }
+/** Parts without numbers of their own: what they do is seen, not calculated. */
+export const SIGHT_TEXT = {
+  iron: 'Nic nie waży i niczego nie zasłania. Celujesz wolniej na dalszy dystans.',
+  dot: 'Czerwona kropka i szeroki obraz. Najlepszy w biegu i z bliska.',
+  holo: 'Większe okno i pierścień ze środkiem. Trochę więcej zasłania.',
+  scope: 'Powiększa daleki cel. Z bliska widać za mało.',
+};
+export const EXTRAS = {
+  laser: { name: 'Laser', text: 'Kropka tam, gdzie patrzy lufa. Pomaga z biodra, ale widzą ją też inni.' },
+  light: { name: 'Latarka', text: 'Niezbędna w ciemnych budynkach. Snop światła zdradza, gdzie stoisz.' },
+};
 export const defaultMods = (id) => ({ sight: WEAPONS[id].sights[0], muzzle: 'none', grip: 'none', mag: 'std', laser: false, light: true });
 
 /** The modifications of one weapon in a loadout, cleaned. Old loadouts (one shared set) are still understood. */
 export function modsOf(loadout, id) {
   const c = modChoices(id), o = defaultMods(id), own = loadout && loadout.mods && Object.hasOwn(loadout.mods, id) ? loadout.mods[id] : null;
-  const m = own && typeof own === 'object' ? own : { sight: loadout?.sight, muzzle: loadout?.suppressor ? 'suppressor' : 'none', laser: loadout?.laser, light: loadout?.light };
+  const m = own && typeof own === 'object' ? own : { sight: loadout?.sight, muzzle: loadout?.suppressor ? 'suppressor' : 'none', laser: loadout?.laser };
   for (const k of ['sight', 'muzzle', 'grip', 'mag']) if (c[k].includes(m[k])) o[k] = m[k];
   if (WEAPONS[id].slot === 2 && o.sight === 'scope') o.sight = 'iron';
   o.laser = c.laser && m.laser === true;
@@ -244,6 +256,28 @@ export function modsOf(loadout, id) {
   o.suppressor = o.muzzle === 'suppressor';
   return o;
 }
+
+// One byte says everything about the fitted parts on the wire (the sight has bits of its own in the packet).
+const MUZZLES = Object.keys(MODS.muzzle), GRIPS = Object.keys(MODS.grip), MAGS = Object.keys(MODS.mag);
+export function modBits(m) {
+  return m ? Math.max(0, MUZZLES.indexOf(m.muzzle)) | Math.max(0, GRIPS.indexOf(m.grip)) << 2 | Math.max(0, MAGS.indexOf(m.mag)) << 4 | (m.laser ? 64 : 0) | (m.light ? 128 : 0) : 0;
+}
+/** The same set back from the byte; whatever does not fit the weapon falls back to the bare part. */
+export function modsFromBits(id, bits, sight) {
+  return modsOf({ mods: { [id]: { sight, muzzle: MUZZLES[bits & 3], grip: GRIPS[bits >> 2 & 3], mag: MAGS[bits >> 4 & 3], laser: !!(bits & 64), light: !!(bits & 128) } } }, id);
+}
+
+/**
+ * Where a badly held weapon wanders in a long burst: -1 (right) .. 1 (left) for the n-th round. The same for every
+ * burst of the same weapon, so it can be learnt; actor.brace() decides how much of it is felt.
+ */
+export function drift(id, n) {
+  let s = drifts.get(id);
+  if (s === undefined) { s = 7; for (let i = 0; i < id.length; i++) s = (s * 31 + id.charCodeAt(i)) % 997; drifts.set(id, s); }
+  const side = s & 1 ? 1 : -1, slow = 0.34 + (s % 7) * 0.035;
+  return side * (0.35 + 0.65 * Math.sin(n * slow + (s % 5) * 0.18));
+}
+const drifts = new Map();
 
 const tuned = new Map();
 /** The weapon definition with its modifications worked in. Same shape as WEAPONS[id], cached, never mutate it. */

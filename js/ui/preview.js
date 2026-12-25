@@ -111,7 +111,7 @@ export class WeaponPreview {
     if (!host || !context()) return;
     if (gl.domElement.parentNode !== host) host.replaceChildren(gl.domElement);
     this._listen(gl.domElement);
-    const key = [id, attach.sight, attach.suppressor, attach.laser, attach.light].join();
+    const key = [id, attach.sight, attach.muzzle, attach.grip, attach.mag, attach.suppressor, attach.laser, attach.light].join();
     if (key !== this.key) {
       if (id !== this.id) { this.id = id; this.t = 0; this.turn = 0; this.tilt = 0.1; this.spin = 0; this.idle = 9; }
       this.key = key;

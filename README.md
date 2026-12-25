@@ -3,8 +3,8 @@
 Przeglądarkowa strzelanka FPS, w której wszyscy są patyczakami, świat jest narysowany ołówkiem,
 a akcję oglądasz z kamery przypiętej do klatki piersiowej.
 
-Gra jest w całości autorska: własne mapy, bronie, postacie, animacje i dźwięki. Nie ma w niej żadnych
-plików graficznych ani audio. Wszystko powstaje w kodzie.
+Gra jest w całości autorska: własne mapy, bronie, postacie, animacje i dźwięki. Obraz i dźwięk powstają w kodzie,
+a jedynymi plikami są bryły rekwizytów i kilku części ubrań w folderze `assets`.
 
 ## Jak grać
 
@@ -38,12 +38,29 @@ Puste miejsca mogą zająć boty. W pokoju mieści się do 8 osób.
 
 | Mapa | Rozmiar |
 | --- | --- |
+| Szpital | średnia, do 10 graczy razem z botami, ciemna, z mrugającymi świetlówkami |
 | Podwórko | mała, do 6 osób |
 | Strych | mała, do 6 osób |
 | Kamienica | średnia, do 10 graczy razem z botami |
+| Blokowisko | średnia, do 10 graczy razem z botami |
 | Drukarnia | średnia, do 10 graczy razem z botami |
 
-Rzut z góry na kartach map gra rysuje z prawdziwych ścian i osłon.
+Rzut z góry na kartach map gra rysuje z prawdziwych ścian i osłon. Ciemna mapa ma kartę narysowaną kredą
+na czarnym kartonie: tam potrzebna jest latarka.
+
+## Warsztat
+
+Każda broń ma w arsenale własny zestaw części: celownik, wylot lufy, chwyt, magazynek, laser i latarkę. Gra
+zapamiętuje go osobno dla każdej broni. Paski pokazują prawdziwe liczby z meczu, a czerwona kreska to broń bez
+dodatków. Każda część coś daje i coś zabiera, więc żadna nie jest obowiązkowa.
+
+## Światło i dźwięk
+
+- Strzelacie farbą. Kulka zostawia plamę w kolorze strzelca na ścianach i na ludziach.
+- W ciemności boty widzą tylko to, co oświetlone, bliskie albo głośne. Twoja latarka działa w obie strony:
+  pokazuje drogę i pokazuje ciebie. Zdradza cię też błysk strzału, chyba że masz tłumik.
+- Cichy chód (Alt) słychać dopiero z paru kroków. Trucht niesie się na pół piętra, bieg jeszcze dalej.
+- Seria trzyma się celu tylko wtedy, gdy broń jest pewnie złożona: celujesz, stoisz albo kucasz. W biegu lufa ucieka.
 
 ## Sterowanie
 
@@ -63,7 +80,7 @@ Rzut z góry na kartach map gra rysuje z prawdziwych ścian i osłon.
 Klawisze zmienisz w ustawieniach. W pierwszym meczu gra sama podpowiada, jak chodzić, wychylać się, celować,
 przeładować i sprawdzić magazynek. Enter chowa podpowiedzi, a w menu „Sterowanie” włączysz je od nowa.
 
-Celownika na środku ekranu nie ma: kula leci tam, gdzie patrzy lufa. Jeśli kręci Ci się w głowie,
+Celownika na środku ekranu nie ma: kulka leci tam, gdzie patrzy lufa. Jeśli kręci Ci się w głowie,
 wybierz w ustawieniach kamery „Mniej bujania”.
 
 ## Dla ciekawskich

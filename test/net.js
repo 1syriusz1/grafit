@@ -2,7 +2,7 @@
 // of the game in iframes, talking over the public room server, driven through window.H from the console.
 import { Net, Packer, Track, unpack, single, HEAD, REC, cleanCode, netError } from '../js/net/net.js';
 import { cleanEvent, cleanRoom, botCount, seats } from '../js/net/lobby.js';
-import { WEAPON_IDS } from '../js/weapons/defs.js';
+import { WEAPON_IDS, modsFromBits } from '../js/weapons/defs.js';
 
 const logBox = document.getElementById('log');
 const results = [];
@@ -19,7 +19,7 @@ async function until(fn, ms = 15000, step = 30) {
 const actor = (over = {}) => ({
   id: 3, kind: 'local', alive: true, epoch: 7, yaw: 3.1, pitch: -0.4, crouch: 0.5, lean: -1, ads: 1, sprint: 0, hp: 87,
   body: { x: 12.345, y: -1.5, z: -20.01, vx: 3.3, vy: -2, vz: -5.7, grounded: false },
-  weapon: { id: WEAPON_IDS[4], light: true, laser: false, suppressor: true, sight: 'holo' }, action: () => 'reload', actionT: () => 0.5, ...over,
+  weapon: { id: WEAPON_IDS[4], light: true, laser: false, suppressor: true, sight: 'holo', mods: { sight: 'holo', muzzle: 'suppressor', grip: 'angled', mag: 'fast', laser: true, light: true } }, action: () => 'reload', actionT: () => 0.5, ...over,
 });
 
 function packets() {
@@ -29,12 +29,14 @@ function packets() {
   let n = 0, r = null;
   const t = unpack(b, (x) => { n++; r = { ...x }; });
   check('packet round trip', t === 123456 && n === 1 && r.id === 3 && r.epoch === 7 && Math.abs(r.x - 12.345) < 0.006 && Math.abs(r.yaw - 3.1) < 1e-3 && r.action === 'reload' && r.sight === 'holo' && r.suppressor && r.light && !r.laser && !r.grounded);
+  const parts = modsFromBits(WEAPON_IDS[4], r.mods, r.sight);
+  check('fitted parts travel in the packet', parts.muzzle === 'suppressor' && parts.grip === 'angled' && parts.mag === 'fast' && parts.laser && parts.light && parts.sight === 'holo', JSON.stringify(parts));
   check('single() reads owner and epoch', single(b) === (3 | (7 << 8)));
   check('single() refuses other sizes', single(new ArrayBuffer(0)) === -1 && single(new ArrayBuffer(HEAD + REC * 2)) === -1 && single(new ArrayBuffer(HEAD + REC)) === -1);
   let threw = false;
   for (let i = 0; i < 3000; i++) {
     const g = crypto.getRandomValues(new Uint8Array(Math.floor(Math.random() * 120)));
-    if (i % 2 && g.length > 6) { g[0] = 1; g[5] = i % 5; }
+    if (i % 2 && g.length > 6) { g[0] = 2; g[5] = i % 5; }
     try { unpack(g.buffer, (x) => { if (!Number.isFinite(x.x + x.yaw)) threw = true; }); single(g.buffer); } catch { threw = true; }
   }
   check('3000 random packets do no harm', !threw);
@@ -208,6 +210,28 @@ async function again() {
   check('everybody is back in the room', await until(() => frames.every((f, i) => !inGame(i) && f.g.ui.current === 'lobby'), 8000), frames.map((f) => f.g.ui.current).join(' '));
 }
 
+/** Parts, torches and quiet steps have to look the same on both screens, on a dark map. */
+async function gear(map = 'szpital') {
+  const L = frames[1].g.settings.loadout, keep = JSON.stringify(L);
+  Object.assign(L, { primary: 'jaskolka', secondary: 'kos', mods: { jaskolka: { sight: 'holo', muzzle: 'comp', grip: 'vertical', mag: 'ext', laser: true, light: true }, kos: { sight: 'dot', muzzle: 'suppressor', grip: 'none', mag: 'fast', laser: false, light: false } } });
+  if (!await room({ mode: 'duel', map, players: 3, rounds: 3, fill: true }, 1)) return;
+  bus(0, 'ui:start', {});
+  check('both reach the live round on ' + map, await live([0, 1], 40000));
+  const me = frames[1].g.game.local, twin = () => actorOf(0, me.id).weapon, own = () => actorOf(1, me.id).weapon;
+  const same = () => { const a = twin(), b = own(); return a.id === b.id && ['sight', 'muzzle', 'grip', 'mag', 'laser', 'light'].every((k) => a.mods[k] === b.mods[k]) && a.def.mag === b.def.mag; };
+  check('the host sees every fitted part', await until(same, 3000) && twin().def.mag === 45, JSON.stringify(twin().mods));
+  check('torches burn from the start in the dark', await until(() => own().light && twin().light, 2000));
+  frames[1].g.game.toggleTorch(); check('switching the torch off reaches the host', await until(() => !twin().light, 2000));
+  frames[1].g.game.toggleTorch(); check('and on again', await until(() => twin().light, 2000));
+  me.cmd.slot = 2; me.equipSlot(2);
+  check('the sidearm arrives with its own parts and no torch', await until(() => twin().id === 'kos' && same() && !twin().light, 3000), JSON.stringify(twin().mods));
+  check('its suppressor counts', twin().suppressor && twin().def.mag === own().def.mag, twin().def.mag);
+  check('lamps blink together', await until(() => { const [p, q] = [frames[0].g.game, frames[1].g.game]; return Math.abs((p.time + p.lampOff) - (q.time + q.lampOff)) < 0.25; }, 6000), JSON.stringify(frames.map((f) => +(f.g.game.time + f.g.game.lampOff).toFixed(2))));
+  check('a bot plays along in the dark', frames[0].g.game.actors.some((a) => a.brain) && frames[1].g.game.actors.length === 3);
+  check('no errors', problems().length === 0, problems().join(' | '));
+  Object.assign(L, JSON.parse(keep));
+}
+
 /** A bare connection without a game behind it, for things a real page would never do. */
 async function stranger(code, hello = {}) {
   const net = new Net(), got = [];
@@ -215,7 +239,7 @@ async function stranger(code, hello = {}) {
   let lost = false; net.onLeave = () => { lost = true; };
   await net.join(code);
   const key = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
-  if (hello) net.send(0, { t: 'hello', ver: 2, key, name: 'Obcy', loadout: {}, ...hello });
+  if (hello) net.send(0, { t: 'hello', ver: 3, key, name: 'Obcy', loadout: {}, ...hello });
   return { net, got, key, get lost() { return lost; }, last: (t) => got.filter((m) => m.t === t).pop() };
 }
 
@@ -470,7 +494,7 @@ async function soak(seconds = 35) {
 packets(); playback(); messages();
 const failed = results.filter((r) => !r.ok).length;
 log(failed ? `Offline: ${failed} bad` : 'Offline: all good', failed > 0);
-window.H = { soak, hidden, hide, party, trouble, spread, doors, liar, stranger, frames, open, bus, wait, until, check, results, log, smooth, Track, room, leaveAll, live, face, look, shoot, agree, table, problems, phase, inGame, duel, again, actorOf };
+window.H = { soak, gear, hidden, hide, party, trouble, spread, doors, liar, stranger, frames, open, bus, wait, until, check, results, log, smooth, Track, room, leaveAll, live, face, look, shoot, agree, table, problems, phase, inGame, duel, again, actorOf };
 window.done = true;
 const n = +new URLSearchParams(location.search).get('n');
 if (n) open(n).then(() => { window.ready = true; });

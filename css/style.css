@@ -230,6 +230,9 @@ button.keycap:hover .bg { fill: var(--fibre); }
 
 /* ---------------------------------------------------------------- match setup */
 .cols { display: grid; grid-template-columns: minmax(0, 1.72fr) minmax(0, 1fr); gap: 3.2rem; }
+.s-solo .cols:has(.many) { grid-template-columns: minmax(0, 1.22fr) minmax(0, 1fr); gap: 2.6rem; }
+#ui .s-solo .cols:has(.many) .faces2 .head { width: 4.7rem; height: 4.81rem; }
+#ui .s-solo .cols:has(.many) .faces3 .head { width: 2.7rem; height: 2.77rem; }
 .cap { display: flex; align-items: baseline; gap: 1.1rem; margin-bottom: .9rem; }
 #ui .cap h2 { font-size: 1.6rem; font-weight: 800; }
 #ui .cap p { color: var(--ink-2); }
@@ -260,6 +263,17 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .mp-wall { fill: var(--px-g) !important; }
 .mp-tone { stroke: #9a6a18; stroke-width: .5; opacity: .75; }
 #ui .mapdesc { margin-top: .9rem; color: var(--ink-2); min-height: 2.7em; }
+#ui .mapwarn { margin-top: .3rem; color: var(--red); font-weight: 650; }
+.many .maps { grid-template-columns: repeat(3, 1fr); gap: .9rem 1rem; }
+.many .mapart { height: 7.4rem; }
+#ui .lampnote { display: flex; align-items: center; gap: .45rem; margin-top: .1rem; color: var(--ink); font-weight: 600; font-size: .82rem; }
+.lampnote .part-a { width: 1.9rem; height: 1.1rem; flex: none; }
+/* A place without light is drawn with chalk on black card. */
+.map.dark .mapart { background: #2e2f31; border-radius: .3rem; }
+.map.dark .mp-line, .map.dark .mp-stair { stroke: #e9e4d8; }
+.map.dark .mp-wall { fill: #cfc9bb !important; }
+.map.dark .mp-paper { fill: #3d3e41 !important; }
+.map.dark .mp-room, .map.dark .mp-guide { stroke: #5d6f80; }
 .rules { display: grid; gap: 1.1rem; }
 .solo-rules { margin-top: 2.4rem; }
 .solo-rules .rules { grid-template-columns: 1fr 1fr; gap: 1.1rem 3rem; align-items: start; }
@@ -326,6 +340,9 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .s-lobby .mapart { height: 5.2rem; margin-bottom: .2rem; }
 .s-lobby .mp-line { stroke-width: 1.2; }
 .s-lobby .maps { grid-template-columns: repeat(4, 1fr); }
+.s-lobby .many .maps { grid-template-columns: repeat(3, 1fr); }
+.s-lobby .many .mapart { height: 3.7rem; }
+.s-lobby .lampnote { font-size: .78rem; }
 #ui .s-lobby .map { padding: .35rem .5rem .45rem; }
 #ui .s-lobby .map strong { font-size: .92rem; }
 #ui .s-lobby .map small { font-size: .8rem; white-space: nowrap; }
@@ -336,7 +353,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .guest .card:disabled:not([aria-pressed=true]), .guest .chip:disabled:not([aria-pressed=true]) { opacity: .5; }
 
 /* ---------------------------------------------------------------- arsenal */
-.ars { display: grid; grid-template-columns: 19.5rem minmax(0, 1fr) 20rem; gap: 2.6rem; }
+.ars { display: grid; grid-template-columns: 17.4rem minmax(0, 1fr) 28.3rem; gap: 2rem; }
 .guns { height: calc(100vh - 10.6rem); overflow: hidden auto; padding: .4rem 1.1rem 1rem .7rem; margin-left: -.7rem; scrollbar-width: thin; scrollbar-color: var(--ink-3) transparent; }
 #ui .guns h2 { font-size: 1rem; margin: 1.15rem 0 .5rem; color: var(--ink-2); }
 #ui .guns h2:first-child { margin-top: 0; }
@@ -348,7 +365,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .gunrow .gun-t { font-weight: 650; align-self: end; line-height: 1.15; }
 #ui .gunrow small { visibility: hidden; font-size: .78rem; color: var(--red); font-weight: 650; }
 #ui .gunrow[aria-pressed=true] small { visibility: visible; }
-.stage { height: 20.5rem; }
+.stage { height: 17.4rem; }
 #ui .spin { position: absolute; right: .9rem; bottom: .45rem; z-index: 2; pointer-events: none; opacity: .8; }
 #weapon-preview:empty ~ .spin { display: none; }
 #weapon-preview { position: absolute; inset: .3rem; z-index: 1; }
@@ -357,10 +374,15 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .still { position: absolute; inset: 1.6rem 2rem; display: grid; place-items: center; }
 .still .gun { width: 100%; height: 100%; }
 .still .wl { stroke-width: .5; }
-#ui .gun-n { font-size: 2.1rem; font-weight: 800; margin-top: 1.1rem; }
-#ui .gun-d { font-size: 1.08rem; margin: .1rem 0 1rem; }
-.stats { display: grid; grid-template-columns: max-content 1fr; gap: .45rem 1.4rem; align-items: center; }
-.stats dd { display: grid; grid-template-columns: 1fr 5rem; gap: .9rem; align-items: center; }
+#ui .gun-n { font-size: 1.95rem; font-weight: 800; margin-top: .75rem; line-height: 1.1; }
+#ui .gun-d { font-size: 1.02rem; margin: .1rem 0 .7rem; }
+.stats { display: grid; grid-template-columns: max-content 1fr; gap: .22rem 1.2rem; align-items: center; }
+.stats dd { display: grid; grid-template-columns: 1fr 5.2rem 3.7rem; gap: .8rem; align-items: center; }
+.st-b { overflow: visible; }
+.st-m { stroke: var(--red); stroke-width: 2.4; transition: opacity .2s; }
+.st-d { font-weight: 700; white-space: nowrap; font-size: .95rem; }
+.st-d.up { color: var(--blue); }
+.st-d.down { color: var(--red); }
 .st-b { width: 100%; height: .85rem; }
 .st-b path { vector-effect: non-scaling-stroke; }
 .st-g { stroke: var(--guide); stroke-width: .07rem; }
@@ -370,13 +392,42 @@ button.keycap:hover .bg { fill: var(--fibre); }
 #ui .slot { display: grid; grid-template-columns: 1fr auto; align-items: center; width: 100%; padding: .55rem .9rem .6rem; margin-bottom: 1rem; }
 .slot small, .slot strong { grid-column: 1; }
 .slot-a { grid-column: 2; grid-row: 1 / 3; }
+/* the workbench */
+.slots { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+#ui .slots .slot { margin-bottom: 0; padding: .45rem .8rem .5rem; min-height: 4.3rem; }
+#ui .slots .slot strong { font-size: .95rem; line-height: 1.15; }
+.slots .slot .gunpic.long { width: 5.4rem; height: 2.4rem; }
+.slots .slot .gunpic.hand { width: 3.4rem; height: 2.3rem; }
+#ui .slot .ln { opacity: .45; }
+#ui .slot.on .ln { opacity: 1; }
+#ui .slot.on strong { color: var(--red); }
+.bench-h { display: flex; align-items: baseline; justify-content: space-between; margin: 1rem 0 .3rem; }
+#ui .bench-h h2 { font-size: 1.35rem; margin: 0; }
+#ui .undo { font-size: .95rem; padding: .1rem .3rem .25rem; }
+#ui .undo:disabled { visibility: hidden; }
+.bench-r { display: grid; grid-template-columns: 6.2rem 1fr; align-items: center; column-gap: .6rem; margin-bottom: .6rem; min-height: 3.7rem; }
+.bench-r .lab { line-height: 1.15; }
+.parts { display: grid; grid-template-columns: repeat(4, 1fr); gap: .45rem; }
+#ui .part { display: grid; justify-items: center; padding: .3rem 0 .28rem; font-size: .76rem; letter-spacing: -.01em; font-weight: 600; line-height: 1.15; min-width: 0; }
+.part span { max-width: 100%; }
+#ui .part .fr .ln { opacity: .3; }
+#ui .part:hover .fr .ln, #ui .part[aria-pressed=true] .fr .ln { opacity: 1; }
+#ui .part:disabled { opacity: .35; }
+.part-a { width: 3.5rem; height: 1.98rem; overflow: visible; }
+.pi { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.pi.th { stroke-width: .8; opacity: .7; }
+.pi.rd { stroke: var(--red); }
+.pi-bg { fill: var(--fibre); }
+.pi-dot { fill: var(--red); stroke: none; }
+.tellbox { padding: .75rem 1.1rem .8rem; margin: .5rem 0 1rem; min-height: 4.4rem; }
+.tellbox .bg { fill: var(--fibre); }
+#ui .tell { font-size: .98rem; line-height: 1.3; }
 .slot .gunpic.long { width: 8.1rem; height: 2.7rem; }
 .slot .gunpic.hand { width: 4.05rem; height: 2.7rem; }
 #ui .slot:hover .bg { fill: var(--fibre); }
 .ars-r .field, .ars-r .chk { margin-bottom: .8rem; }
-#ui .ars-r h2 { font-size: 1.1rem; margin: 1.4rem 0 .6rem; }
-.ars-r .nades { gap: .7rem; flex-wrap: nowrap; }
-#ui .nadechip { flex: 1; text-align: center; padding: .5rem .2rem .45rem; font-size: .92rem; }
+.ars-r .nades { gap: .55rem; flex-wrap: nowrap; margin-top: 0; }
+#ui .nadechip { flex: 1; text-align: center; padding: .3rem .1rem .3rem; font-size: .85rem; }
 .nadechip .nade { margin: 0 auto .1rem; }
 #ui .later { margin-top: 1rem; color: var(--blue); font-weight: 600; }
 
@@ -494,6 +545,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
   text-shadow: var(--halo);
 }
 .hud.on { visibility: visible; }
+.hud.night { --ink: #efeadd; --ink-2: #d3cdbf; --ink-3: #a5a094; --paper: #17181b; --paper-2: #25272b; --fibre: #232529; --red: #f0705c; --blue: #93b9e8; --guide: #5d7690; --px-g: #efeadd; --px-r: #f0705c; color: var(--ink); }
 .hud > div { contain: layout style; }
 .status { position: absolute; left: 1.9rem; top: 1.35rem; }
 .st-row { display: flex; align-items: center; gap: .6rem; font-size: 1rem; }
@@ -507,7 +559,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .st-batt path { stroke: var(--ink); stroke-width: 1.5; }
 .st-batt .cell { stroke-width: 3; }
 .st-batt.weak path { stroke: var(--red); }
-.st-fps { display: block; font-size: .87rem; font-weight: 650; white-space: pre; margin-top: .1rem; color: #45423d; }
+.st-fps { display: block; font-size: .87rem; font-weight: 650; white-space: pre; margin-top: .1rem; color: var(--ink-2); }
 #ui .st-obj { font-size: 1rem; margin-top: .6rem; max-width: 22rem; }
 
 .score { position: absolute; left: 0; right: 0; top: 1.1rem; display: flex; flex-direction: column; align-items: center; }
@@ -646,7 +698,13 @@ button.keycap:hover .bg { fill: var(--fibre); }
 /* ---------------------------------------------------------------- short or narrow windows */
 @media (max-width: 1100px) {
 
-  .ars { grid-template-columns: 17.5rem minmax(0, 1fr) 18.5rem; gap: 1.6rem; }
+  .ars { grid-template-columns: 15.6rem minmax(0, 1fr) 27rem; gap: 1.4rem; }
+  #ui .gunrow { grid-template-columns: 6.9rem 1fr; column-gap: .6rem; }
+  .gunrow .gunpic { width: 6.9rem; height: 2.4rem; }
+  #ui .part { font-size: .7rem; }
+  .s-solo .cols:has(.many) { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 1.8rem; }
+  #ui .s-solo .cols:has(.many) .duel strong { font-size: 1.12rem; }
+  .many .mapart { height: 5.6rem !important; }
   .cols { gap: 2.2rem; }
   .panel { gap: 3rem; }
   .bind-cols, .ctls { gap: 2rem; }

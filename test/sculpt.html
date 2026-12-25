@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT - test rzeźbionych części</title>
+<style>
+  html, body { margin: 0; background: #ddd; }
+  #game { position: absolute; left: 0; top: 0; visibility: hidden; }
+  #shot { display: block; position: relative; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+</head>
+<body>
+<canvas id="game"></canvas><canvas id="shot"></canvas>
+<!-- Plain shapes above, sculpted ones below: ?set=close|gear|people. ?missing pretends that the files are not there. The title becomes "done". -->
+<script type="module">
+const q = new URLSearchParams(location.search), plainFetch = window.fetch;
+if (q.has('missing')) window.fetch = (u, o) => (String(u).includes('assets/parts/') ? Promise.reject(new Error('missing on purpose')) : plainFetch(u, o));
+await import('./stickman.js');
+while (!T.ready) await new Promise((r) => setTimeout(r, 100));
+const SETS = {
+  close: [['Ola', 'q', 1.55, 1.9, 'stand'], ['Ola', 'back', 1.4, 1.9, 'stand'], ['Kuba', 'side', 0.12, 1.5, 'stand'], ['Bartek', 'q', 1.25, 1.9, 'stand']],
+  gear: [['Bartek', 'q', 1.2, 2, 'stand'], ['Bartek', 'front', 1.2, 2, 'ads'], ['Bartek', 'back', 1.2, 2, 'stand'], ['Zenek', 'side', 1.2, 2, 'crouch']],
+  people: [['Ola', 'q', 0.93, 3, 'stand', 40], ['Bartek', 'q', 0.93, 3, 'adswalk', 40], ['Zenek', 'side', 0.93, 3, 'jog', 40], ['Iga', 'back', 0.93, 3, 'stand', 40]],
+};
+const out = document.getElementById('shot'), cells = SETS[q.get('set')] || SETS.people, rows = [];
+const shoot = (note) => {
+  T.poses(cells.map(([who, view, y, dist, s, fov]) => ({ who, view, y, dist, s, t: s === 'jog' ? 1.72 : 1, fov: fov || 26, weapon: q.get('weapon') || 'sokol', note: who + ' ' + s })), { cols: +q.get('cols') || 4 });
+  const c = document.createElement('canvas'); c.width = out.width; c.height = out.height; c.getContext('2d').drawImage(out, 0, 0); rows.push([note, c]);
+};
+shoot('zwykłe'); T.clear();
+await T.sys.loadSculpted(); shoot('rzeźbione');
+const [, { width: w, height: h }] = rows[0], cx = out.getContext('2d');
+out.width = w; out.height = h * rows.length;
+rows.forEach(([n, c], i) => { cx.drawImage(c, 0, i * h); cx.fillStyle = '#00a'; cx.font = 'bold 18px sans-serif'; cx.fillText(n, 8, (i + 1) * h - 10); });
+document.title = 'done ' + T.errors.join(' | ');
+</script>
+</body>
+</html>

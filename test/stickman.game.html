@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT test: ludzie w grze</title>
+<style>html, body { margin: 0; height: 100%; background: #333; overflow: hidden; } iframe { border: 0; width: 100vw; height: 100vh; display: block; } #log { position: absolute; left: 6px; bottom: 6px; font: 12px monospace; color: #b00; background: #fffc; white-space: pre; }</style>
+</head>
+<body>
+<iframe id="g" src="/"></iframe>
+<div id="log"></div>
+<script type="module">
+// ?map=blokowisko&bots=8&t=2&dist=4&ads=1 : solo match, t seconds of play, then the bots are lined up in front of the camera.
+const q = new URLSearchParams(location.search), num = (k, d) => (q.has(k) ? +q.get(k) : d), log = document.getElementById('log'), f = document.getElementById('g');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const errors = [];
+const say = (s) => { log.textContent = s; document.title = s; };
+try {
+  while (!f.contentWindow.GRAFIT) await wait(100);
+  f.contentWindow.addEventListener('error', (e) => errors.push(String(e.message)));
+  const G = f.contentWindow.GRAFIT;
+  await G.startSolo({ mode: q.get('mode') || 'ffa', map: q.get('map') || 'podworko', bots: num('bots', 8), rounds: 20, skill: 'normal' });
+  G.input.locked = true; G.input.enabled = true; G.renderer.setQuality('high');
+  let t = f.contentWindow.performance.now();
+  const run = (s, each) => { for (let i = 0; i < s * 60; i++) { if (each) each(i); G.tick(t += 1000 / 60, false); } };
+  run(num('t', 2));
+  const me = G.game.local, bots = G.game.actors.filter((a) => a !== me && a.alive), n = Math.min(num('n', 5), bots.length), d = num('dist', 4), sy = Math.sin(me.yaw), cy = Math.cos(me.yaw), bx = me.body.x, by = me.body.y, bz = me.body.z;
+  const hold = () => bots.slice(0, n).forEach((a, i) => {
+    const s = (i - (n - 1) / 2) * num('gap', 1.1), dd = d + (i % 2) * 0.5;
+    a.body.x = bx - sy * dd + cy * s; a.body.z = bz - cy * dd - sy * s; a.body.y = by; a.body.vx = a.body.vz = 0; a.yaw = a.cmd.yaw = me.yaw + Math.PI + num('turn', 0) + i * num('fan', 0.5); a.pitch = 0; a.hp = 100; a.ads = num('ads', 0); me.hp = 100; me.protect = 9;
+  });
+  run(0.6, hold);
+  for (let i = 0; i < 3; i++) { hold(); G.tick(t += 1000 / 60, true); }
+  say(`gotowe ${bots.length} botow, bledy: ${errors.length ? errors.join(' | ') : 'brak'}, wywolania ${G.renderer.gl ? G.renderer.gl.info.render.calls : '?'}`);
+} catch (e) { say('BLAD ' + (e && e.stack || e)); }
+</script>
+</body>
+</html>

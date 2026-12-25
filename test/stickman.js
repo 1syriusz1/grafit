@@ -2,6 +2,8 @@
 //   T.film(name, { n, view, from, to, w, h, dist })  -> several moments of one scenario side by side
 //   T.measure(name)                                   -> foot slide, bone lengths, hand errors, NaN, knee side
 //   T.bench()                                         -> ms per update with 10 figures
+//   T.poses(cells), T.kick(weapon)                    -> sheet of single poses; how a shot travels through the body
+//   ?sheet=holds|people|close|far|mods|moves|acts     -> ready-made sheets; ?flat draws with canvas 2D, without WebGL
 import * as THREE from 'three';
 import { SketchRenderer } from '../js/render/renderer.js';
 import * as materials from '../js/render/materials.js';
@@ -20,7 +22,48 @@ addEventListener('unhandledrejection', (e) => errors.push(String((e.reason && e.
 const canvas = document.getElementById('game'), out = document.getElementById('shot'), cx = out.getContext('2d');
 const settings = JSON.parse(JSON.stringify(DEFAULTS));
 settings.quality = 'high';
-const R = new SketchRenderer(canvas, settings);
+/** Stand-in when the browser gives no WebGL (or with ?flat): draws figures and guns with canvas 2D, enough to judge poses. */
+class FlatRenderer {
+  constructor(cv) {
+    this.canvas = cv; this.scene = new THREE.Scene(); this.camera = new THREE.PerspectiveCamera(); this.tier = 0; this.fixedScale = 1; this.g = cv.getContext('2d');
+  }
+  resize() { this.canvas.width = parseInt(this.canvas.style.width); this.canvas.height = parseInt(this.canvas.style.height); }
+  bakeShadows() {}
+  warmup() { return Promise.resolve(); }
+  render() {
+    const g = this.g, w = this.canvas.width, h = this.canvas.height, c = this.camera, tris = [], im = new THREE.Matrix4(), M = new THREE.Matrix4(), VP = new THREE.Matrix4();
+    c.aspect = w / h; c.near = 0.1; c.far = 100; c.updateProjectionMatrix(); c.updateMatrixWorld(true); VP.multiplyMatrices(c.projectionMatrix, c.matrixWorldInverse);
+    g.fillStyle = '#f3eee1'; g.fillRect(0, 0, w, h);
+    const e = c.matrixWorldInverse.elements, hy = h / 2 - (h / 2) * c.projectionMatrix.elements[5] * Math.tan(c.rotation.x) * 1; g.fillStyle = '#e4dcc8'; g.fillRect(0, hy, w, h - hy);
+    const add = (geo, m, col, from, count) => {
+      const p = geo.attributes.position.array, cp = geo.attributes.aCap, vc = geo.attributes.color, ix = geo.index.array, E = m.elements, sx = Math.hypot(E[0], E[1], E[2]), sy = Math.hypot(E[4], E[5], E[6]) || 1, n = p.length / 3, W = new Float32Array(n * 3), S = new Float32Array(n * 3);
+      if (sx < 1e-6) return;
+      for (let i = 0; i < n; i++) {
+        const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2], k = cp ? cp.array[i * 2] * sx / sy : 0;
+        const X = E[0] * x + E[4] * (y + k) + E[8] * z + E[12], Y = E[1] * x + E[5] * (y + k) + E[9] * z + E[13], Z = E[2] * x + E[6] * (y + k) + E[10] * z + E[14], q = VP.elements;
+        W[i * 3] = X; W[i * 3 + 1] = Y; W[i * 3 + 2] = Z;
+        const d = q[3] * X + q[7] * Y + q[11] * Z + q[15];
+        S[i * 3] = (q[0] * X + q[4] * Y + q[8] * Z + q[12]) / d * w / 2 + w / 2; S[i * 3 + 1] = h / 2 - (q[1] * X + q[5] * Y + q[9] * Z + q[13]) / d * h / 2; S[i * 3 + 2] = d;
+      }
+      for (let i = from; i < from + count; i += 3) {
+        const a = ix[i] * 3, b = ix[i + 1] * 3, d = ix[i + 2] * 3;
+        if ((S[b] - S[a]) * (S[d + 1] - S[a + 1]) - (S[b + 1] - S[a + 1]) * (S[d] - S[a]) >= 0) continue;
+        const ux = W[b] - W[a], uy = W[b + 1] - W[a + 1], uz = W[b + 2] - W[a + 2], vx = W[d] - W[a], vy = W[d + 1] - W[a + 1], vz = W[d + 2] - W[a + 2];
+        const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz) || 1, t = 0.95 + 0.4 * (ny * 0.7 + nx * 0.35 + nz * 0.3) / l, o = ix[i] * 3;
+        tris.push([(S[a + 2] + S[b + 2] + S[d + 2]) / 3, S[a], S[a + 1], S[b], S[b + 1], S[d], S[d + 1], col[0] * t * (vc ? vc.array[o] : 1), col[1] * t * (vc ? vc.array[o + 1] : 1), col[2] * t * (vc ? vc.array[o + 2] : 1)]);
+      }
+    };
+    this.scene.traverse((o) => {
+      if (!o.isMesh || !o.visible || !o.geometry.index || !(o.isInstancedMesh || o.parent.name === 'stickmen') || o.renderOrder < 0) return;
+      const G = o.geometry, from = o.isInstancedMesh ? 0 : G.drawRange.start, count = Math.min(G.index.count - from, o.isInstancedMesh ? 1e9 : G.drawRange.count);
+      if (!o.isInstancedMesh) { add(G, o.matrix, [1, 1, 1], from, count); return; }
+      for (let i = 0; i < o.count; i++) { im.fromArray(o.instanceMatrix.array, i * 16); const q = o.instanceColor.array; add(G, im, [q[i * 3], q[i * 3 + 1], q[i * 3 + 2]], 0, count); }
+    });
+    tris.sort((a, b) => b[0] - a[0]);
+    for (const t of tris) { g.fillStyle = g.strokeStyle = `rgb(${t[7] * 255 | 0},${t[8] * 255 | 0},${t[9] * 255 | 0})`; g.beginPath(); g.moveTo(t[1], t[2]); g.lineTo(t[3], t[4]); g.lineTo(t[5], t[6]); g.closePath(); g.fill(); g.lineWidth = 0.4; g.stroke(); }
+  }
+}
+const flat = location.search.includes('flat'), R = flat ? new FlatRenderer(canvas) : new SketchRenderer(canvas, settings);
 
 // ------------------------------------------------------------------ floor, stairs, walls
 const world = new World();
@@ -60,13 +103,16 @@ const NOP = () => {};
 const hooks = new Proxy({
   onLand: (a, v) => a.sm.land(v), onShot: (a) => a.sm.fire(),
 }, { get: (o, k) => o[k] || NOP });
-const loadout = (primary, secondary = 'szpak', sight = 'iron') => ({ primary, secondary, sight, suppressor: false, laser: false, light: false, throwable: 'frag' });
+const loadout = (primary, secondary = 'szpak', sight = 'iron', mods = null, of = primary) => ({
+  primary, secondary, sight, suppressor: false, laser: false, light: false, throwable: 'frag',
+  mods: mods ? { [of]: { sight, muzzle: 'none', grip: 'none', mag: 'std', laser: false, light: false, ...mods } } : {},
+});
 let nid = 0;
-function actor(x, y, z, yaw, weapon = 'sokol', sight = 'iron') {
+function actor(x, y, z, yaw, weapon = 'sokol', sight = 'iron', mods = null, who = 'T') {
   const slot2 = WEAPONS[weapon].slot === 2;
-  const a = new Actor(nid, 'bot', { name: 'T', color: COLORS[nid % 10], loadout: slot2 ? loadout('sokol', weapon, sight) : loadout(weapon, 'szpak', sight) }, world, hooks);
+  const a = new Actor(nid, 'bot', { name: 'T', color: COLORS[nid % 10], loadout: slot2 ? loadout('sokol', weapon, sight, mods, weapon) : loadout(weapon, 'szpak', sight, mods) }, world, hooks);
   nid++;
-  a.sm = sys.create({ color: a.color, name: 'T' });
+  a.sm = sys.create({ color: a.color, name: who });
   a.spawn(x, y, z, yaw);
   if (slot2) { a.slot = 2; a.weapon = a.slots[2]; }
   a.weapon.state = 'idle';
@@ -94,7 +140,7 @@ function pose(a) {
   const s = a.sm.state, b = a.body, w = a.weapon;
   s.x = b.x; s.y = b.y; s.z = b.z; s.yaw = a.yaw; s.pitch = a.pitch; s.vx = b.vx; s.vy = b.vy; s.vz = b.vz;
   s.crouch = a.crouch; s.lean = a.lean; s.grounded = b.grounded; s.ads = a.ads; s.sprint = a.sprint;
-  s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.light = w.light; s.action = a.action(); s.actionT = a.actionT();
+  s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.mods = w.mods; s.light = w.light; s.brace = a.brace(); s.action = a.action(); s.actionT = a.actionT();
 }
 let cast = [], time = 0;
 const clear = () => { net.track.clear(); net.wire.length = 0; net.next = 0; while (sys.list.length) sys.remove(sys.list[0]); cast = []; nid = 0; time = 0; };
@@ -112,6 +158,12 @@ const kill = (a, dx, dy, dz, f, part) => { if (!a.alive) return; a.alive = false
 const go = (o) => (a, t) => { const c = a.cmd; c.mx = o.mx || 0; c.mz = o.mz === undefined ? 0 : o.mz; c.walk = !!o.walk; c.sprint = !!o.sprint; c.crouch = !!o.crouch; c.ads = !!o.ads; c.lean = o.lean || 0; c.pitch = o.pitch || 0; if (o.also) o.also(a, t); };
 const S = {
   idle: { dur: 3, run: go({}) },
+  stand: { dur: 3, run: go({}) },
+  ads: { dur: 3, run: go({ ads: true }) },
+  peekL: { dur: 3, run: go({ ads: true, lean: -1 }) },
+  peekR: { dur: 3, run: go({ ads: true, lean: 1 }) },
+  burst: { dur: 2, run: (a, t) => { a.cmd.ads = true; a.cmd.fire = t > 0.5 && t < 1.3; } },
+  hipburst: { dur: 2, run: (a, t) => { a.cmd.fire = t > 0.5 && t < 1.3; } },
   walk: { z: 6, dur: 4, run: go({ mz: 1, walk: true }) },
   jog: { z: 14, dur: 4, run: go({ mz: 1 }) },
   sprint: { z: 18, dur: 4, run: go({ mz: 1, sprint: true }) },
@@ -166,7 +218,7 @@ const S = {
 function begin(name, o = {}) {
   clear();
   const s = S[name];
-  const a = actor(s.x || 0, s.y || 0, s.z || 0, s.yaw || 0, o.weapon || 'sokol', o.sight || 'iron');
+  const a = actor(s.x || 0, s.y || 0, s.z || 0, s.yaw || 0, o.weapon || 'sokol', o.sight || 'iron', o.mods || null, o.who || 'T');
   a.cmd.yaw = s.yaw || 0;
   if (s.start) s.start(a);
   cast = [a];
@@ -337,6 +389,40 @@ const T = window.T = {
     }
     return ev;
   },
+  /**
+   * Contact sheet of poses. cells: [{ s: scenario, t: seconds, weapon, view, mods, y, dist, note }], `cols` per row.
+   * The camera looks at the chest, so that hands, stock, cheek and shoulders can be judged.
+   */
+  poses(cells, o = {}) {
+    const cols = o.cols || 6, W = Math.floor(innerWidth / cols), rows = Math.ceil(cells.length / cols), Hh = o.h || Math.floor(innerHeight / rows);
+    out.width = W * cols; out.height = Hh * rows; size(W, Hh);
+    cells.forEach((c, k) => {
+      const q = { ...o, ...c }, name = q.s || 'stand', s = S[name], a = begin(name, q), n = Math.round((q.t ?? 1) * 120);
+      for (let f = 0; f < n; f++) step(1 / 120, s.run);
+      const p = a.sm.P, v = q.view || 'side';
+      look(p[J.SP2 * 3], a.body.y + (q.y ?? 1.2), p[J.SP2 * 3 + 2], (typeof v === 'number' ? v : VIEW[v]) + (s.yaw || 0), q.dist || 3.2, q.fov || 26, q.pitch ?? -0.05);
+      R.fixedScale = 1; draw(); draw();
+      const x = (k % cols) * W, y = Math.floor(k / cols) * Hh;
+      cx.drawImage(canvas, 0, 0, canvas.width, canvas.height, x, y, W, Hh);
+      cx.fillStyle = '#b00'; cx.font = 'bold 11px sans-serif'; cx.fillText(q.note || `${q.weapon || ''} ${name} ${v}`, x + 4, y + 12); cx.strokeStyle = '#888'; cx.strokeRect(x + 0.5, y + 0.5, W, Hh);
+    });
+    return errors.slice(0, 3);
+  },
+  /** One aimed shot, or a burst: how far gun, shoulder, chest and head travel (cm, degrees) and when each peaks (ms). */
+  kick(weapon, o = {}) {
+    const a = begin('stand', { weapon, ...o }), sm = a.sm, p = sm.P, ads = !o.hip, fw = () => { const f = Math.atan2(sm.W[7] * -1, 1); return f * 57.3; };
+    const run = (fire) => (q) => { q.cmd.ads = ads; q.cmd.fire = fire; q.cmd.mx = o.move ? 1 : 0; };
+    for (let f = 0; f < 170; f++) step(1 / 120, run(false));
+    const at = (j) => p[j * 3 + 2] - a.body.z, base = { gun: sm.O[2] - a.body.z, sho: at(J.SHR), chest: at(J.NEK), head: at(J.HED), hip: at(J.PEL) }, up0 = fw(), max = {};
+    let climb = 0, wob = [];
+    for (let f = 0; f < (o.auto ? 120 : 90); f++) {
+      step(1 / 120, run(o.auto ? true : f < 3));
+      const now = { gun: sm.O[2] - a.body.z, sho: at(J.SHR), chest: at(J.NEK), head: at(J.HED), hip: at(J.PEL) };
+      for (const k in now) { const d = (now[k] - base[k]) * 100; if (!max[k] || d > max[k][0]) max[k] = [+d.toFixed(1), Math.round(f / 0.12)]; }
+      const u = fw() - up0 - (a.pitch * 57.3); climb = Math.max(climb, u); wob.push(Math.atan2(-sm.W[6], sm.W[8]) * -57.3 + a.yaw * 57.3);
+    }
+    return `${weapon}: ` + Object.entries(max).map(([k, v]) => `${k} ${v[0]}cm@${v[1]}`).join(' ') + ` rise ${climb.toFixed(1)}deg swing ${(Math.max(...wob) - Math.min(...wob)).toFixed(1)}deg`;
+  },
   /** Several filmstrips under each other: [[name, options], ...], ten moments each. */
   multi(list, h = 225) {
     const keep = document.createElement('canvas'), k = keep.getContext('2d');
@@ -396,4 +482,38 @@ const T = window.T = {
   },
   joint(i) { const p = cast[0].sm.P; return [p[i * 3], p[i * 3 + 1], p[i * 3 + 2]].map((v) => +v.toFixed(3)); },
 };
-R.warmup().then(() => { T.ready = true; });
+/** Fixed sheets for a browser without a console: stickman.html?sheet=holds */
+const SHEETS = {
+  holds: () => T.poses([['sokol', 'Kuba'], ['puchacz', 'Ola'], ['orzel', 'Iga'], ['zuraw', 'Bartek'], ['kruk', 'Zenek'], ['jaskolka', 'Mietek']].flatMap(([weapon, who]) => [['ads', 'side'], ['ads', 'front'], ['ads', 'ql'], ['stand', 'q']].map(([s, view]) => ({ weapon, who, s, view, y: 1.12, dist: 3.1 }))), { cols: 8 }),
+  people: () => T.poses(['Ola', 'Bartek', 'Zenek', 'Iga', 'Kuba', 'Mietek', 'Hania', 'Wiktor'].flatMap((who, i) => [{ who, s: 'stand', view: 'q', y: 0.93, dist: 4.4, weapon: WEAPON_IDS[(i * 5) % 18] }, { who, s: 'adswalk', view: 'side', t: 1.6, y: 0.93, dist: 4.4, weapon: WEAPON_IDS[(i * 7 + 3) % 18] }]), { cols: 8 }),
+  close: () => T.poses([['sokol', 'Kuba', 'ql'], ['puchacz', 'Iga', 'ql'], ['kruk', 'Ola', 'ql'], ['sokol', 'Bartek', 'q'], ['orzel', 'Mietek', 'side'], ['szpak', 'Zenek', 'q']].map(([weapon, who, view]) => ({ weapon, who, view, s: 'ads', y: 1.36, dist: 1.9 })), { cols: 3 }),
+  /** Everyday movement in the real drawing. */
+  moves: () => T.poses(['walk', 'jog', 'sprint', 'strafeL', 'crouchwalk', 'peekR', 'turnfast', 'jump', 'throw', 'melee', 'hit', 'back', 'die', 'diehead', 'diejog', 'stairsup', 'stairsdown', 'mantle'].map((s, i) => ({ s, t: [1.6, 1.72, 1.7, 1.5, 1.6, 1.2, 0.62, 0.78, 0.5, 0.45, 0.47, 1.4, 0.75, 2.5, 2.4, 1.9, 2.1, 0.95][i], view: ['side', 'q', 'side', 'front', 'q', 'back'][i % 6], who: ['Ola', 'Bartek', 'Hania', 'Iga', 'Kuba', 'Wiktor', 'Zenek'][i % 7], weapon: WEAPON_IDS[(i * 7) % 18], y: i >= 12 && i < 15 ? 0.5 : 0.95, dist: 4.8, pitch: i >= 12 && i < 15 ? -0.3 : -0.05 })), { cols: 6 }),
+  /** Throwing and stabbing, step by step. */
+  acts: () => T.poses([['throw', 'kruk'], ['throw', 'sokol'], ['melee', 'szpak']].flatMap(([s, weapon]) => [0.15, 0.3, 0.45, 0.6, 0.75, 0.9].map((t) => ({ s, weapon, t: s === 'melee' ? t * 0.7 : t + 0.1, view: 'q', y: 1.1, dist: 3.6, who: 'Iga' }))), { cols: 6 }),
+  /** Fitted parts, and magazines on their way out and in. */
+  mods: () => T.poses([
+    ...['none', 'vertical', 'angled', 'stubby'].map((grip) => ({ weapon: 'sokol', s: 'ads', view: 'ql', mods: { grip, muzzle: 'brake' }, note: grip })), { weapon: 'jaskolka', s: 'ads', view: 'ql', mods: { grip: 'vertical', mag: 'ext', muzzle: 'suppressor' } }, { weapon: 'kos', s: 'ads', view: 'ql' },
+    ...[['sokol', 'ext'], ['jastrzab', 'fast'], ['orlik', 'std'], ['szpak', 'ext'], ['orzel', 'std'], ['bocian', 'ext']].map(([weapon, mag]) => ({ weapon, s: 'reload', view: 'ql', t: 0.75, mods: { mag }, note: `${weapon} reload ${mag}` })),
+    ...['kruk', 'dudek', 'puchacz', 'zuraw', 'puchacz', 'orzel'].map((weapon, i) => ({ weapon, s: i < 4 ? 'reload' : 'cycle', view: 'ql', t: i < 4 ? [1.1, 0.9, 1.0, 1.6][i] : 0.55, note: `${weapon} ${i < 4 ? 'reload' : 'cycle'}` })),
+  ].map((c, i) => ({ who: ['Ola', 'Bartek', 'Zenek', 'Iga', 'Kuba', 'Hania'][i % 6], y: 1.3, dist: 2.5, ...c })), { cols: 6 }),
+  /** A row of different people as seen at `m` metres, cut out of the middle of a full picture and enlarged. */
+  far: () => {
+    const rows = [12, 20, 30], W = innerWidth, H = innerHeight, k = 3;
+    out.width = W; out.height = H; size(W, H); cx.imageSmoothingEnabled = false;
+    rows.forEach((m, r) => {
+      clear();
+      for (let i = 0; i < 7; i++) cast.push(actor((i - 3) * 1.3 * (m / 20), 0, 0, [0, Math.PI, 2, -1, 0.6, 3.6, 1.4][i], WEAPON_IDS[(i * 5) % 18], 'iron', null, ['Ola', 'Bartek', 'Zenek', 'Iga', 'Kuba', 'Mietek', 'Hania'][i]));
+      cam.x = 0; cam.y = 1.6; cam.z = m;
+      for (let f = 0; f < 60; f++) step(1 / 120, null);
+      look(0, 1, 0, 0, m, 74, -0.02); R.fixedScale = 1; draw(); draw();
+      const w = canvas.width / k, h = canvas.height / k / 1.0, sh = h / 3 * 1, s = canvas.width / W;
+      cx.drawImage(canvas, (canvas.width - w) / 2, canvas.height / 2 - sh / 2, w, sh, 0, r * H / 3, W, H / 3); cx.fillStyle = '#b00'; cx.fillText(m + ' m', 6, r * H / 3 + 14);
+    });
+  },
+};
+R.warmup().then(() => {
+  T.ready = true;
+  const sheet = new URLSearchParams(location.search).get('sheet');
+  if (SHEETS[sheet]) { SHEETS[sheet](); document.title = 'gotowe ' + errors.join(' | '); }
+});

@@ -2,13 +2,14 @@
 // `auth` (offline or host) decides damage, deaths, spawns and score; clients show the result.
 import * as THREE from 'three';
 import { clamp, clamp01, damp, lerp, wrapAngle, dirFromAngles, Rng, rng, DEG, TAU } from '../core/math.js';
-import { WEAPONS, WEAPON_IDS, MELEE, THROWABLES, damageAt, modsOf, modChoices, tunedDef } from '../weapons/defs.js';
-import { World } from '../world/world.js';
+import { WEAPONS, WEAPON_IDS, MELEE, THROWABLES, damageAt, modsFromBits, modsOf, modChoices, tunedDef } from '../weapons/defs.js';
+import { World, LightField } from '../world/world.js';
 import { NavGrid } from '../world/nav.js';
 import { buildMap, MAPS } from '../world/maps.js';
 import { BotBrain } from '../ai/bots.js';
-import { Actor } from './actor.js';
+import { Actor, stepLoudness } from './actor.js';
 import { Packer, Track, unpack } from '../net/net.js';
+import { preloadVariant } from '../chars/stickman.js';
 
 export const COLORS = ['#c8402f', '#2f68b5', '#3b8a4a', '#d9862a', '#7a4fa3', '#1f8f93', '#c65a8a', '#8a6236', '#5d6b78', '#a3a02c'];
 export const MODES = {
@@ -21,14 +22,25 @@ const BOT_NAMES = ['Gryzak', 'Rysik', 'Gumka', 'Kleks', 'Temperówka', 'Kresków
 const COUNTDOWN = 3, ROUND_END = 4.5;
 // Wounds close by themselves where people live longer than one round: fully in waves, only partly in free-for-all.
 const REGEN = { waves: { wait: 3.5, rate: 16, top: 100 }, ffa: { wait: 6, rate: 6, top: 60 } };
-const LOUD = { shot: 60, quiet: 14, step: 13 };
+// How far a sound makes a bot turn its head in the open, metres. A step is multiplied by its loudness: a sprint counts
+// at 21 m, a jog at 14, aimed steps at 4, a crouch at 3, the walk key at 2.
+const LOUD = { shot: 60, quiet: 14, step: 21, reload: 7, torch: 3 };
+const FLOOR_LOUD = { metal: 1.25, wood: 1.12, glass: 1.3, tile: 1.06, dirt: 0.8, carpet: 0.55 };
+// Brightness of a muzzle flash by class; multiplied by what the muzzle device does to it.
+const FLASH = { pistol: 0.6, smg: 0.6, rifle: 1, shotgun: 1.5, marksman: 1.2, sniper: 1.4, lmg: 1.05 };
+const TORCH_OWN = 28, TORCH_RANGE = 26, TORCH_COS = 0.885;
 
 const hitW = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thickness: 0 };
 const hitA = { t: 0, part: 'torso' };
 const _o = new THREE.Vector3(), _d = new THREE.Vector3(), _v = new THREE.Vector3(), _q = new THREE.Quaternion(), _e = new THREE.Vector3();
 const eye = { x: 0, y: 0, z: 0 };
+const _lp = new THREE.Vector3(), _ld = new THREE.Vector3();
 const shotRng = new Rng(1);
 const pose = new Float32Array(12);
+const SIGHTS = ['iron', 'dot', 'holo', 'scope'];
+// One shot at a time: the options for the audio engine are filled in, not allocated.
+const SHOT = { own: false, suppressed: false, muzzle: 'none', flash: 1 };
+const STEP = { reach: 0, gait: 0 };                  // gait: 0 sneak, 1 crouch, 2 walk or jog, 3 run
 const PART = ['head', 'torso', 'arm', 'leg'];
 
 const cleanName = (s) => String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 16) || 'Patyczak';
@@ -62,8 +74,10 @@ export class Game {
     this.actors = []; this.byId = new Map(); this.local = null;
     this.map = null; this.mapGroup = null; this.nav = null; this.mapId = '';
     this.running = false; this.auth = true; this.attract = false;
-    this.phase = 'idle'; this.phaseT = 0; this.time = 0; this.round = 0; this.scores = new Map();
-    this.env = { world: this.world, nav: null, fx: this.fx, actors: this.actors, mode: 'ffa', pois: [], time: 0, isEnemy: (a, b) => a.team !== b.team };
+    this.phase = 'idle'; this.phaseT = 0; this.time = 0; this.lampOff = 0; this.lampT = 0; this.round = 0; this.scores = new Map();
+    this.env = { world: this.world, nav: null, fx: this.fx, actors: this.actors, mode: 'ffa', pois: [], time: 0, isEnemy: (a, b) => a.team !== b.team, dark: 0, light: null, flashes: new Float64Array(8 * 5).fill(-1e9) };
+    this.dark = 0; this.flashI = 0; this.beamT = 0; this.spotT = 0;
+    this.spots = [null, null, null]; this.spotK = new Float32Array(3); this.spotLit = [false, false, false, false];
     this.packer = new Packer(); this.sendT = 0; this.epoch = 0; this.shotSeed = 1;
     this.flash = 0; this.hurtFx = 0; this.suppress = 0; this.exposure = 1; this.indoor = 0; this.probeT = 0; this.lookIndoor = 0;
     this.specId = -1; this.specT = 0; this.specYaw = 0; this.ammoShow = 0; this.hudState = {};
@@ -92,12 +106,22 @@ export class Game {
     this.renderer.setEnvironment(this.map, this.world);
     this.nav = null; this.mapId = id; this.duelSets = null; this.lastSet = '';
     this.env.pois = this.map.pois;
-    this.env.small = MAPS.some((m) => m.id === id && m.size === 'duel');
+    const entry = MAPS.find((m) => m.id === id);
+    this.env.small = !!entry && entry.size === 'duel';
+    // How much of the daylight is missing here, 0..1. The map data knows best; the list entry only says yes or no.
+    const d = this.map.dark ?? (entry ? entry.dark : 0);
+    this.dark = this.env.dark = d === true ? 1 : clamp01(+d || 0);
+    this.env.light = new LightField(this.world, this.map, this.dark);
+    this.env.flashes.fill(-1e9);
+    // Steps and shots are heard along the corridors, so the grid is needed even where no bot walks.
+    this.ensureNav();
+    if (this.audio.setWorld) this.audio.setWorld(this.world, this.nav, this.map);
   }
   ensureNav() {
     if (!this.nav) { this.nav = new NavGrid(this.world, this.map.bounds); this.nav.build(); }
     this.env.nav = this.nav;
   }
+
 
   // ------------------------------------------------------------------ match lifecycle
   /**
@@ -115,18 +139,27 @@ export class Game {
       const kind = p.id === localId ? 'local' : p.kind === 'bot' && auth ? 'bot' : 'remote';
       const a = new Actor(p.id, kind, p, this.world, this);
       a.epoch = 0; a.human = p.kind !== 'bot'; a.link = p.link ?? -1; a.baseSkill = clamp01(p.skill ?? 0.5);
+      a.torch = this.dark > 0; a.lit = false; a.litW = null; a.remoteKey = -1;
       a.sm = this.stickmen.create({ color: p.color, name: p.name });
+      // Every weapon is built with its parts now, not when somebody first draws it.
+      const kit = a.loadout; if (kit) for (const id of [kit.primary, kit.secondary]) if (WEAPONS[id]) preloadVariant(id, modsOf(kit, id));
       a.sm.state.visible = false;
       a.track = new Track(); a.stepMemo = 0; a.prevAction = 'none'; a.respawnT = 0; a.lastSeen = 0; a.shotBudget = 6; a.airV = 0; a.meleeAt = -1;
       if (kind === 'bot') a.brain = new BotBrain(a, this.env, a.baseSkill);
       this.actors.push(a); this.byId.set(a.id, a);
       if (kind === 'local') this.local = a;
     }
-    if (this.local) this.player.attach(this.local);
+    if (this.local) {
+      this.player.attach(this.local);
+      if (this.viewmodel.setColor && /^#[0-9a-f]{6}$/i.test(this.local.color)) this.viewmodel.setColor(parseInt(this.local.color.slice(1), 16));   // the wristband
+    }
+    this.env.flashes.fill(-1e9);
+    if (this.ui.night) this.ui.night(this.dark > 0.4);
+    if (this.dark > 0.4 && this.local && this.ui.torchHint) this.ui.torchHint(this.local.weapon.mods.light);
     this.judge = false; this.overtime = false;
     this.scores.clear();
     for (const a of this.actors) this.scores.set(a.team, 0);
-    this.running = true; this.round = 0; this.wave = 0; this.time = 0; this.hurtFx = 0; this.flash = 0; this.suppress = 0;
+    this.running = true; this.round = 0; this.wave = 0; this.time = 0; this.lampOff = 0; this.lampT = 0; this.hurtFx = 0; this.flash = 0; this.suppress = 0;
     this.input.enabled = !attract && !!this.local;
     if (!attract) this.audio.ambience(cfg.map);
     if (auth) this._beginRound(); else this.phase = 'wait';
@@ -138,6 +171,8 @@ export class Game {
     this.fx.clear(); this.projectiles.clear();
     this.running = false; this.phase = 'idle'; this.input.enabled = false; this.specId = -1;
     this.player.attach(null); this.viewmodel.visible = false;
+    this.spots.fill(null); this.spotK.fill(0);
+    for (let i = 0; i < 4; i++) if (this.spotLit[i]) { this.spotLit[i] = false; this.renderer.setSpot(i, false); }
   }
 
   removePlayer(id) {
@@ -250,6 +285,13 @@ export class Game {
           all.push({ key: k + ':' + mask, pick, near, seen });
         }
       });
+      if (!all.length) {
+        // A map without prepared duel sets still has to be playable: far corners, out of sight.
+        const pick = [];
+        for (let i = 0; i < n; i++) pick.push(this._farSpawn(this.map.spawns.ffa, pick, pick));
+        this.duelSets[n] = null;
+        return pick;
+      }
       const least = Math.min(...all.map((q) => q.seen)), hidden = all.filter((q) => q.seen === least), far = Math.max(...hidden.map((q) => q.near));
       for (const q of hidden) if (q.near >= far * 0.62) list.push(q);
     }
@@ -276,7 +318,7 @@ export class Game {
       case 'duel': return `Ostatni na nogach bierze rundę. Gramy do ${this.target}.`;
       case 'teams': return `Wyeliminuj drugą drużynę. Gramy do ${this.target}.`;
       case 'waves': return `Przetrwajcie razem. Cel: fala ${this.target}.`;
-      default: return `Kto pierwszy trafi ${this.target} razy, wygrywa.`;
+      default: return `Wygrywa ten, kto pierwszy wyeliminuje ${this.target} osób.`;
     }
   }
   _spawnActor(s, epoch) {
@@ -375,6 +417,8 @@ export class Game {
   update(dt, controls) {
     if (!this.running) return;
     this.time += dt; this.env.time = this.time; this.frameDt = dt;
+    this.env.light.tick(this.time + this.lampOff);
+    if (this.audio.setLampClock) this.audio.setLampClock(this.time + this.lampOff);
     this._phases(dt);
     if (!this.running) return;
     const me = this.local;
@@ -410,6 +454,7 @@ export class Game {
     this.projectiles.update(dt);
     if (this.judge) this._checkRound();
     this._camera(dt);
+    this._beams(dt);
     const cam = this.renderer.camera;
     this.stickmen.update(dt, cam.position.x, cam.position.y, cam.position.z);
     this.fx.update(dt, cam);
@@ -500,8 +545,9 @@ export class Game {
   _pose(a) {
     const s = a.sm.state, b = a.body, w = a.weapon;
     s.x = b.x; s.y = b.y; s.z = b.z; s.yaw = a.yaw; s.pitch = a.pitch; s.vx = b.vx; s.vy = b.vy; s.vz = b.vz;
-    s.crouch = a.crouch; s.lean = a.lean; s.grounded = b.grounded; s.ads = a.ads; s.sprint = a.sprint;
+    s.crouch = a.crouch; s.lean = a.lean; s.grounded = b.grounded; s.ads = a.ads; s.sprint = a.sprint; s.brace = a.brace();
     s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.mods = w.mods; s.light = w.light;
+    if (w.light !== a.lit || w !== a.litW) this._torchClick(a, w);
     if (a.kind !== 'remote') { s.action = a.action(); s.actionT = a.actionT(); }
     if (a.alive) s.visible = a !== this.local;
   }
@@ -517,8 +563,15 @@ export class Game {
     b.vx = pose[5]; b.vy = pose[6]; b.vz = pose[7]; a.crouch = pose[8]; a.lean = pose[9]; a.ads = pose[10]; a.sprint = pose[11];
     b.grounded = m.grounded; b.height = lerp(1.78, 1.15, a.crouch);
     const id = WEAPON_IDS[m.weapon] || 'szpak';
-    if (a.weapon.id !== id) a.weapon = a.slots[WEAPONS[id].slot] && a.slots[WEAPONS[id].slot].id === id ? a.slots[WEAPONS[id].slot] : { ...a.weapon, id, def: WEAPONS[id] };
-    a.weapon.sight = m.sight; a.weapon.suppressor = m.suppressor; a.weapon.light = m.light;
+    // The packet names the weapon and every part on it, so a new loadout shows without another message.
+    const key = m.weapon << 10 | m.mods << 2 | Math.max(0, SIGHTS.indexOf(m.sight));
+    if (a.remoteKey !== key || a.weapon.id !== id) {
+      a.remoteKey = key;
+      const mods = modsFromBits(id, m.mods, m.sight), own = a.slots[WEAPONS[id].slot], w = own && own.id === id ? own : { ...a.weapon };
+      w.id = id; w.mods = mods; w.def = tunedDef(id, mods); w.sight = mods.sight; w.suppressor = mods.suppressor;
+      a.weapon = w;
+    }
+    a.weapon.light = m.light; a.weapon.laser = m.laser;
     const s = a.sm.state;
     s.action = m.action; s.actionT = m.actionT;
     if (m.action !== a.prevAction) { a.prevAction = m.action; a.actionMark = 0; }
@@ -531,7 +584,7 @@ export class Game {
     if (b.grounded && sp > 0.4) {
       a.stepMemo += sp * dt;
       const stride = sp / (1.35 + 0.28 * sp);
-      if (a.stepMemo >= stride) { a.stepMemo -= stride; this.onStep(a, clamp01((sp - 0.6) / 5) * (1 - 0.55 * a.crouch)); }
+      if (a.stepMemo >= stride) { a.stepMemo -= stride; this.onStep(a, stepLoudness(sp, a.crouch)); }
     }
     if (!b.grounded) a.airV = Math.max(a.airV, -b.vy);
     else { if (!was) this.onLand(a, Math.max(1.5, a.airV)); a.airV = 0; }
@@ -543,15 +596,49 @@ export class Game {
   onEquip(a) {
     if (a === this.local) {
       const w = a.weapon;
-      this.viewmodel.equip(w.id, { ...w.mods, laser: w.laser, light: w.light });
+      // The parts that are fitted; whether laser and torch are switched on is told separately.
+      this.viewmodel.equip(w.id, w.mods);
+      if (this.viewmodel.setLaser) this.viewmodel.setLaser(w.laser);
+      if (this.viewmodel.setLight) this.viewmodel.setLight(w.light);
+      if (this.audio.setWeapon) this.audio.setWeapon(w.def);
       this.ammoShow = 1.4;
     } else if (this.running && a.kind === 'bot') this.audio.foley('draw', 0.35, _v.set(a.body.x, a.body.y + 1.2, a.body.z));
   }
+  /** loud: stepLoudness(). A sneak stays a sneak: what the ear gets falls off as steeply as what the bots get. */
   onStep(a, loud) {
-    const b = a.body, own = a === this.local;
-    this.audio.footstep(b.groundMat || 'concrete', b.x, b.y, b.z, 0.25 + 0.75 * loud, own);
+    const b = a.body, own = a === this.local, mat = b.groundMat || 'concrete';
+    STEP.reach = 28 * loud * (FLOOR_LOUD[mat] || 1);
+    STEP.gait = a.crouch > 0.5 ? 1 : loud < 0.12 ? 0 : loud < 0.8 ? 2 : 3;
+    this.audio.footstep(mat, b.x, b.y, b.z, loud, own, STEP);
     if (own) { this.player.onStep(loud); this.viewmodel.footstep(loud); }
-    if (this.auth && loud > 0.12) this._noise(b.x, b.y + 0.2, b.z, LOUD.step * loud, a);
+    if (this.auth) this._noise(b.x, b.y + 0.2, b.z, LOUD.step * loud * (FLOOR_LOUD[mat] || 1), a);
+  }
+  /** Torches change hands and state in one place for everybody: here the switch clicks. */
+  _torchClick(a, w) {
+    const same = w === a.litW;
+    a.lit = w.light; a.litW = w;
+    if (a === this.local && this.viewmodel.setLight) this.viewmodel.setLight(w.light);
+    if (!same || !a.alive || this.attract || this.phase === 'countdown') return;
+    if (a === this.local) this.audio.foley('light', 0.6); else this.audio.foley('light', 0.55, _v.set(a.body.x, a.body.y + 1.3, a.body.z));
+    if (this.auth) this._noise(a.body.x, a.body.y + 1.2, a.body.z, LOUD.torch, a);
+  }
+  /** The torch key. Returns false when there is nothing to switch. */
+  toggleTorch() {
+    const a = this.local;
+    if (!a || !a.alive) return false;
+    if (!a.weapon.mods.light) { this.ui.toast('Ta broń nie ma latarki. Zamontujesz ją w arsenale.'); return false; }
+    a.setTorch(!a.weapon.light);
+    return true;
+  }
+  /** The laser key. */
+  toggleLaser() {
+    const a = this.local;
+    if (!a || !a.alive) return false;
+    if (!a.weapon.mods.laser) { this.ui.toast('Ta broń nie ma lasera. Zamontujesz go w arsenale.'); return false; }
+    a.weapon.laser = !a.weapon.laser;
+    this.audio.foley('safety', 0.4);
+    if (this.viewmodel.setLaser) this.viewmodel.setLaser(a.weapon.laser);
+    return true;
   }
   onLand(a, v) {
     const b = a.body, own = a === this.local;
@@ -567,7 +654,10 @@ export class Game {
     if (a === this.local) this.player.onMantle();
   }
   onDry(a) { if (a === this.local) { this.viewmodel.dryFire(); this.ammoShow = 2; this.audio.dry(); } else this.audio.foley('safety', 0.5, _v.set(a.body.x, a.body.y + 1.3, a.body.z)); }
-  onReload(a, empty, dur, shells) { if (a === this.local) this.viewmodel.startReload(empty, dur, shells); else if (a.kind === 'bot') this.audio.foley('magOut', 0.7, _v.set(a.body.x, a.body.y + 1.2, a.body.z)); }
+  onReload(a, empty, dur, shells) {
+    if (a === this.local) this.viewmodel.startReload(empty, dur, shells); else if (a.kind === 'bot') this.audio.foley('magOut', 0.7, _v.set(a.body.x, a.body.y + 1.2, a.body.z));
+    if (this.auth) this._noise(a.body.x, a.body.y + 1.2, a.body.z, LOUD.reload, a);
+  }
   onReloadEnd(a, cancelled) {
     if (a === this.local) { if (cancelled) this.viewmodel.cancelReload(); this.ammoShow = 1.6; } else if (!cancelled && a.kind === 'bot') this.audio.foley('magIn', 0.7, _v.set(a.body.x, a.body.y + 1.2, a.body.z));
   }
@@ -591,7 +681,7 @@ export class Game {
     if (!best) return;
     const dx = Math.sin(a.yaw) * -1, dz = -Math.cos(a.yaw);
     const back = (-Math.sin(best.yaw) * dx - Math.cos(best.yaw) * dz) > 0.45;
-    this.fx.ink(best.body.x - dx * 0.15, best.body.y + 1.2, best.body.z - dz * 0.15, dx, 0.1, dz, 0.8);
+    this.fx.ink(best.body.x - dx * 0.15, best.body.y + 1.2, best.body.z - dz * 0.15, dx, 0.1, dz, 0.8, a.color);
     this.audio.bodyHit(best.body.x, best.body.y + 1.2, best.body.z, false);
     this._claim(a, best, MELEE.dmg * (back ? MELEE.backMul : 1), MELEE.id, false, 'torso', dx, 0.1, dz);
   }
@@ -669,16 +759,18 @@ export class Game {
   _shoot(a, weaponId, quiet, o, d, spread, seed, claims) {
     const def = a.weapon.id === weaponId ? a.weapon.def : WEAPONS[weaponId], own = a === this.local;
     const ox = o.x, oy = o.y, oz = o.z, dx0 = d.x, dy0 = d.y, dz0 = d.z;
-    this.audio.gunshot(def, ox, oy, oz, { own, suppressed: quiet });
+    SHOT.own = own; SHOT.suppressed = quiet; SHOT.muzzle = quiet ? 'suppressor' : a.weapon.id === weaponId ? a.weapon.mods.muzzle : 'none'; SHOT.flash = def.flash || 1;
+    this.audio.gunshot(def, ox, oy, oz, SHOT);
     if (!own) a.sm.fire();
     _o.set(ox, oy, oz); _v.set(dx0, dy0, dz0);
-    this.fx.muzzle(_o, _v, (quiet ? 0.35 : 1) * (def.cls === 'pistol' ? 0.75 : def.cls === 'shotgun' || def.cls === 'sniper' ? 1.4 : 1), own);
+    this.fx.muzzle(_o, _v, (quiet ? 0.35 : 1) * (def.cls === 'pistol' ? 0.75 : def.cls === 'shotgun' || def.cls === 'sniper' ? 1.4 : 1), own, def, SHOT.muzzle);
+    if (this.auth && this.dark > 0) this._flashSeen(a, ox, oy, oz, (quiet ? 0.08 : def.flash || 1) * (FLASH[def.cls] || 1));
     if (!own && !def.cycle && def.reload.style !== 'cylinder' && def.reload.style !== 'break') {
       _e.set(-dz0 * 2 + rng.range(-0.4, 0.4), 1.6, dx0 * 2 + rng.range(-0.4, 0.4));
       _v.set(ox - dx0 * 0.4, oy, oz - dz0 * 0.4);
       this.fx.shell(_v, _e, def.cls === 'pistol' || def.cls === 'smg' ? 'pistol' : def.cls === 'shotgun' ? 'shotgun' : 'rifle');
     }
-    if (this.auth) this._noise(ox, oy, oz, quiet ? LOUD.quiet : LOUD.shot, a);
+    if (this.auth) this._noise(ox, oy, oz, quiet ? LOUD.quiet : LOUD.shot * (SHOT.muzzle === 'brake' ? 1.15 : 1), a);
     shotRng.s = seed;
     // Basis around the bore for the spread cone.
     let ux = -dz0, uz = dx0; const ul = Math.hypot(ux, uz) || 1; ux /= ul; uz /= ul;
@@ -734,7 +826,7 @@ export class Game {
       }
       if (!wall) break;
       this.fx.impact(x, y, z, hitW.nx, hitW.ny, hitW.nz, hitW.mat, def.dmg > 50, a.color);
-      if (index < 3) this.audio.impact(hitW.mat, x, y, z);
+      if (index < 3) this.audio.impact(hitW.mat, x, y, z, def.dmg > 50);
       const graze = -(dx * hitW.nx + dy * hitW.ny + dz * hitW.nz);
       const hard = hitW.mat === 'metal' || hitW.mat === 'concrete' || hitW.mat === 'brick' ? 2.4 : hitW.mat === 'glass' ? 0.1 : 1;
       const thick = hitW.thickness * hard;
@@ -747,7 +839,7 @@ export class Game {
       x += dx * step; y += dy * step; z += dz * step; travelled += step; skip = null;
       if (this.world.raycast(x + dx * 0.02, y + dy * 0.02, z + dz * 0.02, -dx, -dy, -dz, 0.1, hitW, 'bullets')) this.fx.impact(x, y, z, hitW.nx, hitW.ny, hitW.nz, mat, false, a.color);
     }
-    if (def.pellets === 1 || index % 3 === 0) this.fx.tracer(ox, oy, oz, ex, ey, ez, def.velocity, a.color);
+    this.fx.tracer(ox, oy, oz, ex, ey, ez, def.velocity, a.color);
   }
 
   _nearMiss(x, y, z, dx, dy, dz, max, from) {
@@ -759,6 +851,95 @@ export class Game {
     this.audio.whizz(x + dx * t, y + dy * t, z + dz * t);
     this.suppress = Math.min(1, this.suppress + 0.34 * (1 - d / 2.4));
     this.player.addTrauma(0.12 * (1 - d / 2));
+  }
+
+  /** In the dark a shot is a lamp: it shows the shooter to everybody who looks his way, and lights up what is near. */
+  _flashSeen(a, x, y, z, power) {
+    const f = this.env.flashes, i = this.flashI;
+    f[i] = x; f[i + 1] = y; f[i + 2] = z; f[i + 3] = this.time; f[i + 4] = power;
+    this.flashI = (i + 5) % f.length;
+    if (power < 0.12) return;
+    for (let k = 0; k < this.actors.length; k++) {
+      const t = this.actors[k];
+      if (t.brain && t.alive && t !== a && t.team !== a.team && t.brain.sawFlash) t.brain.sawFlash(x, y, z, power, a);
+    }
+  }
+
+  // ------------------------------------------------------------------ torches
+  /** Where every burning torch lands: what the bots notice on the walls and what decides which beams get drawn. */
+  _beams(dt) {
+    this.beamT -= dt;
+    if (this.beamT > 0) return;
+    this.beamT = 0.09;
+    for (let i = 0; i < this.actors.length; i++) {
+      const a = this.actors[i], q = a.beam;
+      q.on = a.alive && !a.gone && a.weapon.light;
+      if (!q.on) continue;
+      dirFromAngles(a.yaw, a.pitch, _ld);
+      const ey = a.eyeY(), d = this.world.raycast(a.body.x, ey, a.body.z, _ld.x, _ld.y, _ld.z, TORCH_RANGE, hitW, 'sight') ? Math.max(0, hitW.t - 0.12) : TORCH_RANGE;
+      q.x = a.body.x + _ld.x * d; q.y = ey + _ld.y * d; q.z = a.body.z + _ld.z * d; q.d = d;
+    }
+  }
+  /** Lamp of a drawn figure: position and direction in the world. */
+  _lamp(a, pos, dir) {
+    if (a.sm.lamp) a.sm.lamp(pos, dir); else a.sm.muzzle(pos, dir);
+    if (!Number.isFinite(pos.x + dir.x) || !(dir.lengthSq() > 0.2)) { pos.set(a.body.x, a.eyeY() - 0.1, a.body.z); dirFromAngles(a.yaw, a.pitch, dir); }
+    const y = a.eyeY();
+    if (!this.world.losClear(a.body.x, y, a.body.z, pos.x, pos.y, pos.z)) pos.set(a.body.x, y, a.body.z);       // muzzle poked through a wall
+  }
+  /**
+   * Hands the burning torches to the renderer, once per drawn frame: slot 0 is the one in our own hands (or of the
+   * person we watch), 1..3 the three others that change this picture most.
+   */
+  torches(dt) {
+    const R = this.renderer, cam = R.camera, c = cam.position, me = this.local;
+    if (!this.running) return;
+    let first = null;
+    if (me && (me.alive || this.specT > 0)) {
+      if (me.alive && me.weapon.light && this.player.scope < 0.9) {
+        first = me;
+        if (this.viewmodel.getLight && this.viewmodel.getLight(_lp, _ld) !== false) { _lp.applyMatrix4(cam.matrixWorld); _ld.transformDirection(cam.matrixWorld); } else this.player.getShot(cam, _lp, _ld);
+        if (!Number.isFinite(_lp.x + _ld.x) || !this.world.losClear(c.x, c.y, c.z, _lp.x, _lp.y, _lp.z)) _lp.set(c.x, c.y - 0.08, c.z);
+      } else if (me.alive && me.weapon.light) { first = me; _lp.copy(c); _ld.set(0, 0, -1).transformDirection(cam.matrixWorld); }
+    } else {
+      const t = this.byId.get(this.specId);
+      if (t && t.alive && t.weapon.light) { first = t; this._lamp(t, _lp, _ld); }
+    }
+    if (first) { R.setSpot(0, true, _lp, _ld, TORCH_OWN, TORCH_COS, 1); this.spotLit[0] = true; } else if (this.spotLit[0]) { this.spotLit[0] = false; R.setSpot(0, false); }
+
+    const held = this.spots, k = this.spotK;
+    this.spotT -= dt;
+    if (this.spotT <= 0) {
+      this.spotT = 0.12;
+      for (let s = 0; s < 3; s++) if (held[s] && (held[s] === first || !this._shines(held[s]))) held[s] = null;
+      for (let i = 0; i < this.actors.length; i++) {
+        const a = this.actors[i];
+        if (a === first || a === me || a === held[0] || a === held[1] || a === held[2] || !this._shines(a)) continue;
+        const v = this._relevance(a, c);
+        if (v <= 0) continue;
+        let worst = 0, wv = Infinity;
+        for (let s = 0; s < 3; s++) { const h = held[s] ? this._relevance(held[s], c) * 1.35 : -1; if (h < wv) { wv = h; worst = s; } }
+        if (v > wv) { held[worst] = a; k[worst] = 0; }
+      }
+    }
+    for (let s = 0; s < 3; s++) {
+      const a = held[s], on = !!a && this._shines(a);
+      if (!on) { k[s] = 0; if (this.spotLit[s + 1]) { this.spotLit[s + 1] = false; R.setSpot(s + 1, false); } continue; }
+      k[s] = Math.min(1, k[s] + dt * 9);
+      this._lamp(a, _lp, _ld);
+      this.spotLit[s + 1] = true;
+      R.setSpot(s + 1, true, _lp, _ld, TORCH_RANGE, TORCH_COS, k[s]);
+    }
+  }
+  _shines(a) { return a.alive && !a.gone && a.weapon.light && a.sm.state.visible; }
+  /** Close torches and torches whose light falls close by, or straight at us, count most. */
+  _relevance(a, c) {
+    const b = a.body, q = a.beam, dx = c.x - b.x, dy = c.y - b.y - 1.3, dz = c.z - b.z, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const h = q.on ? Math.hypot(q.x - c.x, q.y - c.y, q.z - c.z) : 99, near = Math.min(d, h);
+    if (near > 45) return 0;
+    dirFromAngles(a.yaw, a.pitch, _ld);
+    const face = (dx * _ld.x + dy * _ld.y + dz * _ld.z) / Math.max(0.5, d);
+    return (1 + 0.8 * clamp01(face)) / (2 + near);
   }
 
   /** Bots duck away from rounds that pass close by. */
@@ -979,6 +1160,7 @@ export class Game {
 
   _senses(dt) {
     const cam = this.renderer.camera, p = cam.position;
+
     _d.set(0, 0, -1).transformDirection(cam.matrixWorld);
     this.audio.setListener(p.x, p.y, p.z, _d.x, _d.y, _d.z);
     this.probeT -= dt;
@@ -1007,7 +1189,7 @@ export class Game {
 
   fillFx(fx) {
     const p = this.player, me = this.local;
-    fx.time = this.time; fx.exposure = this.exposure; fx.flash = this.flash; fx.hurt = this.hurtFx;
+    fx.time = this.time; fx.lamps = this.time + this.lampOff; fx.exposure = this.exposure; fx.flash = this.flash; fx.hurt = this.hurtFx;
     fx.dead = damp(fx.dead || 0, me && !me.alive && this.specT > 0 ? 1 : 0, 3, this.frameDt);
     fx.suppress = this.suppress; fx.aim = me && me.alive ? me.ads : 0; fx.scope = p.scope;
     fx.camYawVel = p.camYawVel; fx.camPitchVel = p.camPitchVel;
@@ -1060,6 +1242,8 @@ export class Game {
   _replicate(dt) {
     if (this.net.role === 'off' || this.attract) return;
     this.sendT -= dt;
+    // Lamps die to the clock of the host. A word every two seconds keeps everybody's together.
+    if (this.auth && this.dark > 0 && (this.lampT -= dt) <= 0) { this.lampT = 2; this.net.broadcast({ t: 'lamps', v: Math.round(this.time * 1000) / 1000 }); }
     if (this.sendT > 0) return;
     this.sendT = Math.max(this.sendT + 1 / 30, 0);
     const pk = this.packer;
@@ -1119,6 +1303,7 @@ export class Game {
       case 'spawn': this._spawnActor(m.s, m.e); break;
       case 'rend': this._applyRoundEnd(m); break;
       case 'over': this._applyOvertime(); break;
+      case 'lamps': if (Number.isFinite(m.v) && Math.abs(m.v - this.time - this.lampOff) > 0.08) this.lampOff = m.v - this.time; break;
       case 'mend': this._applyMatchEnd(m); break;
       case 'fire': { const a = this.byId.get(m.i); if (a && a !== this.local && WEAPONS[m.w]) this._remoteFire(a, m); break; }
       case 'throw': if (m.i !== this.local?.id) this._remoteThrow(m); break;

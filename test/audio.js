@@ -1,6 +1,8 @@
 // Sound test bench: buttons for ears, offline measurements for machines.
-import { AudioEngine, renderKey, SOUND_NAMES } from '../js/audio/audio.js';
+import { AudioEngine, Propagation, stepReach, renderKey, SOUND_NAMES } from '../js/audio/audio.js';
 import { WEAPONS, WEAPON_IDS } from '../js/weapons/defs.js';
+import { World } from '../js/world/world.js';
+import { NavGrid } from '../js/world/nav.js';
 
 const SRATE = 48000;
 const $ = (id) => document.getElementById(id);
@@ -65,13 +67,19 @@ export function measure(ch) {
 }
 
 /** Runs `fn(engine)` on the real mixing graph inside an OfflineAudioContext. events: [[time, fn], ...] */
-export async function scene(seconds, fn, { indoor = 0, volume = 1, events = null, occlusion = null, setup = null } = {}) {
+export async function scene(seconds, fn, { indoor = 0, volume = 1, events = null, occlusion = null, setup = null, place = null } = {}) {
   const LEAD = fn ? 0.128 : 0;
   seconds += LEAD;
   const ctx = new OfflineAudioContext(2, Math.ceil(seconds * SRATE), SRATE);
   const e = new AudioEngine({ volume });
   e._indoor = indoor;
   e.occlusion = occlusion;
+  if (place) {
+    const [x, y, z] = place.ear;
+    e.setListener(x, y, z, 0, 0, -1);
+    e.setWorld(place.world, place.nav, place.map || null);
+    e.prop.settle(x, y, z);
+  }
   e._attach(ctx, true);
   if (setup) setup(e);
   if (fn) events = [[LEAD, fn]];
@@ -171,6 +179,106 @@ export async function runAll(indoor = 0) {
   return res;
 }
 
+// ------------------------------------------------------------------ space: where a sound comes from and how loud it is
+const dB = (x) => (x > 0 ? +(20 * Math.log10(x)).toFixed(1) : -120);
+const top = (x) => { let p = 0; for (let i = 0; i < x.length; i++) p = Math.max(p, Math.abs(x[i])); return p; };
+/** Loudest 30 ms of a band, two octave-steep filters on each side. */
+export function bandLevel(x, lo, hi) {
+  const y = Float32Array.from(x);
+  for (let pass = 0; pass < 4; pass++) {
+    const high = pass < 2, w = (2 * Math.PI * (high ? lo : hi)) / SRATE, c = Math.cos(w), al = Math.sin(w) / 1.414, a0 = 1 + al;
+    const b1 = high ? -(1 + c) : 1 - c, b0 = high ? (1 + c) / 2 : (1 - c) / 2;
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let i = 0; i < y.length; i++) { const v = y[i], o = (b0 * v + b1 * x1 + b0 * x2 + 2 * c * y1 - (1 - al) * y2) / a0; x2 = x1; x1 = v; y2 = y1; y1 = o; y[i] = o; }
+  }
+  const n = Math.round(0.03 * SRATE);
+  let best = 0;
+  for (let i = 0; i + n <= y.length; i += n >> 2) { let s = 0; for (let k = 0; k < n; k++) s += y[i + k] * y[i + k]; best = Math.max(best, s / n); }
+  return Math.sqrt(best);
+}
+/** Milliseconds by which the left ear hears it first. */
+function earDelay(l, r) {
+  let best = 0, bv = -Infinity;
+  for (let k = -48; k <= 48; k++) { let s = 0; for (let i = 60; i < 4096; i++) s += l[i] * (r[i + k] || 0); if (s > bv) { bv = s; best = k; } }
+  return +(best / 48).toFixed(2);
+}
+const GAIT = { bieg: { reach: 28, gait: 3 }, trucht: { reach: 20, gait: 3 }, marsz: { reach: 14, gait: 2 }, kucki: { reach: 5, gait: 1 }, skradanie: { reach: 2.5, gait: 0 } };
+const step = (x, y, z, how, mat = 'concrete') => (e) => e.footstep(mat, x, y, z, 0.8, false, GAIT[how]);
+
+/** Two rooms joined by one doorway, stairs to an identical storey above a concrete slab. */
+export function house(mat = 'brick', th = 0.12) {
+  const w = new World(), H = 2.7, U = H + 0.25;
+  w.addBox(-6, -0.3, -6, 6, 0, 6, 'concrete');
+  w.addBox(-6, H, -6, 4.4, U, 6, 'concrete'); w.addBox(4.4, H, -1, 6, U, 6, 'concrete'); w.addBox(4.4, H, -6, 6, U, -5.6, 'concrete');
+  w.addBox(-6, U + H, -6, 6, U + H + 0.25, 6, 'concrete');
+  for (const y of [0, U]) {
+    w.addBox(-6.3, y, -6, -6, y + H, 6, 'brick'); w.addBox(6, y, -6, 6.3, y + H, 6, 'brick');
+    w.addBox(-6.3, y, -6.3, 6.3, y + H, -6, 'brick'); w.addBox(-6.3, y, 6, 6.3, y + H, 6.3, 'brick');
+  }
+  w.addBox(-th / 2, 0, -6, th / 2, H, 4.6, mat); w.addBox(-th / 2, 2.2, 4.6, th / 2, H, 6, mat);
+  for (let i = 0; i < 16; i++) w.addBox(4.4, (i * U) / 16, -5.58 + 0.28 * i, 6, ((i + 1) * U) / 16, -5.3 + 0.28 * i, 'concrete');
+  w.build();
+  const nav = new NavGrid(w, { min: [-6.3, -1, -6.3], max: [6.3, 5, 6.3] });
+  nav.build();
+  return { world: w, nav, ear: [-2, 1.62, 0] };
+}
+
+/** Direction, distance, walls and storeys, measured on finished renders. Returns { errors, ... } for machines and people. */
+export async function runSpace() {
+  const errors = [], res = { directions: [], reach: {}, walls: {}, storeys: {}, own: {}, ambience: {} };
+  const need = (ok, text) => { if (!ok) errors.push(text); };
+
+  for (const a of [0, 45, 90, 135, 180, 225, 270, 315]) {
+    const t = (a * Math.PI) / 180, { ch } = await scene(0.5, step(5 * Math.sin(t), 1.55, -5 * Math.cos(t), 'bieg'));
+    const row = { angle: a, levelDb: +(dB(bandLevel(ch[1], 3000, 12000)) - dB(bandLevel(ch[0], 3000, 12000))).toFixed(1), rightFirstMs: -earDelay(ch[0], ch[1]) || 0 };
+    row.brightDb = +(dB(bandLevel(ch[0], 4000, 12000) + bandLevel(ch[1], 4000, 12000)) - dB(bandLevel(ch[0], 300, 1500) + bandLevel(ch[1], 300, 1500))).toFixed(1);
+    res.directions.push(row);
+    const side = Math.sin(t);
+    need(Math.abs(side) < 0.1 ? Math.abs(row.levelDb) < 1.5 : side * row.levelDb > 4, `kierunek ${a}: ${row.levelDb} dB`);
+    need(Math.abs(side) < 0.1 ? Math.abs(row.rightFirstMs) < 0.05 : side * row.rightFirstMs > 0.2, `kierunek ${a}: ${row.rightFirstMs} ms`);
+  }
+  need(res.directions[0].brightDb > res.directions[4].brightDb + 3, 'przód i tył brzmią tak samo');
+  const up = await scene(0.5, step(0, 4.6, -3, 'bieg')), down = await scene(0.5, step(0, -1.4, -3, 'bieg'));
+  res.aboveBelowDb = +(dB(bandLevel(up.ch[0], 6000, 9000)) - dB(bandLevel(down.ch[0], 6000, 9000))).toFixed(1);
+  need(res.aboveBelowDb > 6, 'góra i dół brzmią tak samo');
+
+  const floor = async (name) => { const { ch } = await scene(4, (e) => e.ambience(name)); return bandLevel(ch[0].subarray(2 * SRATE), 800, 5000); };
+  for (const n of ['yard', 'estate', 'hall', 'ward', 'attic', 'works']) res.ambience[n] = dB(await floor(n));
+  for (const g in GAIT) {
+    const R = GAIT[g].reach, at = async (d) => { let s = 0; for (let k = 0; k < 3; k++) s += bandLevel((await scene(0.45, step(0, 0, -d, g))).ch[0], 800, 5000) / 3; return dB(s); };
+    const row = { reach: R, near: await at(Math.max(1.7, R * 0.2)), edge: await at(Math.max(1.8, R * 0.95)), beyond: await at(R * 1.4 + 1) };
+    res.reach[g] = row;
+    need(row.near > row.edge && row.edge > -66, `${g}: za cicho na granicy słyszalności (${row.edge} dB)`);
+    need(row.beyond < -100, `${g}: słychać za daleko`);
+    const own = await scene(0.45, (e) => e.footstep('concrete', 0, 0, 0, 0.8, true, GAIT[g])), other = await scene(0.45, step(1.2, 0, -1.2, g));
+    res.own[g] = { own: dB(top(own.ch[0])), otherAt2m: dB(top(other.ch[1])) };
+    need(res.own[g].own < res.own[g].otherAt2m - 4, `${g}: własne kroki za głośne`);
+  }
+
+  let last = 0;
+  for (const [mat, th] of [['wood', 0.05], ['plaster', 0.1], ['brick', 0.12], ['brick', 0.25], ['concrete', 0.3]]) {
+    const place = house(mat, th), P = new Propagation(place.world);
+    P.setMap(place.nav, null); P.settle(...place.ear);
+    const loss = P.loss(3, 0.7, 0), way = { ...P.route(3, 0, 0) };
+    const direct = (await scene(0.5, (e) => { e.route = () => null; step(3, 0, 0, 'bieg')(e); }, { place })).ch[0], both = (await scene(0.5, step(3, 0, 0, 'bieg'), { place })).ch[0];
+    res.walls[`${mat} ${th} m`] = { lossDb: +loss.toFixed(1), throughHighs: dB(bandLevel(direct, 1000, 6000)), withDoorway: dB(bandLevel(both, 1000, 6000)), doorway: [way.x, way.y, way.z].map((v) => +v.toFixed(1)), pathM: +way.len.toFixed(1) };
+    need(loss > last, `${mat} ${th}: ściana nie tłumi mocniej od cieńszej`); last = loss;
+    need(Math.abs(way.x) < 0.7 && way.z > 4 && way.len > 9, `${mat} ${th}: dźwięk nie idzie przez drzwi`);
+  }
+  const place = house();
+  for (const g of ['bieg', 'marsz', 'skradanie']) { const x = (await scene(0.5, step(-2.5, 2.95, -1, g), { place })).ch[0]; res.storeys[`nad głową: ${g}`] = { low: dB(bandLevel(x, 50, 400)), high: dB(bandLevel(x, 1500, 8000)) }; }
+  const below = (await scene(0.5, step(-2.5, 0, -1, 'bieg'), { place: { ...place, ear: [-2, 4.57, 0] } })).ch[0];
+  res.storeys['pod nogami: bieg'] = { low: dB(bandLevel(below, 50, 400)), high: dB(bandLevel(below, 1500, 8000)) };
+  const o = res.storeys['nad głową: bieg'];
+  need(o.low > o.high + 18 && o.low > -40, 'krok piętro wyżej nie jest głuchy i ciężki');
+  need(res.storeys['pod nogami: bieg'].low < o.low, 'krok z dołu głośniejszy niż z góry');
+  need(stepReach(5.7) > 27 && Math.abs(stepReach(2.05) - 14) < 1 && Math.abs(stepReach(1.5, 1) - 5) < 0.8 && stepReach(1.65, 0, true) < 3.2, 'prawo zasięgu kroków');
+  res.errors = errors;
+  window.lastSpace = res;
+  $('report').innerHTML = `<h2>${errors.length ? `<span class="err">Błędy: ${errors.join('; ')}</span>` : 'Przestrzeń bez błędów'}</h2><pre>${JSON.stringify(res, null, 1)}</pre>`;
+  return res;
+}
+
 /** Six shooters on full auto for five seconds, with everything else going on around them. */
 export async function stress(seconds = 5, indoor = 0) {
   const guns = ['sokol', 'jastrzab', 'wrobel', 'kos', 'zuraw', 'jaskolka'];
@@ -198,7 +306,7 @@ export function safety() {
   const callAll = (e, tag) => {
     const d = WEAPONS.sokol, N = NaN;
     const calls = {
-      setVolume: () => e.setVolume(0.5), setListener: () => e.setListener(0, 0, 0, 0, 0, -1), setIndoor: () => e.setIndoor(1),
+      setVolume: () => e.setVolume(0.5), setListener: () => e.setListener(0, 0, 0, 0, 0, -1), setIndoor: () => e.setIndoor(1), setWorld: () => { e.setWorld(null); const h = house(); e.setWorld(h.world, h.nav, { wet: [{ min: [0, 0, 0], max: [1, 1, 1] }] }); e.update(1 / 60); e.footstep('tile', 0.5, 0, 0.5, 1); e.setWorld(h.world); e.setWeapon(d); e.setWeapon(null); },
       gunshot: () => { e.gunshot(d, 0, 0, 0, { own: true }); e.gunshot(d, 1, 2, 3); e.gunshot(null, 0, 0, 0, {}); e.gunshot(d, N, N, N, {}); },
       dry: () => e.dry(), foley: () => { e.foley('magIn'); e.foley('nope', 1, null); e.foley('magIn', 1, { x: 1, y: 1, z: 1 }); e.foley('magIn', 1, [1, 1, 1]); e.foley('magIn', N); },
       footstep: () => { e.footstep('metal', 0, 0, 0, 1, true); e.footstep(undefined, 3, 0, 0, 1, false); e.footstep('x', N, 0, 0, N); },
@@ -233,7 +341,7 @@ export function renderCost(sr = SRATE) {
   return { totalMs: Math.round(total), megabytes: +((samples * 4) / 1048576).toFixed(1), worst, by };
 }
 
-Object.assign(window, { AudioEngine, WEAPONS, SOUND_NAMES, renderKey, measure, scene, draw, showSpec, soundList, runAll, stress, safety, renderCost, SRATE });
+Object.assign(window, { AudioEngine, Propagation, house, bandLevel, runSpace, WEAPONS, SOUND_NAMES, renderKey, measure, scene, draw, showSpec, soundList, runAll, stress, safety, renderCost, SRATE });
 
 // ------------------------------------------------------------------ buttons
 const engine = new AudioEngine({ volume: 0.8, loadout: { primary: 'sokol', secondary: 'szpak' } });
@@ -246,6 +354,7 @@ const pad = (title, items) => {
 };
 $('unlock').onclick = () => engine.unlock();
 $('run').onclick = () => runAll(+$('indoor').value);
+$('space').onclick = () => runSpace();
 $('vol').oninput = (e) => engine.setVolume(+e.target.value);
 $('indoor').oninput = (e) => engine.setIndoor(+e.target.value);
 $('dist').oninput = (e) => { $('distv').textContent = +e.target.value ? `${e.target.value} m` : '0 m (własny)'; };

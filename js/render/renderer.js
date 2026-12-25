@@ -4,8 +4,16 @@
 //
 // Beyond the contract (docs/ARCHITECTURE.md):
 //   setEnvironment(map, world)   sun strength, ambient, lamps and a baked light volume from MapData. Call after
-//                                buildMap() and bakeShadows(); `world` (optional) lets walls block the lamps.
-//   setSpot(i, on, pos, dir, range, cosOuter, intensity)   torches; slot 0 is the local player's flashlight.
+//                                buildMap() and bakeShadows(); `world` (optional) lets walls block the lamps, tells the
+//                                pencil what each wall is made of and where torches end.
+//                                map.dark 0..1: unlit places sink into near-black graphite, only faint pale contours
+//                                remain close by, and the eye needs some seconds to get used to it.
+//   setSpot(i, on, pos, dir, range, cosOuter, intensity)   torches. Slot 0 is the local player's: real shadows, dust in
+//                                the beam, a glow round the spot it hits. Slots 1..3 are other people's: shadows a few
+//                                frames old, a glare when they look at you. pos and dir are only read, never kept.
+//   addLight(x, y, z, r, g, b, radius, life)   flash of an explosion or a muzzle. Full for one frame, then gone within
+//                                `life` seconds. rgb is its strength: about 1 pistol, 2 rifle, 3..4 shotgun or brake,
+//                                0.2 suppressed. The most important ones cast hard shadows (2 on 'high', 1 below).
 //   project(x, y, z, out)        world point -> CSS pixels through the lens; out = {x, y, visible}.
 //   tier                         the quality in force: 0 low, 1 medium, 2 high ('auto' picks and lowers it).
 //   fixedScale                   > 0 pins the internal resolution (screenshots, tests); 0 = automatic.
@@ -15,10 +23,11 @@
 // The caller owns camera.position/quaternion/fov; aspect and projection are refreshed here.
 
 import * as THREE from 'three';
-import { clamp, clamp01, damp } from '../core/math.js';
+import { Rng, clamp, clamp01, damp } from '../core/math.js';
+import { lampLevel } from '../world/lamps.js';
 import {
   sketch, sketchMaterial, sketchMaterials, hatchTexture, noiseTexture, paperTexture, voidVolume,
-  LIMB_GLSL, MAX_POINTS, MAX_SPOTS,
+  LIMB_GLSL, LAMP_GLSL, LAMP_UNIFORMS, GLOW, MAX_FLICKER, MAX_POINTS, MAX_SPOTS, POINT_SHADOWS, SURFACES, grainTexture, inkMaterial, inkQuads,
 } from './materials.js';
 
 const SPLIT = 0.08;              // share of the depth range reserved for the view model
@@ -26,17 +35,27 @@ const VIEW_NEAR = 0.012;
 const VIEW_FAR = 6;
 const LAYER_DYNAMIC = 2;
 const LAYER_BAKE = 30;
+const LAYER_TORCH = 29;          // map geometry that stops torches and flashes
+const LAYER_SMALL = 28;          // jars and books: only 'high' lets them throw shadows in torchlight
+const POOL = MAX_POINTS - 1;     // short-lived lights; the last point light is the glow of the own torch
+const LS = 11;                   // floats per light: x y z r g b radius life age shadow row, importance
+const SPOT_COLOR = [0.98, 0.96, 0.86];
+const INK_ATTR = ['iPos', 'iDir', 'iColor', 'iData'];
 const SHADOW_SIZE = 2048;
 const DYN_SIZE = 1024;
 const DYN_SPAN = 26;             // metres covered by the moving shadow map
 
 // dpr: cap of the output pixel ratio; pixels: cap of the canvas size; hatch: stroke size; taps: static shadow taps.
 // ss: the drawing may be rendered this much finer than the canvas, up to 'inner' pixels; ao: samples of contact shade.
+// torch: unit of the torch shadow atlas (6 x 4 units); flashes: how many may cast shadows; motes: specks of dust;
+// beam: steps of light in the air for the own torch, for the others.
 const TIERS = [
-  { dpr: 1, hatch: 1.4, taps: 1, dyn: false, minPx: 1.35, aniso: 1, pixels: 0.9216e6, ss: 1, inner: 0.9216e6, ao: 0 },
-  { dpr: 1.25, hatch: 1.12, taps: 1, dyn: false, minPx: 1.5, aniso: 2, pixels: 2.6e6, ss: 1, inner: 2.6e6, ao: 4 },
-  { dpr: 1.5, hatch: 1.0, taps: 4, dyn: true, minPx: 1.5, aniso: 4, pixels: 4.2e6, ss: 1.4, inner: 6.4e6, ao: 8 },
+  { dpr: 1, hatch: 1.4, taps: 1, dyn: false, minPx: 1.35, aniso: 1, pixels: 0.9216e6, ss: 1, inner: 0.9216e6, ao: 0, torch: 256, flashes: 1, motes: 90, beam: [4, 3] },
+  { dpr: 1.25, hatch: 1.12, taps: 1, dyn: false, minPx: 1.5, aniso: 2, pixels: 2.6e6, ss: 1, inner: 2.6e6, ao: 4, torch: 384, flashes: 1, motes: 200, beam: [7, 4] },
+  { dpr: 1.5, hatch: 1.0, taps: 4, dyn: true, minPx: 1.5, aniso: 4, pixels: 4.2e6, ss: 1.4, inner: 6.4e6, ao: 8, torch: 512, flashes: 2, motes: 340, beam: [10, 6] },
 ];
+// The six views of a flash: right and up of each tile, matching pointOpen() in materials.js.
+const FACES = [[0, 0, 1, 0, 1, 0], [0, 0, -1, 0, 1, 0], [1, 0, 0, 0, 0, 1], [-1, 0, 0, 0, 0, 1], [-1, 0, 0, 0, 1, 0], [1, 0, 0, 0, 1, 0]];
 // Rough cost of the next tier up compared with this one at full resolution: what 'auto' expects before it climbs.
 const CLIMB_COST = [3.2, 1.7];
 const TIER_NAMES = { low: 0, medium: 1, high: 2 };
@@ -148,7 +167,7 @@ void main() {
   float gapZ = smoothstep(0.03, 0.14, dd) * rise;
   line = max(line, 0.8 * smoothstep(0.05, 0.14, dd) * rise * (1.0 - isVoid(s11)));
   // Silhouettes are pressed hard, marks on a surface are light and give up first in the distance.
-  line *= mix((0.72 - 0.36 * far) * mix(0.45, 1.0, smoothstep(0.03, 0.34, side)), 1.0, max(gapZ, max(view, figure)));
+  line *= mix((0.72 - 0.36 * far) * mix(0.45, 1.0, smoothstep(0.03, 0.34, side)), 1.0, max(gapZ, max(view, figure * (1.0 - 0.7 * smoothstep(9.0, 28.0, dist)))));
 
   const float W0 = 0.25, W1 = 0.125, W2 = 0.0625;
   float fig = W0 * figure + W1 * (isFigure(s10) + isFigure(s01) + isFigure(s21) + isFigure(s12)) + W2 * (isFigure(s00) + isFigure(s20) + isFigure(s02) + isFigure(s22));
@@ -182,6 +201,138 @@ void main() {
 }
 `;
 
+// ------------------------------------------------------------------------------------------ light in the air
+
+// A quarter of the resolution in each direction. r own torch, g other torches, b flashes: how much light dust and
+// damp send back along the line of sight. The final pass turns it into pencil marks.
+const BEAM_FRAG = /* glsl */`
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp sampler2DShadow;
+in vec2 vUv;
+out vec4 oOut;
+uniform sampler2D tDepth;
+uniform sampler2D uNoise;
+uniform vec2 uSub;
+uniform vec2 uInvZ;
+uniform vec3 uRayX;
+uniform vec3 uRayY;
+uniform vec3 uRayZ;
+uniform vec3 uCamPos;
+uniform float uTime;
+${LAMP_GLSL}
+float torch(int i, int steps, vec3 D, float tm, float j) {
+  vec3 O = uSpotPos[i].xyz - uCamPos;
+  float b = dot(O, D), h = sqrt(max(dot(O, O) - b * b, 0.05));
+  float ta = atan((0.05 - b) / h), tb = atan((min(tm, 22.0) - b) / h), s = 0.0;
+  for (int k = 0; k < steps; k++) {
+    // Equal angles as seen from the lamp: most samples land where the beam is brightest.
+    float t = b + h * tan(mix(ta, tb, (float(k) + j) / float(steps)));
+    vec3 p = uCamPos + D * t, d = uSpotPos[i].xyz - p;
+    float q = dot(d, d), x = beamAcross(i, d, inversesqrt(q + 1e-4));
+    if (x > 2.2 || q > uSpotPos[i].w * uSpotPos[i].w) continue;
+    float haze = textureLod(uNoise, vec2(p.x + p.z * 0.6, p.y - p.z * 0.4) * 0.16 + uTime * vec2(0.004, -0.002), 0.0).x;
+    s += beamShape(x) * (0.25 + 1.5 * haze * haze) * spotOpen(i, p);
+  }
+  return s * (tb - ta) / (h * float(steps)) * uSpotCol[i].g;
+}
+void main() {
+  vec2 q = vUv * 2.0 - 1.0;
+  vec3 r = uRayZ + uRayX * q.x + uRayY * q.y;
+  float rl = length(r), d = textureLod(tDepth, vUv * uSub, 0.0).r;
+  float tm = (d < SPLIT ? 0.55 : 1.0 / max(uInvZ.x - uInvZ.y * d, 1e-4)) * rl;
+  vec3 D = r / rl, o = vec3(0.0);
+  float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  if (uSpotCount > 0 && uSpotCol[0].g > 0.0) o.r = torch(0, BEAM0, D, tm, j) * 0.13;
+  for (int i = 1; i < ${MAX_SPOTS}; i++) if (i < uSpotCount && uSpotCol[i].g > 0.0) o.g += torch(i, BEAM1, D, tm, j) * 0.17;
+  for (int i = 0; i < ${MAX_POINTS - 1}; i++) {
+    if (i >= uPointCount) break;
+    vec3 O = uPointPos[i].xyz - uCamPos;
+    float b = dot(O, D), h = sqrt(max(dot(O, O) - b * b, 0.02));
+    if (h < uPointPos[i].w) o.b += uPointCol[i].r * (atan((tm - b) / h) + atan(b / h)) / h * 0.016 * (1.0 - h / uPointPos[i].w);
+  }
+  oOut = vec4(min(o, 1.0), 1.0);
+}
+`;
+
+// Specks of dust that drift through the room and only exist where a torch finds them.
+const MOTE_VERT = /* glsl */`
+precision highp float;
+precision highp int;
+#define NO_SHADOW
+in vec3 position;
+in vec4 iSeed;
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+uniform vec3 uCamPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uPixel;
+uniform float uTime;
+out vec2 vQ;
+flat out vec4 vA;            // brightness from each torch
+flat out vec3 vP;
+${LAMP_GLSL}
+void main() {
+  // The cloud floats in front of the camera, where the beam is.
+  const float BOX = 3.8;
+  vec3 mid = uCamPos + cross(uCamUp, uCamRight) * 1.75;
+  vec3 p = iSeed.xyz * BOX + vec3(sin(uTime * 0.23 + iSeed.w * 40.0), uTime * -0.035, cos(uTime * 0.19 + iSeed.w * 70.0)) * (0.3 + iSeed.w) ;
+  p = mod(p - mid, BOX) - 0.5 * BOX;
+  float rim = max(abs(p.x), max(abs(p.y), abs(p.z))) / BOX;
+  p += mid;
+  float dist = distance(p, uCamPos);
+  vec4 lit = vec4(0.0);
+  for (int i = 0; i < ${MAX_SPOTS}; i++) {
+    if (i >= uSpotCount) break;
+    vec3 d = uSpotPos[i].xyz - p;
+    float q = dot(d, d);
+    if (q > uSpotPos[i].w * uSpotPos[i].w || uSpotCol[i].g <= 0.0) continue;
+    float x = beamAcross(i, d, inversesqrt(q + 1e-4));
+    if (x < 1.4) lit[i] = beamShape(x) * uSpotCol[i].g / (1.0 + 0.05 * q);
+  }
+  vP = p;
+  vA = min(vec4(1.0), lit * 2.6) * smoothstep(0.25, 0.7, dist) * (1.0 - smoothstep(0.36, 0.49, rim)) * (0.35 + 0.65 * fract(iSeed.w * 7.7));
+  float size = max(0.0045 + 0.007 * iSeed.w * iSeed.w, uPixel * 2.2 * dist);
+  vQ = position.xy * 2.0;
+  vec3 w = p + (uCamRight * position.x + uCamUp * position.y) * size;
+  gl_Position = max(max(vA.x, vA.y), max(vA.z, vA.w)) < 0.02 ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMatrix * (viewMatrix * vec4(w, 1.0));
+}
+`;
+const MOTE_FRAG = /* glsl */`
+precision highp float;
+precision highp int;
+precision highp sampler2DShadow;
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out vec4 oNormal;
+in vec2 vQ;
+flat in vec4 vA;
+flat in vec3 vP;
+${LAMP_GLSL}
+void main() {
+  float a = 0.0;
+  for (int i = 0; i < ${MAX_SPOTS}; i++) a += vA[i] * spotOpen(i, vP);
+  a = min(a, 1.0) * (1.0 - smoothstep(0.35, 1.0, length(vQ)));
+  if (a < 0.01) discard;
+  oColor = vec4(1.0, 0.99, 0.95, a);
+  oNormal = vec4(0.0);
+}
+`;
+
+// A torch that looks at you: a burnt-out core and rays scratched out of the dark. data.x = how squarely it looks.
+const GLARE_GLSL = /* glsl */`
+vec4 ink(vec2 uv, vec4 color, vec4 data) {
+  vec2 q = uv * 2.0 - 1.0;
+  float r = length(q), a = atan(q.y, q.x);
+  float n = noiseTex(vec2(a * 0.95493 + uBoil * 0.137, data.y + uBoil * 0.071)).x;
+  float ray = pow(abs(sin(a * 4.0 + data.y * 9.0 + n * 3.0)), 7.0) * smoothstep(0.35, 0.7, n + 0.1);
+  float core = 1.0 - smoothstep(0.05 + 0.10 * data.x, 0.13 + 0.16 * data.x, r);
+  float halo = exp(-r * 5.0) * 0.75, burr = hatchTex(q * 0.6 + data.y).r;
+  float k = max(core, halo * (0.65 + 0.35 * burr) + ray * exp(-r * 3.2) * 0.8 * data.x) * (1.0 - smoothstep(0.75, 1.0, r));
+  return vec4(mix(color.rgb, vec3(1.0), core), color.a * k);
+}`;
+
 // ------------------------------------------------------------------------------------------ final pass
 
 const POST_VERT = /* glsl */`
@@ -201,6 +352,7 @@ uniform sampler2D tColor;
 uniform sampler2D tDepth;
 uniform sampler2D tEdge;
 uniform sampler2D tAfter;
+uniform sampler2D tBeam;
 uniform sampler2D uPaper;
 uniform sampler2D uNoise;
 uniform sampler2D uHatch;
@@ -219,6 +371,8 @@ uniform vec4 uFx1;        // exposure, flash, hurt, dead
 uniform vec4 uFx2;        // suppress, aim, scope, grain
 uniform vec4 uGrain;      // offset xy, block artefacts, wobble
 uniform vec2 uTone;       // pencil density and paper brightness that follow from the exposure
+uniform vec2 uBlind;      // the torch that dazzles, on the picture before the lens
+uniform vec4 uNight;      // MapData.dark, how used to the dark the eye is, glare over everything, 1 = light in the air
 
 const vec3 LEAD = vec3(0.115, 0.115, 0.145);
 
@@ -314,11 +468,13 @@ void main() {
   ink *= max(hard, figure * 0.95);
   vec3 inkRgb = vec3(ink);
   float halo = min(1.0, ring.b * 0.42) * (1.0 - figure);
-#if Q == 2
+#if Q > 0
   // A second, lighter pass of the hand that wanders off the first one: outlines cross and part again.
   vec2 uv2 = src * uSub + (vec2(0.5 - nz.y, nz.x - 0.5) * mix(9.5, 3.0, near) + vec2(0.7, 0.5)) * calm * unit;
   float again = smoothstep(0.35, 0.80, field(uv2).r) * mix(0.62, 0.20, press) * (1.0 - 0.75 * away) * (1.0 - crowd) * (1.0 - figure) * (1.0 - halo) * calm;
   inkRgb = max(inkRgb, vec3(again));
+#endif
+#if Q == 2
   // Lens fringes: red and blue see the drawing at a slightly different size.
   float fringe = uLens.w * r2;
   if (fringe > 0.03) {
@@ -332,7 +488,10 @@ void main() {
 #endif
   // Colour stops a little short of the lines.
   float bare = clamp(max(ring.r * 0.10 * (1.0 - crowd), halo * 0.62), 0.0, 0.7) * (1.0 - figure) * (1.0 - 0.6 * isView);
-  col.rgb = mix(col.rgb, vec3(1.0), bare);
+  col.rgb = mix(col.rgb, vec3(1.0), bare * mix(1.0, col.a, uNight.x));
+  // The world has gone grey; paint has not. Pigment that is still strong here is pressed on harder.
+  float hi = max(col.r, max(col.g, col.b)), rich = smoothstep(0.26, 0.46, hi - min(col.r, min(col.g, col.b)));
+  col.rgb = max(mix(vec3(dot(col.rgb, vec3(0.3, 0.55, 0.15))), col.rgb, 1.0 + 0.32 * rich), 0.0);
 
   // Suppression: the rim of the picture smears outwards, the centre stays usable.
   if (uFx2.x > 0.01) {
@@ -355,43 +514,83 @@ void main() {
     vec3 ray = normalize(uRayZ + uRayX * (src.x * 2.0 - 1.0) + uRayY * (src.y * 2.0 - 1.0));
     float up = max(ray.y, 0.0);
     vec2 sp = ray.xz / (up + 0.32);
-    float cl1 = textureLod(uNoise, sp * 0.075 + 0.2, 0.0).x * 0.7 + textureLod(uNoise, sp * 0.21, 0.0).y * 0.3;
-    // A drawn contour: about two pixels wide at any height, pressed and lifted like the other lines.
-    float off = abs(cl1 - 0.52), w = length(uRayY) * 0.0021 / (up + 0.32);
-    float cloud = smoothstep(0.52 - w, 0.52 + w, cl1);
-    float rim = (1.0 - smoothstep(w * (0.35 + 0.8 * press), w * (1.1 + 0.9 * press), off)) * (0.45 + 0.55 * press) + 0.30 * (1.0 - smoothstep(0.0, 0.014, off));
-    float belly = smoothstep(0.53, 0.58, cl1) * (1.0 - smoothstep(0.60, 0.70, cl1));
-    vec4 hs = textureLod(uHatch, sp * 1.15, 0.0);
-    float fade = smoothstep(0.02, 0.30, ray.y);
-    vec3 blue = mix(vec3(1.0), vec3(0.66, 0.80, 0.92), fade * (1.0 - cloud) * (0.25 + 0.65 * hs.a));
-    blue *= 1.0 - fade * (0.62 * rim * (0.55 + 0.45 * hs.g) + 0.20 * belly * hs.r);
-    T *= mix(vec3(1.0), blue, sky * col.a);
+    // Low November cloud, two banks deep: every bank has a torn, drawn rim, a pale crown and a belly of heavy graphite.
+    vec4 n1 = textureLod(uNoise, sp * vec2(0.058, 0.090) + 0.2, 0.0), n2 = textureLod(uNoise, sp * vec2(0.19, 0.27) + 0.6, 0.0);
+    float cl1 = n1.x * 0.66 + n2.y * 0.34, cl2 = n1.y * 0.62 + n2.x * 0.38;
+    float w = length(uRayY) * 0.0021 / (up + 0.32);
+    float o1 = abs(cl1 - 0.50), o2 = abs(cl2 - 0.56);
+    float rim = (1.0 - smoothstep(w * (0.35 + 0.8 * press), w * (1.1 + 0.9 * press), o1)) * (0.40 + 0.60 * press) + 0.32 * (1.0 - smoothstep(0.0, 0.018, o1));
+    rim += (0.55 * (1.0 - smoothstep(w * 0.5, w * 1.6, o2)) + 0.20 * (1.0 - smoothstep(0.0, 0.016, o2))) * step(cl1, 0.50);
+    float b1 = smoothstep(0.50, 0.74, cl1), b2 = smoothstep(0.56, 0.76, cl2) * step(cl1, 0.50);
+    vec4 hs = textureLod(uHatch, sp * 1.15, 0.0), hb = textureLod(uHatch, sp * 0.52 + 0.4, 0.0);
+    float fade = 0.62 + 0.38 * smoothstep(0.0, 0.30, ray.y);
+    float grey = 0.18 + 0.26 * n2.z * hs.a + b1 * (0.26 + 0.38 * hs.r + 0.34 * hb.g * smoothstep(0.2, 0.7, b1)) + b2 * (0.18 + 0.32 * hs.g) + 0.60 * rim * (0.5 + 0.5 * hs.g);
+    vec3 cloud = mix(vec3(1.0), vec3(0.34, 0.37, 0.43), min(1.0, grey * fade));
+    // At night only the torn edges are left.
+    cloud *= mix(1.0, 0.075 + 0.05 * b1, uNight.x);
+    T *= mix(vec3(1.0), cloud, sky * mix(col.a, 1.0, uNight.x));
   }
   // Air between the eye and far walls: drawn with less pressure, so figures stand out in front of them.
-  T = mix(T, vec3(1.0), smoothstep(9.0, 65.0, dist) * 0.46 * (1.0 - figure) * (1.0 - sky) * col.a);
+  T = mix(T, vec3(0.86, 0.88, 0.91), smoothstep(9.0, 65.0, dist) * 0.50 * (1.0 - figure) * (1.0 - sky) * col.a * (1.0 - uNight.x));
 
 #if Q > 0
   // Contact shade: the strokes that are there get heavier, and a soft pencil scribbles over them.
   shade *= (1.0 - figure) * (1.0 - sky) * (1.0 - isView) * col.a;
   if (shade > 0.01) {
     vec4 sh = textureLod(uHatch, pageUv * 1.48, 0.0);
-    T = pow(max(T, vec3(0.01)), vec3(1.0 + 0.9 * shade));
-    float rub = shade * (0.42 + 0.35 * tooth) + 0.62 * sh.g * smoothstep(0.10, 0.45, shade) * shade + 0.55 * sh.r * smoothstep(0.35, 0.8, shade) * shade;
-    T *= mix(vec3(1.0), vec3(0.30, 0.30, 0.36), clamp(rub, 0.0, 0.85));
+    T = pow(max(T, vec3(0.01)), vec3(1.0 + 1.1 * shade));
+    // Corners are where the pencil goes back to: first a smudge, then strokes, then strokes across them, then the soft lead.
+    float rub = shade * (0.50 + 0.40 * tooth) + 0.74 * sh.g * smoothstep(0.08, 0.40, shade) * shade + 0.66 * sh.r * smoothstep(0.30, 0.7, shade) * shade + 0.60 * sh.b * smoothstep(0.55, 0.95, shade);
+    T *= mix(vec3(1.0), vec3(0.25, 0.25, 0.30), clamp(rub, 0.0, 0.90));
   }
 #endif
 
   float density = uTone.x;
-  T = pow(max(T, vec3(0.004)), vec3(density * (1.0 + 0.95 * tooth)));
+  // Where the graphite lies thick it has filled the tooth of the paper.
+  float open = mix(1.0, smoothstep(0.0, 0.30, dot(T, vec3(0.3, 0.55, 0.15))), uNight.x);
+  T = pow(max(T, vec3(0.004)), vec3(density * (1.0 + 0.95 * tooth * open)));
   vec3 bite = clamp(inkRgb * col.a * (1.0 - 0.9 * tooth * (1.35 - inkRgb)) * min(1.0, 0.45 + 0.55 * density), 0.0, 1.0);
   T *= mix(vec3(1.0), LEAD, bite);
-  vec3 page = vec3(0.970, 0.950, 0.908) * (1.0 + 0.085 * (paper.g - 0.5) + 0.03 * tooth);
+  vec3 page = vec3(0.948, 0.940, 0.912) * (1.0 + 0.085 * (paper.g - 0.5) + 0.03 * tooth);
 #if Q == 2
   // Light falls on the sheet from the top left: the tooth has a lit and a shaded side.
   page *= 1.0 + 0.055 * (paper.r - textureLod(uPaper, pp + vec2(1.0, -1.0) / 512.0, 0.0).r);
 #endif
   vec3 o = page * T * uTone.y;
   o = min(o, 1.0 - 0.06 * exp(-max(o - 0.94, 0.0) * 12.0) * step(0.94, o));
+
+  if (uNight.x > 0.001) {
+    // Black on black cannot be drawn: in the dark the lines near you are what the eraser left, and soon not even that.
+    float reach = mix(1.1, 2.6, uNight.y);
+    float black = 1.0 - smoothstep(0.05, 0.20, dot(o, vec3(0.3, 0.55, 0.15)));
+    float faint = max(ink, 0.35 * E.r) * (0.45 + 0.55 * press) * exp(-max(dist - 0.5, 0.0) / reach) * (1.0 - sky) * mix(1.0, 0.55, figure);
+    o += vec3(0.125, 0.135, 0.155) * uNight.x * black * faint * (1.0 + 0.9 * tooth) * mix(0.45, 1.0, uNight.y);
+    // Graphite laid on this thick has a dull shine of its own, stroke by stroke.
+  #if Q == 0
+    o += vec3(0.012, 0.013, 0.017) * uNight.x * black * (0.25 + 0.9 * paper.r);
+  #else
+    vec4 gs = textureLod(uHatch, pageUv * 1.31 + 0.11, 0.0);
+    o += vec3(0.012, 0.013, 0.017) * uNight.x * black * (0.35 + 1.1 * gs.r * paper.r + 0.5 * gs.b);
+  #endif
+  }
+  if (uNight.w > 0.5) {
+  #if Q == 0
+    vec3 air = textureLod(tBeam, src, 0.0).rgb * (0.95 + 0.9 * tooth);
+  #else
+    vec2 bt = 0.75 / vec2(textureSize(tBeam, 0));
+    vec3 air = 0.25 * (textureLod(tBeam, src + bt, 0.0).rgb + textureLod(tBeam, src - bt, 0.0).rgb + textureLod(tBeam, src + vec2(bt.x, -bt.y), 0.0).rgb + textureLod(tBeam, src + vec2(-bt.x, bt.y), 0.0).rgb);
+    vec4 as = textureLod(uHatch, pageUv * 1.9 + 0.23, 0.0);
+    air *= (0.70 + 0.55 * as.a) * (1.0 + 0.9 * tooth);
+  #endif
+    vec3 beam = (air.r + air.g) * vec3(0.90, 0.90, 0.86) + air.b * vec3(1.0, 0.70, 0.36);
+    o = 1.0 - (1.0 - min(o, 1.0)) * (1.0 - min(beam * mix(0.35, 1.0, uNight.x), 0.8));
+  }
+  // Dazzled: a torch in the face lays a veil over the picture, heaviest round the lamp itself.
+  if (uNight.z > 0.004) {
+    float near_ = exp(-length((src - uBlind) * vec2(uScale.w, 1.0)) * 4.2);
+    vec4 vs = textureLod(uHatch, (gl_FragCoord.xy / px - uBlind) / 420.0, 0.0);
+    o = 1.0 - (1.0 - min(o, 1.0)) * (1.0 - uNight.z * (0.07 + 0.93 * near_) * (0.72 + 0.45 * vs.a) * (1.0 + 0.7 * tooth));
+  }
 
   // ---- lens and body
   float vig = smoothstep(0.25, 1.15, r2);
@@ -443,7 +642,7 @@ void main() {
   // ---- sensor: grain at 30 Hz, faint blocks while the camera whips round
   float gr = hash(floor(gl_FragCoord.xy * uScale.z) + uGrain.xy * 977.0) - 0.5;
   float lumo = dot(o, vec3(0.3, 0.6, 0.1));
-  float amp = uFx2.w * (0.030 + 0.045 * (1.0 - lumo)) * (1.0 + uFx1.w) + 0.004;
+  float amp = uFx2.w * (0.030 + 0.045 * (1.0 - lumo) * mix(1.0, 0.10 + 0.90 * smoothstep(0.0, 0.25, lumo), uNight.x)) * (1.0 + uFx1.w) + 0.004;
 #if Q == 2
   if (uGrain.z > 0.01) {
     vec2 blk = floor(gl_FragCoord.xy / (16.0 * px));
@@ -501,15 +700,15 @@ const FAR_DEPTH = new Float32Array([1]);
 const NO_FX = { time: 0, exposure: 1, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0.7, grain: 0.6, indoor: 0 };
 const num = (v, d) => (typeof v === 'number' && v === v ? v : d);
 
-function depthTarget(size) {
-  const rt = new THREE.WebGLRenderTarget(size, size, {
+function depthTarget(size, high = size, compare = true) {
+  const rt = new THREE.WebGLRenderTarget(size, high, {
     format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: true, stencilBuffer: false,
     minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false,
   });
-  const d = new THREE.DepthTexture(size, size, THREE.UnsignedIntType);
+  const d = new THREE.DepthTexture(size, high, THREE.UnsignedIntType);
   d.format = THREE.DepthFormat;
   d.minFilter = d.magFilter = THREE.LinearFilter;
-  d.compareFunction = THREE.LessEqualCompare;
+  if (compare) d.compareFunction = THREE.LessEqualCompare; else d.minFilter = d.magFilter = THREE.NearestFilter;
   rt.depthTexture = d;
   return rt;
 }
@@ -562,12 +761,27 @@ export class SketchRenderer {
     this._env = null;
     this._dir = new THREE.Vector3();
     this._v = new THREE.Vector3();
-    this._m = new THREE.Matrix4();
+    this._m = new THREE.Matrix4();        // only ever holds rotations: Matrix4.lookAt() leaves the last row alone
+    this._pm = new THREE.Matrix4();       // projections
 
     // Lights: struct of arrays, compacted into the uniforms every frame.
-    this._pt = new Float32Array(MAX_POINTS * 9);       // x y z r g b radius life age
+    this._pt = new Float32Array(POOL * LS);
+    for (let i = 0; i < POOL; i++) this._pt[i * LS + 9] = -1;
     this._sp = new Float32Array(MAX_SPOTS * 9);        // on x y z range dx dy dz cos
     this._spI = new Float32Array(MAX_SPOTS);
+    this._spReady = new Uint8Array(MAX_SPOTS);         // has a shadow map that belongs to it
+    this._spTurn = 1;                                  // whose map is redrawn next
+    this._glare = new Float32Array(MAX_SPOTS);
+    this._bounce = new Float32Array(5);                // x y z radius strength of the glow round the spot of light
+    this._rows = new Int8Array(POINT_SHADOWS).fill(-1);
+    this._frustum = new THREE.Frustum();
+    this._world = null;
+    this._hit = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thickness: 0 };
+    this._vol = null;          // the light volume once more, for metering
+    this._weak = null; this._weakData = null; this._weakIds = null;    // dying lamps, see _dying()
+    this._adapt = 0;           // 0 = the eye has just been in the light, 1 = used to the dark
+    this._veil = 0;
+    this._soft = 1;            // strength of flashes, lowered by the calm presets
 
     // Resolution governor.
     this._gov = { ema: 0, n: 0, skip: 0, t: 0, okFor: 0, wait: 4, probing: false, over: 0, refresh: 0, top: 0, iv: new Float32Array(90), ivn: 0 };
@@ -637,6 +851,68 @@ export class SketchRenderer {
     this.shadowMaterial.defaultAttributeValues = { aCap: [0, 0], normal: [0, 1, 0] };
     sketch.uShadowMap.value = sketch.uDynMap.value = this.shadow.depthTexture;
     this._clearDepth(this.shadow);
+
+    this.torch = null;                     // depth atlas: own torch 2x2 units, others 1x1, below them two rows of six for flashes
+    this._unit = 0;
+    this.spotCam = new THREE.PerspectiveCamera(60, 1, 0.06, 30);
+    this.spotCam.matrixAutoUpdate = false;
+    this.faceCam = new THREE.PerspectiveCamera(90, 1, 0.05, 10);
+    this.faceCam.matrixAutoUpdate = false;
+    for (const c of [this.spotCam, this.faceCam]) { c.layers.set(LAYER_TORCH); c.layers.enable(LAYER_DYNAMIC); }
+    this._needTorch(TIERS[0].torch);
+
+    this.beam = new THREE.WebGLRenderTarget(4, 4, {
+      format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false,
+      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
+    });
+
+    // Dust in the beam and the torches that shine into the lens.
+    const lamp = {};
+    for (const n of [...LAMP_UNIFORMS, 'uCamPos', 'uCamRight', 'uCamUp', 'uPixel', 'uTime']) lamp[n] = sketch[n];
+    const g = new THREE.InstancedBufferGeometry(), seeds = new Float32Array(TIERS[2].motes * 4), rnd = new Rng(77);
+    for (let i = 0; i < seeds.length; i++) seeds[i] = rnd.next();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0]), 3));
+    g.setIndex([0, 1, 2, 0, 2, 3]);
+    g.setAttribute('iSeed', new THREE.InstancedBufferAttribute(seeds, 4));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    const mote = new THREE.RawShaderMaterial({
+      name: 'motes', glslVersion: THREE.GLSL3, vertexShader: MOTE_VERT, fragmentShader: MOTE_FRAG, uniforms: lamp,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
+      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+    });
+    this.motes = new THREE.Mesh(g, mote);
+    this.glares = new THREE.Mesh(inkQuads(MAX_SPOTS), inkMaterial({ mode: 'billboard', shape: GLARE_GLSL, depthTest: false, glow: 1 }));
+    for (const m of [this.motes, this.glares]) {
+      m.frustumCulled = false; m.matrixAutoUpdate = false; m.visible = false; m.userData.noShadow = true;
+      this.scene.add(m);
+    }
+    this.motes.name = 'motes'; this.motes.renderOrder = 6;
+    this.glares.name = 'glares'; this.glares.renderOrder = 9;
+  }
+
+  /** (Re)allocates the shadow atlas of torches and flashes; `unit` is the side of one tile. */
+  _needTorch(unit) {
+    if (this._unit === unit) return;
+    if (this.torch) this.torch.dispose();
+    this._unit = unit;
+    const t = this.torch = depthTarget(unit * 6, unit * 4, false);
+    t.scissorTest = true;
+    this._clearDepth(t);
+    sketch.uTorchMap.value = t.depthTexture;
+    sketch.uTorchTexel.value.set(1 / (unit * 6), 1 / (unit * 4));
+    const r = sketch.uSpotRect.value, e = 0.5;
+    for (let i = 0; i < MAX_SPOTS; i++) {
+      const x = i ? i + 1 : 0, s = i ? 1 : 2;
+      r[i * 4] = (x * unit + e) / (unit * 6); r[i * 4 + 1] = e / (unit * 4);
+      r[i * 4 + 2] = ((x + s) * unit - e) / (unit * 6); r[i * 4 + 3] = (s * unit - e) / (unit * 4);
+    }
+    for (let k = 0; k < POINT_SHADOWS; k++) sketch.uPointRow.value.set([0, (2 + k) / 4, 1 / 6, 1 / 4], k * 4);
+    if (this._spReady) { this._spReady.fill(0); this._dropFlashShadows(); }
+  }
+  _dropFlashShadows() {
+    this._rows.fill(-1);
+    for (let i = 0; i < POOL; i++) this._pt[i * LS + 9] = -1;
   }
 
   /** A shadow map must exist on the GPU before anything samples it, even while shadows are off. */
@@ -657,7 +933,7 @@ export class SketchRenderer {
     const u = this.u = {
       tColor: { value: this.rt.textures[0] }, tNormal: { value: this.rt.textures[1] }, tDepth: { value: this.rt.depthTexture }, tEdge: { value: this.edge.texture },
       uSize: { value: new THREE.Vector2(1, 1) }, uAo: { value: new THREE.Vector2(0.55, 1000) },
-      tAfter: { value: this.after.texture }, uPaper: { value: paperTexture }, uNoise: { value: noiseTexture }, uHatch: { value: hatchTexture },
+      tAfter: { value: this.after.texture }, tBeam: { value: this.beam.texture }, uBlind: { value: new THREE.Vector2(0.5, 0.5) }, uNight: { value: new THREE.Vector4() }, uPaper: { value: paperTexture }, uNoise: { value: noiseTexture }, uHatch: { value: hatchTexture },
       uSub: { value: new THREE.Vector2(1, 1) }, uTexel: { value: new THREE.Vector2(1, 1) }, uOut: { value: new THREE.Vector2(1, 1) },
       uScale: { value: new THREE.Vector4(1, 1, 1, 1.78) }, uLens: { value: new THREE.Vector4(0, 0, 1, 0) },
       uInvZ: { value: new THREE.Vector2(20, 20) }, uScroll: { value: new THREE.Vector2() },
@@ -672,6 +948,9 @@ export class SketchRenderer {
     const split = SPLIT.toFixed(3);
     this.post = [0, 1, 2].map((q) => make('page-' + q, POST_FRAG, u, { Q: q, SPLIT: split }));
     this.trace = [0, 1, 2].map((q) => make('trace-' + q, EDGE_FRAG, u, { Q: q, SPLIT: split, AO: TIERS[q].ao }));
+    const lamp = { tDepth: u.tDepth, uNoise: u.uNoise, uSub: u.uSub, uInvZ: u.uInvZ, uRayX: u.uRayX, uRayY: u.uRayY, uRayZ: u.uRayZ, uCamPos: sketch.uCamPos, uTime: sketch.uTime };
+    for (const n of LAMP_UNIFORMS) lamp[n] = sketch[n];
+    this.air = TIERS.map((T, q) => make('air-' + q, BEAM_FRAG, lamp, { SPLIT: split, BEAM0: T.beam[0], BEAM1: T.beam[1] }));
     this.copy = make('copy', COPY_FRAG, { tColor: u.tColor, uSub: u.uSub }, {});
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
@@ -698,6 +977,7 @@ export class SketchRenderer {
     this._gov.ema = 0; this._gov.skip = 20;
     this._clearDepth(this.shadow);
     if (this.dyn) this._clearDepth(this.dyn);
+    this._clearDepth(this.torch); this._spReady.fill(0); this._dropFlashShadows();
     if (this._bake) this.bakeShadows(this._bake.bounds, this._bake.dir);
   }
 
@@ -728,8 +1008,13 @@ export class SketchRenderer {
     const T = TIERS[t];
     sketch.uShadowCfg.value.w = T.taps;
     if (T.dyn) this._needDyn();
+    this._needTorch(T.torch);
+    for (const c of [this.spotCam, this.faceCam]) { if (t === 2) c.layers.enable(LAYER_SMALL); else c.layers.disable(LAYER_SMALL); }
     sketch.uDynCfg.value.x = 0;
-    if (hatchTexture.anisotropy !== T.aniso) { hatchTexture.anisotropy = T.aniso; hatchTexture.needsUpdate = true; }
+    sketch.uDetail.value = t;
+    sketch.uSpotSoft.value = t === 2 ? 1 : 0;
+    this.motes.geometry.instanceCount = T.motes;
+    if (hatchTexture.anisotropy !== T.aniso) { hatchTexture.anisotropy = grainTexture.anisotropy = T.aniso; hatchTexture.needsUpdate = grainTexture.needsUpdate = true; }
     if (changed) { this._dirty = true; this._resetGovernor(); }
   }
 
@@ -739,6 +1024,8 @@ export class SketchRenderer {
     // settings.fov is the horizontal field of view at 16:9.
     this.baseFov = 2 * Math.atan(Math.tan((clamp(num(s.fov, 82), 50, 120) * Math.PI) / 360) * 9 / 16) * 180 / Math.PI;
     this.camera.fov = this.baseFov;
+    // Whoever asked for a calm picture also gets gentler flashes in the dark.
+    this._soft = 0.55 + 0.45 * clamp01((num(s.shake, 0.8) - 0.3) / 0.4);
     if ((s.quality || 'auto') !== this.quality || this.quality === 'auto') this.setQuality(s.quality || 'auto');
   }
 
@@ -762,6 +1049,7 @@ export class SketchRenderer {
     this._tw = Math.ceil(pw * top); this._th = Math.ceil(ph * top);
     this.rt.setSize(this._tw, this._th);
     this.edge.setSize(this._tw, this._th);
+    this.beam.setSize(Math.max(2, Math.ceil(pw / 4)), Math.max(2, Math.ceil(ph / 4)));
     this._iw = 0;
     this._applyScale(this.fixedScale > 0 ? this.fixedScale : finest && this._strong && this.timer ? top : Math.min(this.scale, top));
     this._resetGovernor();
@@ -820,6 +1108,7 @@ export class SketchRenderer {
       if (!o.isMesh || !o.material || o.userData.noShadow) return;
       if ((o.material.userData && o.material.userData.sketchKind === 'static') || o.userData.staticShadow) {
         marked.push(o, o.frustumCulled); o.layers.enable(LAYER_BAKE); o.frustumCulled = false;
+        o.layers.enable(o.parent && o.parent.isLOD ? LAYER_SMALL : LAYER_TORCH);
       }
     });
     this._drawDepth(this.shadow, cam);
@@ -867,10 +1156,18 @@ export class SketchRenderer {
    */
   setEnvironment(map, world = null) {
     this._env = map;
+    this._world = world && world.raycast ? world : null;
     const sun = map.sun || {};
-    sketch.uSunStrength.value = 0.62 * clamp(num(sun.strength, 1), 0, 2);
-    sketch.uAmbient.value = clamp(num(map.ambient, 0.6), 0.05, 1.2);
+    const dark = map.dark === true ? 1 : clamp01(num(map.dark, 0));
+    // Overcast: the sun only hints at a direction, most of the light comes from the whole sky.
+    sketch.uSunStrength.value = 0.40 * clamp(num(sun.strength, 1), 0, 2) * (1 - 0.72 * dark);
+    sketch.uAmbient.value = clamp(num(map.ambient, 0.6), 0.05, 1.2) * 1.14;
+    sketch.uDark.value = dark;
+    this._adapt = 0; this._veil = 0; this._vol = null; this._glare.fill(0);
+    this._pt.fill(0); this._dropFlashShadows(); this._spReady.fill(0); this._bounce.fill(0);
+    if (map.group && world && world.raycast) this._tagSurfaces(map.group, world, map.lamps || [], dark);
     const old = sketch.uVol.value;
+    this._dying(null);
     const lamps = map.lamps || [], indoor = map.indoor || [];
     if (!map.bounds || (!lamps.length && !indoor.length && !world)) {
       sketch.uVol.value = voidVolume; sketch.uVolInv.value.set(0, 0, 0);
@@ -891,13 +1188,18 @@ export class SketchRenderer {
     const clear = world && world.losClear ? (ax, ay, az, bx, by, bz) => world.losClear(ax, ay, az, bx, by, bz) : () => true;
 
     const c = new THREE.Color();
+    // Dying lamps go into a volume of their own: four strengths per cell and whose they are. Lamps that never reach
+    // the same place share one of the four, so any number of them costs two fetches.
+    const weak = this._pickDying(lamps);
+    const part = weak.length ? new Float32Array(n * 4) : null, whose = weak.length ? new Uint8Array(n * 4) : null;
     for (let q = 0; q < lamps.length; q++) {
-      const L = lamps[q], R = num(L.radius, 6), I = num(L.intensity, 1);
+      const L = lamps[q], R = num(L.radius, 6), I = num(L.intensity, 1), W = weak.find((w) => w.lamp === q);
       if (Array.isArray(L.color)) c.setRGB(L.color[0], L.color[1], L.color[2]);
       else { c.set(L.color === undefined ? 0xfff0d0 : L.color); c.convertLinearToSRGB(); }
       const i0 = Math.max(0, Math.floor((L.x - R - lo[0]) / sx)), i1 = Math.min(nx - 1, Math.floor((L.x + R - lo[0]) / sx));
       const j0 = Math.max(0, Math.floor((L.y - R - lo[1]) / sy)), j1 = Math.min(ny - 1, Math.floor((L.y + R - lo[1]) / sy));
       const k0 = Math.max(0, Math.floor((L.z - R - lo[2]) / sz)), k1 = Math.min(nz - 1, Math.floor((L.z + R - lo[2]) / sz));
+      if (W) { W.r = c.r; W.g = c.g; W.b = c.b; }
       for (let k = k0; k <= k1; k++) for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
         const x = lo[0] + (i + 0.5) * sx, y = lo[1] + (j + 0.5) * sy, z = lo[2] + (k + 0.5) * sz;
         const d2 = (x - L.x) ** 2 + (y - L.y) ** 2 + (z - L.z) ** 2;
@@ -908,9 +1210,28 @@ export class SketchRenderer {
         // Stop short of the lamp so its own housing does not count as an obstacle.
         const d = Math.sqrt(d2), t = d > 0.4 ? (d - 0.3) / d : 0;
         if (d > 0.4 && !clear(x, y, z, x + (L.x - x) * t, y + (L.y - y) * t, z + (L.z - z) * t)) continue;
+        if (W) { W.at.push(i, j, k); W.how.push(a); continue; }
         const o = cell(i, j, k) * 3;
         rgb[o] += c.r * a; rgb[o + 1] += c.g * a; rgb[o + 2] += c.b * a;
       }
+    }
+
+    // Who shares a slot is decided by what each lamp really lights, walls and floors included. Every lamp owns its cells
+    // and two more all round, which is as far as the blur and the texture filter can carry its light.
+    const taken = weak.length ? new Uint8Array(n * 4) : null;
+    for (const W of weak) {
+      const own = new Set();
+      for (let q = 0; q < W.at.length; q += 3) for (let k = Math.max(0, W.at[q + 2] - 2); k <= Math.min(nz - 1, W.at[q + 2] + 2); k++)
+        for (let j = Math.max(0, W.at[q + 1] - 2); j <= Math.min(ny - 1, W.at[q + 1] + 2); j++) for (let i = Math.max(0, W.at[q] - 2); i <= Math.min(nx - 1, W.at[q] + 2); i++) own.add(cell(i, j, k));
+      let least = Infinity;
+      for (let s = 0; s < 4; s++) { let clash = 0; for (const o of own) clash += taken[o * 4 + s]; if (clash < least) { least = clash; W.slot = s; } }
+      W.clash = least;
+      for (const o of own) if (!taken[o * 4 + W.slot]) { taken[o * 4 + W.slot] = 1; whose[o * 4 + W.slot] = W.row; }
+      for (let q = 0; q < W.how.length; q++) {
+        const o = cell(W.at[q * 3], W.at[q * 3 + 1], W.at[q * 3 + 2]) * 4 + W.slot;
+        if (W.how[q] > part[o]) { part[o] = W.how[q]; whose[o] = W.row; }
+      }
+      W.at = W.how = null;
     }
 
     const inRoom = (x, y, z) => {
@@ -952,70 +1273,372 @@ export class SketchRenderer {
       for (let e = 0; e < 3; e++) data[o + e] = 255 * clamp01(blur(rgb, 3, e, i, j, k) * 0.5);
       data[o + 3] = 255 * clamp01(blur(sky, 1, 0, i, j, k));
     }
-    const t = new THREE.Data3DTexture(data, nx, ny, nz);
-    t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
-    t.minFilter = t.magFilter = THREE.LinearFilter;
-    t.wrapS = t.wrapT = t.wrapR = THREE.ClampToEdgeWrapping;
-    t.needsUpdate = true;
+    const volume = (d, filter) => {
+      const t = new THREE.Data3DTexture(d, nx, ny, nz);
+      t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
+      t.minFilter = t.magFilter = filter;
+      t.wrapS = t.wrapT = t.wrapR = THREE.ClampToEdgeWrapping;
+      t.needsUpdate = true;
+      return t;
+    };
+    const t = volume(data, THREE.LinearFilter);
+    if (weak.length) {
+      const reach = new Uint8Array(n * 4);
+      for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const o = cell(i, j, k) * 4;
+        for (let e = 0; e < 4; e++) reach[o + e] = 255 * clamp01(blur(part, 4, e, i, j, k) * 0.5);
+      }
+      this._dying(weak, volume(reach, THREE.LinearFilter), volume(whose, THREE.NearestFilter), reach, whose);
+    }
+    this._vol = { data, nx, ny, nz };
     sketch.uVol.value = t;
     sketch.uVolMin.value.set(lo[0], lo[1], lo[2]);
     sketch.uVolInv.value.set(1 / (hi[0] - lo[0]), 1 / (hi[1] - lo[1]), 1 / (hi[2] - lo[2]));
     if (old && old !== voidVolume) old.dispose();
   }
 
+  /** Dying lamps of a map, each with a row in uFlick. slot: which of the four strengths of a cell it uses. */
+  _pickDying(lamps) {
+    const out = [];
+    for (let q = 0; q < lamps.length && out.length < MAX_FLICKER; q++)
+      if (lamps[q].flicker > 0) out.push({ lamp: q, flicker: lamps[q].flicker, slot: 0, row: out.length, r: 1, g: 1, b: 1, at: [], how: [], clash: 0 });
+    return out;
+  }
+
+  /** Puts the volumes of the dying lamps in place, or takes them away. */
+  _dying(list, reach = voidVolume, whose = voidVolume, data = null, ids = null) {
+    for (const k of ['uFlickVol', 'uFlickId']) { const t = sketch[k].value; if (t !== voidVolume) t.dispose(); }
+    sketch.uFlickVol.value = reach; sketch.uFlickId.value = whose; sketch.uFlickOn.value = list ? 1 : 0;
+    this._weak = list; this._weakData = data; this._weakIds = ids;
+  }
+
+  /** How bright every dying lamp is at this moment of the match. */
+  _flicker(time) {
+    const list = this._weak, T = sketch.uFlick.value, calm = clamp01((1 - this._soft) / 0.45);
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const w = list[i], k = lampLevel(w.lamp, w.flicker, time, calm), o = i * 4;
+      T[o] = w.r * k; T[o + 1] = w.g * k; T[o + 2] = w.b * k; T[o + 3] = k;
+    }
+  }
+
+  /**
+   * Writes into the spare fourth byte of the vertex colours what each drawn patch is made of: the solid right behind
+   * it knows. Code = layer of grainTexture * 2 + 1 if the longer side of the patch stands upright in its plane.
+   */
+  _tagSurfaces(group, world, lamps, dark) {
+    const weak = this._pickDying(lamps), glass = [];
+    lamps.forEach((L, i) => { const w = weak.find((q) => q.lamp === i); if (w || dark > 0.3) glass.push({ x: L.x, y: L.y, z: L.z, row: w ? w.row : MAX_FLICKER }); });
+    const hit = this._hit, code = {};
+    SURFACES.forEach((n, i) => { code[n] = i; });
+    const WOOD = code.wood, METAL = code.metal, PLASTER = code.plaster, BRICK = code.brick, CLOTH = code.carpet, DIRT = code.dirt, CONCRETE = code.concrete;
+    group.traverse((o) => {
+      const g = o.isMesh && o.geometry, col = g && g.attributes.color, ix = g && g.index;
+      if (!col || col.itemSize !== 4 || !(col.array instanceof Uint8Array) || !ix || !o.material.userData || o.material.userData.sketchKind !== 'static') return;
+      const c = col.array, p = g.attributes.position.array, nor = g.attributes.normal.array, id = ix.array, dx = o.matrixWorld.elements;
+      const far = o.userData.noShadow === true;
+      o.updateWorldMatrix(true, false);
+      for (let i = 0; i < id.length;) {
+        // One patch is a fan: triangles that share their first corner. Its corners belong to nobody else.
+        const a = id[i];
+        let lo = a, hi = a, j = i;
+        while (j < id.length && id[j] === a) { lo = Math.min(lo, id[j + 1], id[j + 2]); hi = Math.max(hi, id[j + 1], id[j + 2]); j += 3; }
+        i = j > i ? j : i + 3;
+        const nx = nor[a * 4] / 127, ny = nor[a * 4 + 1] / 127, nz = nor[a * 4 + 2] / 127;
+        const flat = Math.abs(ny) > Math.abs(nx) && Math.abs(ny) > Math.abs(nz), sideX = !flat && Math.abs(nx) > Math.abs(nz);
+        let x = 0, y = 0, z = 0, u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+        for (let k = lo; k <= hi; k++) {
+          const X = p[k * 3], Y = p[k * 3 + 1], Z = p[k * 3 + 2], u = sideX ? Z : X, v = flat ? Z : Y;
+          x += X; y += Y; z += Z;
+          if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v;
+        }
+        const n = hi - lo + 1, r = c[a * 4], gr = c[a * 4 + 1], b = c[a * 4 + 2], sat = Math.max(r, gr, b) - Math.min(r, gr, b);
+        const w = u1 - u0, h = v1 - v0, small = w * h < 0.004;
+        x = x / n + dx[12]; y = y / n + dx[13]; z = z / n + dx[14];
+        let m = -1;
+        if (!far && !small && (world.raycast(x + nx * 0.05, y + ny * 0.05, z + nz * 0.05, -nx, -ny, -nz, 0.16, hit) || world.raycast(x + nx * 0.05, y + ny * 0.05, z + nz * 0.05, -nx, -ny, -nz, 0.10, hit, 'walk'))) m = hit.mat === 'glass' ? -2 : code[hit.mat] ?? -1;
+        const woody = r - b > 38 && r > gr + 12 && gr > b + 8, reddish = r - gr > 45 && gr - b < 45;
+        // Paint, paper and plaster cover what lies behind them, and a colour gives away what no collider knows.
+        if (m === BRICK && !reddish) m = PLASTER;
+        else if (m === WOOD && !woody && sat < 26 && r < 150) m = METAL;
+        else if (m === WOOD && !woody && w * h > 2.6) m = PLASTER;     // no panel is that big: a painted wall
+        else if (m === METAL && woody) m = WOOD;
+        else if (m === CONCRETE && !flat && sat > 34) m = PLASTER;
+        else if (m === -1) m = woody ? WOOD : reddish && !small ? BRICK : gr > r + 12 && gr > b + 12 ? DIRT : sat < 26 && r < 150 ? METAL : -1;
+        if (m === BRICK && w < 0.4 && h < 0.2) m = CONCRETE;           // a brick that is already drawn as one
+        if (m === CLOTH && !flat) m = CLOTH;
+        const q = m === -2 ? 240 : m < 0 ? 255 : m * 2 + (h > w ? 1 : 0);
+        let up = m === WOOD || m === METAL ? q : q >= 240 ? q : m * 2;  // only grain has a direction
+        // The glass of a lamp: bright paint right next to one of the lights of the map.
+        if (r > 245 && gr > 235 && b > 150 && b < 215) for (let e = 0; e < glass.length; e++) {
+          const L = glass[e], hx = x - L.x, hy = y - L.y, hz = z - L.z;
+          if (hx * hx + hy * hy + hz * hz < 0.5) { up = GLOW + L.row; break; }
+        }
+        for (let k = lo; k <= hi; k++) c[k * 4 + 3] = up;
+      }
+      col.needsUpdate = true;
+    });
+  }
+
   // ---------------------------------------------------------------- moving lights
 
   addLight(x, y, z, r, g, b, radius = 6, life = 0.06) {
-    const p = this._pt;
+    const p = this._pt, dark = sketch.uDark.value;
     let best = 0, least = Infinity;
-    for (let i = 0; i < MAX_POINTS; i++) {
-      const o = i * 9, left = p[o + 7] > 0 ? 1 - p[o + 8] / p[o + 7] : -1;
-      if (left < least) { least = left; best = o; }
+    for (let i = 0; i < POOL; i++) {
+      const o = i * LS, left = p[o + 7] > 0 ? 1 - p[o + 8] / p[o + 7] : -1;
+      if (left < least) { least = left; best = i; }
     }
-    p[best] = x; p[best + 1] = y; p[best + 2] = z; p[best + 3] = r; p[best + 4] = g; p[best + 5] = b;
-    p[best + 6] = Math.max(0.1, radius); p[best + 7] = Math.max(0.001, life); p[best + 8] = 0;
+    this._freeRow(best);
+    const c = this.camera.position, d = Math.sqrt((x - c.x) * (x - c.x) + (y - c.y) * (y - c.y) + (z - c.z) * (z - c.z));
+    const near = d < 1.3 && radius < 10;
+    // The own muzzle lights everything in view at once: held back, so that full auto strobes the room and not the eyes.
+    const o = best * LS, k = this._soft * (near ? 1 - 0.38 * dark : 1), R = Math.max(0.1, radius * (1 + 0.5 * dark));
+    p[o] = x; p[o + 1] = y; p[o + 2] = z; p[o + 3] = r * k; p[o + 4] = g * k; p[o + 5] = b * k;
+    p[o + 6] = R; p[o + 7] = Math.max(0.001, life); p[o + 8] = 0;
+    // A flash next to the eye hides its own shadows; everybody else's are what makes the dark come alive.
+    const power = Math.max(r, g, b) * R / (1 + 0.12 * d);
+    p[o + 10] = power;
+    p[o + 9] = !near && d < 40 && power > 0.4 && (dark > 0.05 || this.tier === 2) ? -2 : -1;
+    // Nobody keeps his night eyes behind a muzzle flash.
+    this._adapt *= 1 - 0.30 * clamp01(power / 12) * (d < 12 ? 1 : 0.3);
   }
 
-  setFlashlight(on, pos, dir) { this.setSpot(0, on, pos, dir, 22, 0.885, 1.0); }
+  _freeRow(i) {
+    const o = i * LS + 9, k = this._pt[o];
+    if (k >= 0) this._rows[k] = -1;
+    this._pt[o] = -1;
+  }
 
-  setSpot(i, on, pos, dir, range = 20, cosOuter = 0.9, intensity = 1) {
+  setFlashlight(on, pos, dir) { this.setSpot(0, on, pos, dir, 28, 0.885, 1.0); }
+
+  setSpot(i, on, pos, dir, range = 26, cosOuter = 0.885, intensity = 1) {
     if (i < 0 || i >= MAX_SPOTS) return;
-    const s = this._sp, o = i * 9;
+    const s = this._sp, o = i * 9, was = s[o];
     s[o] = on && pos && dir ? 1 : 0;
-    if (!s[o]) return;
+    if (!s[o]) { this._spReady[i] = 0; return; }
     const l = Math.hypot(dir.x, dir.y, dir.z) || 1;
+    // A slot may be handed from one player to another: a map drawn for somebody else is worthless.
+    if (!was || Math.abs(s[o + 1] - pos.x) + Math.abs(s[o + 2] - pos.y) + Math.abs(s[o + 3] - pos.z) > 1.2) this._spReady[i] = 0;
     s[o + 1] = pos.x; s[o + 2] = pos.y; s[o + 3] = pos.z; s[o + 4] = range;
-    s[o + 5] = dir.x / l; s[o + 6] = dir.y / l; s[o + 7] = dir.z / l; s[o + 8] = cosOuter;
+    s[o + 5] = dir.x / l; s[o + 6] = dir.y / l; s[o + 7] = dir.z / l; s[o + 8] = clamp(cosOuter, 0.6, 0.995);
     this._spI[i] = intensity;
   }
 
   _uploadLights(dt) {
     const p = this._pt, pp = sketch.uPointPos.value, pc = sketch.uPointCol.value;
     let n = 0;
-    for (let i = 0; i < MAX_POINTS; i++) {
-      const o = i * 9;
+    for (let i = 0; i < POOL; i++) {
+      const o = i * LS;
       if (p[o + 7] <= 0) continue;
       const k = 1 - p[o + 8] / p[o + 7];
       p[o + 8] += dt;                              // a light always survives the frame it was added in
-      if (k <= 0) { p[o + 7] = 0; continue; }
-      const q = n * 4, a = k * k * (3 - 2 * k);
+      if (k <= 0) { p[o + 7] = 0; this._freeRow(i); continue; }
+      const q = n * 4, a = k * k * (0.35 + 0.65 * k);
       pp[q] = p[o]; pp[q + 1] = p[o + 1]; pp[q + 2] = p[o + 2]; pp[q + 3] = p[o + 6];
-      pc[q] = p[o + 3] * a; pc[q + 1] = p[o + 4] * a; pc[q + 2] = p[o + 5] * a;
+      pc[q] = p[o + 3] * a; pc[q + 1] = p[o + 4] * a; pc[q + 2] = p[o + 5] * a; pc[q + 3] = Math.max(-1, p[o + 9]);
       n++;
     }
-    sketch.uPointCount.value = n;
     const s = this._sp, sp = sketch.uSpotPos.value, sd = sketch.uSpotDir.value, sc = sketch.uSpotCol.value;
-    n = 0;
+    let last = 0;
     for (let i = 0; i < MAX_SPOTS; i++) {
-      const o = i * 9;
-      if (!s[o]) continue;
-      const q = n * 4, a = this._spI[i];
-      sp[q] = s[o + 1]; sp[q + 1] = s[o + 2]; sp[q + 2] = s[o + 3]; sp[q + 3] = s[o + 4];
+      // Slots keep their place, because slot 0 is treated differently; an empty one reaches nowhere.
+      const o = i * 9, q = i * 4, a = s[o] ? 1.12 * this._spI[i] : 0;
+      sp[q] = s[o + 1]; sp[q + 1] = s[o + 2]; sp[q + 2] = s[o + 3]; sp[q + 3] = s[o] ? s[o + 4] : 0.001;
       sd[q] = s[o + 5]; sd[q + 1] = s[o + 6]; sd[q + 2] = s[o + 7]; sd[q + 3] = s[o + 8];
-      sc[q] = 0.95 * a; sc[q + 1] = 0.90 * a; sc[q + 2] = 0.72 * a;
-      n++;
+      sc[q] = SPOT_COLOR[0] * a; sc[q + 1] = SPOT_COLOR[1] * a; sc[q + 2] = SPOT_COLOR[2] * a; sc[q + 3] = this._spReady[i];
+      if (s[o]) last = i + 1;
     }
-    sketch.uSpotCount.value = n;
+    sketch.uSpotCount.value = last;
+    n = this._bounceLight(dt, n);
+    sketch.uPointCount.value = n;
+    this._flashes = n;
+  }
+
+  /** Light thrown back by whatever the own torch hits: one soft lamp in front of that spot. */
+  _bounceLight(dt, n) {
+    const b = this._bounce, s = this._sp;
+    let want = 0, R = 4;
+    if (s[0] && this._world) {
+      const h = this._hit, hit = this._world.raycast(s[1], s[2], s[3], s[5], s[6], s[7], s[4], h);
+      if (hit) {
+        const x = h.x + h.nx * 0.45, y = h.y + h.ny * 0.45, z = h.z + h.nz * 0.45;
+        const far = Math.abs(x - b[0]) + Math.abs(y - b[1]) + Math.abs(z - b[2]);
+        const k = far > 3 ? 1 : 1 - Math.exp(-16 * dt);
+        if (far > 3) b[4] *= 0.4;                 // the spot jumped to another wall: its glow has to grow again
+        b[0] += (x - b[0]) * k; b[1] += (y - b[1]) * k; b[2] += (z - b[2]) * k;
+        want = 0.40 * this._spI[0] / (1 + 0.022 * h.t * h.t) * (0.3 + 0.7 * sketch.uDark.value);
+        R = 3.2 + 0.55 * Math.min(h.t, 12);
+      }
+    }
+    b[4] = damp(b[4], want, 14, dt);
+    b[3] = damp(b[3] || R, R, 10, dt);
+    if (b[4] < 0.004) return n;
+    const q = n * 4, pp = sketch.uPointPos.value, pc = sketch.uPointCol.value;
+    pp[q] = b[0]; pp[q + 1] = b[1]; pp[q + 2] = b[2]; pp[q + 3] = b[3];
+    pc[q] = SPOT_COLOR[0] * b[4]; pc[q + 1] = SPOT_COLOR[1] * b[4]; pc[q + 2] = SPOT_COLOR[2] * b[4]; pc[q + 3] = -1;
+    return n + 1;
+  }
+
+  /** Draws the depth maps that torches and new flashes need in this frame. Needs an up-to-date camera. */
+  _lightShadows() {
+    const s = this._sp, ready = this._spReady, p = this._pt;
+    let any = false;
+    const auto = this.scene.matrixWorldAutoUpdate;
+    this.scene.matrixWorldAutoUpdate = false;
+    // The own torch every frame ('low': every other), of the rest one per frame.
+    if (s[0] && (!ready[0] || this.tier > 0 || (this._frame & 1) === 0)) { this._spotShadow(0); any = true; }
+    if (sketch.uSpotCount.value > 1 && (this.tier > 0 || this._frame & 1)) {
+      for (let k = 1; k < MAX_SPOTS; k++) {
+        this._spTurn = this._spTurn % (MAX_SPOTS - 1) + 1;
+        if (s[this._spTurn * 9]) { this._spotShadow(this._spTurn); any = true; break; }
+      }
+    }
+    for (let i = 1; i < MAX_SPOTS; i++) if (s[i * 9] && !ready[i]) { this._spotShadow(i); any = true; }
+    const sc = sketch.uSpotCol.value;
+    for (let i = 0; i < MAX_SPOTS; i++) sc[i * 4 + 3] = ready[i];
+
+    // At most one flash per frame gets its six views; it keeps them for the few frames it lives.
+    let pick = -1, most = 0;
+    for (let i = 0; i < POOL; i++) {
+      const o = i * LS;
+      if (p[o + 9] !== -2) continue;
+      p[o + 9] = -1;
+      if (p[o + 7] > 0 && p[o + 10] > most) { most = p[o + 10]; pick = i; }
+    }
+    if (pick >= 0) {
+      let row = -1, least = most;
+      for (let k = 0; k < TIERS[this.tier].flashes; k++) {
+        const w = this._rows[k];
+        if (w < 0) { row = k; break; }
+        const v = p[w * LS + 10] * (1 - p[w * LS + 8] / p[w * LS + 7]);
+        if (v < least) { least = v; row = k; }
+      }
+      if (row >= 0) {
+        if (this._rows[row] >= 0) this._freeRow(this._rows[row]);
+        this._rows[row] = pick; p[pick * LS + 9] = row;
+        this._flashShadow(row, pick * LS); any = true;
+      }
+    }
+    if (any) {
+      // Rows may have changed hands since the upload.
+      const pc = sketch.uPointCol.value;
+      let n = 0;
+      for (let i = 0; i < POOL; i++) if (p[i * LS + 7] > 0) pc[n++ * 4 + 3] = p[i * LS + 9];
+      this.gl.setRenderTarget(null);
+    }
+    this.scene.matrixWorldAutoUpdate = auto;
+  }
+
+  _tile(cam, x, y, size, empty) {
+    const gl = this.gl, sc = this.scene, rt = this.torch;
+    rt.viewport.set(x, y, size, size); rt.scissor.set(x, y, size, size);
+    gl.setRenderTarget(rt);
+    gl.state.buffers.depth.setMask(true);
+    this.ctx.clearBufferfv(this.ctx.DEPTH, 0, FAR_DEPTH);
+    if (empty) return;
+    const over = sc.overrideMaterial;
+    sc.overrideMaterial = this.shadowMaterial;
+    gl.render(sc, cam);
+    sc.overrideMaterial = over;
+  }
+
+  _spotShadow(i) {
+    const s = this._sp, o = i * 9, cam = this.spotCam, U = this._unit;
+    const fov = 2 * Math.acos(Math.max(0.5736, 1 - 2.3 * (1 - s[o + 8]))) * 180 / Math.PI;    // the spill too, at most 110 degrees
+    // Beyond some distance the beam is too weak for its shadows to show; what is not in the map is taken as lit.
+    const far = Math.min(s[o + 4] + 1, this.tier === 0 ? 15 : i ? 18 : 24);
+    if (cam.fov !== fov || cam.far !== far) { cam.fov = fov; cam.far = far; cam.updateProjectionMatrix(); }
+    this._v.set(s[o + 1], s[o + 2], s[o + 3]);
+    this._dir.set(s[o + 1] + s[o + 5], s[o + 2] + s[o + 6], s[o + 3] + s[o + 7]);
+    const steep = Math.abs(s[o + 6]) > 0.97;
+    cam.up.set(0, steep ? 0 : 1, steep ? 1 : 0);
+    cam.matrixWorld.lookAt(this._v, this._dir, cam.up).setPosition(this._v);
+    cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+    const x = i ? i + 1 : 0, size = i ? 1 : 2;
+    cam.matrixWorldAutoUpdate = false;
+    this._tile(cam, x * U, 0, size * U, false);
+    const w = size / 6, h = size / 4;
+    this._pm.set(w / 2, 0, 0, x / 6 + w / 2, 0, h / 2, 0, h / 2, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+    this._pm.multiply(cam.projectionMatrix).multiply(cam.matrixWorldInverse).toArray(sketch.uSpotMat.value, i * 16);
+    this._spReady[i] = 1;
+  }
+
+  _flashShadow(row, o) {
+    const p = this._pt, cam = this.faceCam, U = this._unit, R = p[o + 6], x = p[o], y = p[o + 1], z = p[o + 2];
+    cam.near = 0.05; cam.far = R; cam.updateProjectionMatrix();
+    cam.matrixWorldAutoUpdate = false;
+    sketch.uPointZ.value[row * 2] = 0.05; sketch.uPointZ.value[row * 2 + 1] = R;
+    this._pm.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    this._frustum.setFromProjectionMatrix(this._pm);
+    const e = cam.matrixWorld.elements;
+    for (let f = 0; f < 6; f++) {
+      const F = FACES[f], rx = F[0], ry = F[1], rz = F[2], ux = F[3], uy = F[4], uz = F[5];
+      const bx = ry * uz - rz * uy, by = rz * ux - rx * uz, bz = rx * uy - ry * ux;            // backwards = right x up
+      e[0] = rx; e[1] = ry; e[2] = rz; e[3] = 0; e[4] = ux; e[5] = uy; e[6] = uz; e[7] = 0;
+      e[8] = bx; e[9] = by; e[10] = bz; e[11] = 0; e[12] = x; e[13] = y; e[14] = z; e[15] = 1;
+      cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+      // A side nobody can see from here stays empty.
+      let seen = true;
+      for (let q = 0; q < 6 && seen; q++) {
+        const P = this._frustum.planes[q], N = P.normal, at = N.x * x + N.y * y + N.z * z + P.constant;
+        const b = -(N.x * bx + N.y * by + N.z * bz) * R, r = Math.abs(N.x * rx + N.y * ry + N.z * rz) * R, u = Math.abs(N.x * ux + N.y * uy + N.z * uz) * R;
+        if (at < 0 && at + b + r + u < 0) seen = false;
+      }
+      this._tile(cam, f * U, (2 + row) * U, U, !seen);
+    }
+  }
+
+  /** How far the eye is used to the dark, and the glare of torches pointed at it. */
+  _eye(dt, cx, cy, cz) {
+    const dark = sketch.uDark.value, s = this._sp, m = this.glares, V = this._vol;
+    let veil = 0, worst = 0, count = 0;
+    const g = m.geometry, P = g.attributes.iPos.array, C = g.attributes.iColor.array, D = g.attributes.iData.array, A = g.attributes.iDir.array;
+    for (let i = 1; i < MAX_SPOTS; i++) {
+      const o = i * 9;
+      let want = 0, d = 1;
+      if (s[o]) {
+        const x = cx - s[o + 1], y = cy - s[o + 2], z = cz - s[o + 3];
+        d = Math.sqrt(x * x + y * y + z * z) || 1;
+        const across = (1 - (x * s[o + 5] + y * s[o + 6] + z * s[o + 7]) / d) / (1 - s[o + 8]);
+        want = 0.85 * clamp01(1.25 - across) + 0.20 * clamp01(1 - across / 7);
+        want *= clamp01(1.2 - d / 60);
+        if (want > 0.01 && this._world && !this._world.losClear(s[o + 1] + s[o + 5] * 0.1, s[o + 2] + s[o + 6] * 0.1, s[o + 3] + s[o + 7] * 0.1, cx, cy, cz)) want = 0;
+      }
+      const k = this._glare[i] = damp(this._glare[i], want, 24, dt);
+      if (k < 0.01 || !s[o]) continue;
+      const q = count++ * 4;
+      P[q] = s[o + 1]; P[q + 1] = s[o + 2]; P[q + 2] = s[o + 3]; P[q + 3] = (0.10 + 0.55 * k) * Math.min(d, 26) * 0.55 + 0.12;
+      A[q] = 0; A[q + 1] = 0; A[q + 2] = 1; A[q + 3] = 0;
+      C[q] = 1; C[q + 1] = 0.985; C[q + 2] = 0.93; C[q + 3] = Math.min(1, 0.25 + k);
+      D[q] = k; D[q + 1] = i * 0.31; D[q + 2] = 0; D[q + 3] = 0;
+      const v = Math.max(0, k - 0.35) / (1 + 0.08 * d);
+      if (v > worst) {
+        worst = v;
+        const a = this._v.set(s[o + 1], s[o + 2], s[o + 3]).applyMatrix4(this.camera.matrixWorldInverse);
+        if (a.z < -0.05) { a.applyMatrix4(this.camera.projectionMatrix); this.u.uBlind.value.set(a.x * 0.5 + 0.5, a.y * 0.5 + 0.5); }
+      }
+      veil += v;
+    }
+    m.visible = count > 0;
+    if (count) { g.instanceCount = count; for (let k = 0; k < 4; k++) g.attributes[INK_ATTR[k]].needsUpdate = true; }
+    this._veil = Math.min(0.62, veil * (0.35 + 0.75 * dark));
+    this.motes.visible = sketch.uSpotCount.value > 0 && dark > 0.02;
+
+    // What the place is like without the torch, plus the torch itself.
+    let lum = s[0] ? 0.55 : 0;
+    if (V) {
+      const lo = sketch.uVolMin.value, inv = sketch.uVolInv.value;
+      const i = Math.floor(clamp01((cx - lo.x) * inv.x) * (V.nx - 1) + 0.5), j = Math.floor(clamp01((cy - lo.y) * inv.y) * (V.ny - 1) + 0.5), k = Math.floor(clamp01((cz - lo.z) * inv.z) * (V.nz - 1) + 0.5);
+      const o = ((k * V.ny + j) * V.nx + i) * 4, sky = V.data[o + 3] / 255;
+      lum += V.data[o + 1] / 127 + 0.42 * sky * sky * sketch.uAmbient.value;
+      if (this._weak) for (let q = 0; q < 4; q++) lum += (this._weakData[o + q] / 127) * sketch.uFlick.value[this._weakIds[o + q] * 4 + 1];
+    }
+    const used = 1 - clamp01((lum + this._veil * 2 - 0.06) / 0.34);
+    // Losing it takes a blink, getting it back takes the better part of ten seconds.
+    this._adapt = damp(this._adapt, used, used > this._adapt ? 0.30 : 2.6, dt);
+    sketch.uFloor.value = 0.006 + 0.030 * this._adapt;
+    this.u.uNight.value.set(dark, this._adapt, this._veil, 0);
   }
 
   // ---------------------------------------------------------------- frame
@@ -1056,7 +1679,10 @@ export class SketchRenderer {
     const T = TIERS[this.tier];
     sketch.uMinPx.value = Math.max(1.2, T.minPx * (this._ih / this._h) * (this._h / 1080));
     sketch.uHatchK.value = (this._ih / 1080) * T.hatch;
+    this._flicker(num(fx.lamps, time));
     this._uploadLights(dt);
+    this._eye(dt, e[12], e[13], e[14]);
+    this._lightShadows();
 
     // Shadows of moving things.
     const dynOn = T.dyn && sketch.uSunStrength.value > 0.02 && sketch.uShadowCfg.value.x > 0;
@@ -1110,6 +1736,10 @@ export class SketchRenderer {
     u.uGrain.value.z = clamp01((spin - 2.6) / 5) * clamp01(num(fx.grain, 0.6));
     u.uGrain.value.w = 1 - 0.7 * clamp01((spin - 0.6) / 3);
     u.uAo.value.y = this._ih / (2 * th);
+    // Light in the air matters where there is little of it anywhere else.
+    const air = sketch.uDark.value > 0.02 ? sketch.uSpotCount.value > 0 || this._flashes > 0 : sketch.uSpotCount.value > 0;
+    u.uNight.value.w = air ? 1 : 0;
+    if (air) this._quad(this.air[this.tier], this.beam);
     this._quad(this.trace[this.tier], this.edge);
     this._quad(this.post[this.tier], null);
 
@@ -1315,7 +1945,7 @@ export class SketchRenderer {
   async warmup() {
     if (this.lost) return;
     const gl = this.gl;
-    for (const t of [hatchTexture, noiseTexture, paperTexture]) gl.initTexture(t);
+    for (const t of [hatchTexture, noiseTexture, paperTexture, grainTexture]) gl.initTexture(t);
     for (const k of ['static', 'instanced', 'object', 'view']) sketchMaterial(k);
 
     // One tiny triangle per material that is not in the scene yet.
@@ -1339,7 +1969,7 @@ export class SketchRenderer {
     const waits = [gl.compileAsync(this.scene, this.camera), gl.compileAsync(this.viewScene, this.viewCamera)];
     const over = this.scene.overrideMaterial;
     this.scene.overrideMaterial = null;
-    for (const m of [...this.post, ...this.trace, this.copy]) { this.quad.material = m; waits.push(gl.compileAsync(this.quadScene, this.quadCam)); }
+    for (const m of [...this.post, ...this.trace, ...this.air, this.copy]) { this.quad.material = m; waits.push(gl.compileAsync(this.quadScene, this.quadCam)); }
     gl.setRenderTarget(null);
     try { await Promise.all(waits); } catch { /* the real draws below report any problem */ }
     this.scene.overrideMaterial = over;
@@ -1357,13 +1987,20 @@ export class SketchRenderer {
     const tier = this.tier, fixed = this.fixedScale, scale = this.scale;
     this.fixedScale = 0.5;
     const fx = { ...NO_FX, flash: 0.5, hurt: 0.5, dead: 0.5, suppress: 0.5, scope: 0.5, aim: 0.5 };
+    // The first torch and the first shot in the dark must not stumble either.
+    const lights = [this._sp.slice(), this._pt.slice()], dark = sketch.uDark.value, at = new THREE.Vector3(0, 1, 0), to = new THREE.Vector3(0, 0, -1);
+    sketch.uDark.value = 1;
     for (let t = 2; t >= 0; t--) {
       this.tier = t;
       if (t === 2) this._needDyn();
       this._flash = 0;
+      this.setSpot(0, true, at, to); this.setSpot(1, true, at, to);
+      this.addLight(2, 1, 2, 2, 1.4, 0.7, 6, 0.05);
       this.render(1 / 60, fx);
       this.ctx.flush();
     }
+    sketch.uDark.value = dark;
+    this._sp.set(lights[0]); this._pt.set(lights[1]); this._spReady.fill(0); this._dropFlashShadows(); this._bounce.fill(0); this._glare.fill(0); this._adapt = 0;
     this.tier = tier;
     for (let i = 0; i < saved.length; i += 4) {
       const o = saved[i];
@@ -1387,6 +2024,7 @@ export class SketchRenderer {
     window.removeEventListener('resize', this._onResize);
     this.rt.dispose(); this.edge.dispose(); this.after.dispose(); this.shadow.dispose();
     if (this.dyn) this.dyn.dispose();
+    this.torch.dispose(); this.beam.dispose();
     this.gl.dispose();
   }
 }

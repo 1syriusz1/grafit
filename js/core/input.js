@@ -27,7 +27,11 @@ export class Input {
       this.keys.add(e.code);
       this.hits.add(e.code);
     });
-    addEventListener('keyup', (e) => { this.keys.delete(e.code); });
+    addEventListener('keyup', (e) => {
+      this.keys.delete(e.code);
+      // Letting go of a lone Alt (sneaking) would open the menu of the browser and take the keyboard away.
+      if (this.locked && (e.code === 'AltLeft' || e.code === 'AltRight')) e.preventDefault();
+    });
     addEventListener('blur', () => this.release());
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.release(); });
 

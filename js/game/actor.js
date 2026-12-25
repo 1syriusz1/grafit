@@ -1,6 +1,6 @@
 // Actor = a body with a weapon state machine. The local player, bots and network puppets all use it.
 import { clamp, clamp01, damp, approach, wrapAngle, smooth01, lerp, rayCapsule, DEG, rng } from '../core/math.js';
-import { MELEE, THROWABLES, modsOf, tunedDef } from '../weapons/defs.js';
+import { MELEE, THROWABLES, drift, modsOf, tunedDef } from '../weapons/defs.js';
 
 export const STAND_H = 1.78;
 export const CROUCH_H = 1.15;
@@ -11,6 +11,17 @@ const JUMP_V = 3.45;
 const SPEED = { jog: 3.5, sprint: 5.7, walk: 1.65, crouch: 1.5, ads: 2.05 };
 export const LEAN_OFFSET = 0.34;
 
+/**
+ * How loud a step is, 0 .. 1, from what the body really does: 0.1 on the walk key, up to 0.16 crouched, 0.2 aiming, 0.66
+ * jogging, 1 sprinting; times 28 it is the distance in metres at which a good ear just loses it. The owner's machine,
+ * the referee and every listener use this one law, so nothing about it has to be sent.
+ */
+export function stepLoudness(speed, crouch) {
+  const up = speed <= 1.75 ? 0.1 * clamp(speed / 1.65, 0.6, 1.06) : speed < 3.5 ? 0.106 + 0.554 * (speed - 1.75) / 1.75 : 0.66 + 0.34 * clamp01((speed - 3.5) / 1.9);
+  const low = Math.min(0.16, 0.14 * speed * speed / 1.69);
+  return up + (low - up) * clamp01(crouch);
+}
+
 export const newCmd = () => ({
   mx: 0, mz: 0, yaw: 0, pitch: 0, jump: false, crouch: false, sprint: false, walk: false, lean: 0,
   fire: false, ads: false, reload: false, slot: 0, melee: false, throwing: false, mode: false,
@@ -20,7 +31,8 @@ function makeWeapon(id, loadout) {
   const mods = modsOf(loadout, id), def = tunedDef(id, mods);
   return {
     id, def, ammo: def.mag, reserve: def.reserve, modeIdx: 0, mode: def.modes[0], state: 'idle',
-    mods, sight: mods.sight, suppressor: mods.suppressor, laser: mods.laser, light: mods.light,
+    mods, sight: mods.sight, suppressor: mods.suppressor, laser: mods.laser,
+    light: false,                 // burning right now; mods.light says whether a torch is fitted at all
     needCycle: false,
   };
 }
@@ -45,6 +57,8 @@ export class Actor {
     this.brain = null;
     this.recoilP = 0; this.recoilY = 0;   // aim error from recoil for actors without a viewmodel
     this.slots = [null, null, null];
+    this.torch = false;           // whether its owner wants light; stays as it was from round to round
+    this.beam = { on: false, x: 0, y: 0, z: 0, d: 0 };   // where the torch lands, kept by the game
     this.reset();
   }
 
@@ -52,7 +66,7 @@ export class Actor {
     this.hp = 100; this.stamina = 1; this.exhausted = false;
     this.crouch = this.lean = this.ads = this.sprint = 0; this.leanLimit = 1;
     this.stepDist = 0; this.stepSide = 1; this.airT = 0; this.landSlow = 0;
-    this.fireTimer = 0; this.burst = 0; this.trigger = false; this.pullT = 0; this.cycleWait = 0; this.sprintBlock = 0;
+    this.spray = 0; this.fireTimer = 0; this.burst = 0; this.trigger = false; this.pullT = 0; this.cycleWait = 0; this.sprintBlock = 0;
     this.stateT = 0; this.stateDur = 0; this.committed = false; this.reloadEmpty = false;
     this.shells = 0; this.shellsDone = 0; this.meleeDone = false; this.throwDone = false;
     this.mantle = null; this.jumpHeld = false; this.blind = 0; this.stun = 0; this.recoilP = this.recoilY = 0;
@@ -64,6 +78,13 @@ export class Actor {
     this.slot = 1;
     this.weapon = this.slots[1];
     this.throwable = { type: l.throwable, count: THROWABLES[l.throwable].count };
+    this.setTorch(this.torch);
+  }
+
+  /** Switches the light on every weapon that has a torch. */
+  setTorch(on) {
+    this.torch = on;
+    for (let i = 1; i < 3; i++) this.slots[i].light = on && this.slots[i].mods.light;
   }
 
   spawn(x, y, z, yaw) {
@@ -128,8 +149,11 @@ export class Actor {
     this.pitch = clamp(this.cmd.pitch, -1.45, 1.45);
     this._move(dt);
     this._weapon(dt);
-    this.recoilP = damp(this.recoilP, 0, 5, dt);
-    this.recoilY = damp(this.recoilY, 0, 5, dt);
+    // A firm hold brings the barrel back quickly, a loose one lets it hang where the last round threw it.
+    const back = this.recoilP > 1e-5 || Math.abs(this.recoilY) > 1e-5 ? 3.2 + 2.6 * this.brace() : 5;
+    this.recoilP = damp(this.recoilP, 0, back, dt);
+    this.recoilY = damp(this.recoilY, 0, back, dt);
+    if (this.fireTimer <= 0) this.spray = Math.max(0, this.spray - dt * 14);
   }
 
   _move(dt) {
@@ -218,7 +242,7 @@ export class Actor {
         const stride = sp / (1.35 + 0.28 * sp);
         if (this.stepDist >= stride) {
           this.stepDist -= stride; this.stepSide = -this.stepSide;
-          this.hooks.onStep(this, clamp01((sp - 0.6) / 5) * (1 - 0.55 * this.crouch) * (c.walk ? 0.4 : 1));
+          this.hooks.onStep(this, stepLoudness(sp, this.crouch));
         }
       } else this.stepDist = Math.max(0, this.stepDist - dt);
     }
@@ -396,9 +420,12 @@ export class Actor {
       if (d.cycle) { w.needCycle = true; this.cycleWait = 0.14; }
       this.hooks.onShot(this);
       // The kick arrives after the round has left the barrel.
-      const k = DEG * (1 - 0.15 * this.crouch) * (1 + 0.25 * (1 - this.ads));
-      this.recoilP = Math.min(0.16, this.recoilP + d.recoil.pitch * 0.5 * k);
-      this.recoilY += d.recoil.yaw * 0.5 * k * rng.range(-1, 1);
+      // Held firmly a burst stays together; held loosely every further round throws it wider, always the same way round.
+      const loose = 1 - this.brace(), run = w.mode === 'auto' ? clamp01((this.spray - 1) / 6) : 0;
+      const k = DEG * (0.74 + 0.6 * loose) * (1 + 1.1 * run * loose);
+      this.recoilP = Math.min(0.2, this.recoilP + d.recoil.pitch * 0.5 * k);
+      this.recoilY = clamp(this.recoilY + d.recoil.yaw * 0.5 * k * (rng.range(-0.75, 0.75) + drift(w.id, this.spray) * run * (0.4 + 1.6 * loose)), -0.16, 0.16);
+      this.spray = Math.min(40, this.spray + 1);
       if (this.burst > 0 && --this.burst === 0) { this.fireTimer += 0.09; break; }
       if (w.mode === 'semi') break;
     }

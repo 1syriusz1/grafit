@@ -1,9 +1,10 @@
 // Film strips and automatic checks for js/weapons/viewmodel.js. Driven by hand, works in a background tab.
 //   T.strip({ id, act, at:[...], cols, orbit, ... })   one action, sampled at the given fractions of its length
 //   T.sheet([{ id, sight, p:{...} }...], cols)         one still per entry after settling
-//   T.checkAim()  T.fuzz(seconds)  T.bench(n)  T.contact()   automatic checks
+//   T.checkAim()  T.bench(n)  T.kicks(ids, brace, ads)   automatic checks
+// ?numbers in the address: no WebGL at all, only for the checks that measure.
+// ?plain in the address draws in software: slower, but clear for contacts and independent of the GPU.
 import * as THREE from 'three';
-import { SketchRenderer } from '../js/render/renderer.js';
 import { sketchMaterial } from '../js/render/materials.js';
 import { DEFAULTS } from '../js/core/settings.js';
 import { WEAPONS, WEAPON_IDS } from '../js/weapons/defs.js';
@@ -17,7 +18,63 @@ const ce = console.error; console.error = (...a) => { errors.push(a.map(String).
 const canvas = document.getElementById('game'), out = document.getElementById('shot'), cx = out.getContext('2d');
 const settings = JSON.parse(JSON.stringify(DEFAULTS));
 settings.quality = 'high'; settings.freeAim = 1;
-const R = new SketchRenderer(canvas, settings);
+/** Software rasteriser (z-buffer, light, outlines between part ids): needs no GPU, so it works whatever other pages do to it. */
+class Plain {
+  constructor(cv) {
+    this.cv = cv; this.g = cv.getContext('2d'); this.stats = { calls: 0, tris: 0 };
+    this.scene = new THREE.Scene(); this.viewRoot = new THREE.Group(); this.view = new THREE.Scene(); this.view.add(this.viewRoot);
+    this.camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.05, 200);
+  }
+  bakeShadows() {}
+  resize() { this.cv.width = Math.round(canvas.clientWidth * devicePixelRatio); this.cv.height = Math.round(canvas.clientHeight * devicePixelRatio); }
+  _draw(root, inv, W, H, k, img, Z, I) {
+    const m = new THREE.Matrix4(), L = [-0.42, 0.72, 0.55];
+    root.updateMatrixWorld(true);
+    root.traverseVisible((o) => {
+      if (!o.isMesh || !o.geometry.index || o.name === 'lens' || !o.geometry.attributes.color || !o.geometry.attributes.aId) return;
+      m.multiplyMatrices(inv, o.matrixWorld); const e = m.elements, A = o.geometry.attributes, P = A.position.array, N = A.normal.array, C = A.color.array, D = A.aId.array, X = o.geometry.index.array, n = P.length / 3;
+      const v = new Float32Array(n * 3), c = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2], a = N[i * 3], b = N[i * 3 + 1], q = N[i * 3 + 2], w = e[2] * x + e[6] * y + e[10] * z + e[14];
+        v[i * 3] = W / 2 + (e[0] * x + e[4] * y + e[8] * z + e[12]) / -w * k; v[i * 3 + 1] = H / 2 - (e[1] * x + e[5] * y + e[9] * z + e[13]) / -w * k; v[i * 3 + 2] = -w;
+        c[i] = 0.55 + 0.6 * Math.max(0, (e[0] * a + e[4] * b + e[8] * q) * L[0] + (e[1] * a + e[5] * b + e[9] * q) * L[1] + (e[2] * a + e[6] * b + e[10] * q) * L[2]);
+      }
+      this.stats.calls++;
+      const r = o.geometry.drawRange, end = Math.min(X.length, r.start + r.count);
+      for (let t = r.start; t < end; t += 3) {
+        const a = X[t], b = X[t + 1], d = X[t + 2], az = v[a * 3 + 2], bz = v[b * 3 + 2], dz = v[d * 3 + 2];
+        if (az < 0.012 || bz < 0.012 || dz < 0.012) continue;
+        const ax = v[a * 3], ay = v[a * 3 + 1], bx = v[b * 3], by = v[b * 3 + 1], dx = v[d * 3], dy = v[d * 3 + 1], S = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+        if (S >= 0) continue;
+        this.stats.tris++;
+        const x0 = Math.max(0, Math.ceil(Math.min(ax, bx, dx))), x1 = Math.min(W - 1, Math.floor(Math.max(ax, bx, dx))), y0 = Math.max(0, Math.ceil(Math.min(ay, by, dy))), y1 = Math.min(H - 1, Math.floor(Math.max(ay, by, dy)));
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+          const u = ((bx - x) * (dy - y) - (by - y) * (dx - x)) / S, w = ((dx - x) * (ay - y) - (dy - y) * (ax - x)) / S, q = 1 - u - w;
+          if (u < -1e-4 || w < -1e-4 || q < -1e-4) continue;
+          const z = 1 / (u / az + w / bz + q / dz), p = y * W + x;
+          if (z >= Z[p]) continue;
+          Z[p] = z; I[p] = D[a] + 1; const s = (u * c[a] + w * c[b] + q * c[d]) * 255;
+          img[p * 4] = C[a * 3] * s; img[p * 4 + 1] = C[a * 3 + 1] * s; img[p * 4 + 2] = C[a * 3 + 2] * s;
+        }
+      }
+    });
+  }
+  render() {
+    const W = this.cv.width, H = this.cv.height, d = this.g.createImageData(W, H), img = d.data, Z = new Float32Array(W * H).fill(1e9), I = new Float32Array(W * H), k = H / 2 / Math.tan(this.camera.fov * Math.PI / 360);
+    for (let i = 0; i < img.length; i += 4) { img[i] = 236; img[i + 1] = 232; img[i + 2] = 222; img[i + 3] = 255; }
+    this.stats.calls = this.stats.tris = 0; this.camera.updateMatrixWorld();
+    this._draw(this.scene, this.camera.matrixWorldInverse, W, H, k, img, Z, I); Z.fill(1e9); I.fill(0);
+    this._draw(this.view, new THREE.Matrix4(), W, H, k, img, Z, I);
+    for (let y = 0; y < H - 1; y++) for (let x = 0; x < W - 1; x++) { const p = y * W + x; if (I[p] !== I[p + 1] || I[p] !== I[p + W]) for (let j = 0; j < 3; j++) img[p * 4 + j] *= 0.35; }
+    this.g.putImageData(d, 0, 0);
+  }
+}
+/** No pictures at all, for the checks that only count and measure. */
+class Blind {
+  constructor() { this.scene = new THREE.Scene(); this.viewRoot = new THREE.Group(); this.camera = new THREE.PerspectiveCamera(); this.stats = { calls: 0, tris: 0 }; }
+  bakeShadows() {} resize() {} render() {}
+}
+const R = location.search.includes('numbers') ? new Blind() : location.search.includes('plain') ? new Plain(canvas) : new (await import('../js/render/renderer.js')).SketchRenderer(canvas, settings);
 R.fixedScale = 1;
 
 // A plain room to look at.
@@ -104,14 +161,42 @@ const ACT = {
   empty: (o) => { const d = WEAPONS[o.id], r = d.reload; const n = o.shells || 2; p.ammo = 0; const dur = r.style === 'tube' ? r.start + n * r.shell + r.end : r.empty; vm.fire({ last: true }); run(0.4); vm.startReload(true, dur, n); return dur; },
   cycle: (o) => { const d = WEAPONS[o.id]; vm.fire({}); run(0.14); vm.startCycle(d.cycleTime); return d.cycleTime; },
   fire: () => { vm.fire({}); return 0.4; },
-  auto: (o) => { o.each = ((n) => (t) => { const g = 60 / WEAPONS[o.id].rpm; while (n * g <= t && t < 0.5) { n++; vm.fire({}); } })(0); return 0.8; },
+  auto: (o) => { p.ammo = 90; o.each = ((n) => (t) => { const g = 60 / WEAPONS[o.id].rpm; while (n * g <= t && t < 0.5) { n++; vm.fire({}); } })(0); return 0.8; },
   melee: () => { vm.melee(); return 0.55; }, throw: (o) => { vm.throwItem(o.type || 'frag'); return 0.95; },
   inspect: () => { vm.inspect(); return 3.4; }, check: () => { vm.checkMag(0.5); return 1.55; }, dry: () => { p.ammo = 0; vm.dryFire(); return 0.9; }, mode: () => { vm.switchMode(); return 0.34; },
   switch: (o) => { const d = WEAPONS[o.to || 'szpak']; vm.equip(o.to || 'szpak', { sight: 'iron' }); return d.draw; },
   draw: (o) => { vm.equip('kruk', {}); run(1); vm.equip(o.id, { sight: o.sight || 'iron' }); return WEAPONS[o.id].draw; },
   none: (o) => o.dur || 1,
 };
+/** Drawn motion of the weapon after one shot (n = 0) or in a burst: times in ms, angles in degrees, millimetres. */
+function trace(id, o = {}) {
+  equip(id, o); p.ammo = 200; Object.assign(p, o.p || {}); run(1.5);
+  const d = vm.rig.def, gap = 60 / d.rpm, h = 1 / 1000, n = o.n || 1, len = o.len || 0.9, S = [];
+  const q0 = vm.wquat.clone(), p0 = vm.wpos.clone(), q = new THREE.Quaternion(), e = new THREE.Euler(0, 0, 0, 'YXZ'), v = new THREE.Vector3();
+  let k = 0;
+  for (let t = 0; t < len; t += h) {
+    if (k < n && t >= k * gap) { k++; vm.fire({}); }
+    vm.update(h, p);
+    q.copy(q0).invert().multiply(vm.wquat); e.setFromQuaternion(q);
+    const c = vm.camKick; v.copy(vm.wpos).sub(p0);
+    S.push([t + h, e.x / RAD, e.y / RAD, e.z / RAD, (vm.backF.x) * 1000, c.pitch / RAD, c.z * 1000, c.roll / RAD, v.y * 1000, vm.jolt.x * 1000]);
+  }
+  return S;
+}
+const RAD = Math.PI / 180;
 const T = window.T = {
+  trace,
+  /** One line per weapon: when and how far the first shot throws it, the swing past rest, and a 12-round burst. */
+  kicks(ids = WEAPON_IDS, brace = 0.8, ads = 1) {
+    return ids.map((id) => {
+      const s = trace(id, { p: { ads, brace } }), top = (i, a = 0, b = 9, sg = 1) => s.reduce((m, r) => (r[0] >= a && r[0] <= b && r[i] * sg > m[1] ? [r[0] * 1000, r[i] * sg] : m), [0, 0]);
+      const P = top(1), B = top(4), U = top(1, 0.08, 9, -1), Bu = top(4, 0.08, 9, -1), C = top(5), J = top(9), last = s.findLast((r) => Math.abs(r[1]) > 0.08 * P[1]);
+      const f = (m, u = 2) => m[1].toFixed(u) + '@' + m[0].toFixed(0);
+      let burst = '';
+      if (WEAPONS[id].modes.includes('auto')) { const b = trace(id, { n: 14, len: 14 * 60 / WEAPONS[id].rpm + 0.8, p: { ads, brace } }), on = b.filter((r) => r[0] > 0.3 && r[0] < 14 * 60 / WEAPONS[id].rpm); const mm = (i) => { let a = 1e9, z = -1e9; for (const r of on) { a = Math.min(a, r[i]); z = Math.max(z, r[i]); } return a.toFixed(1) + '..' + z.toFixed(1); }; burst = ' | burst pitch ' + mm(1) + ' yaw ' + mm(2) + ' roll ' + mm(3) + ' cam ' + mm(5); }
+      return id + ' rise ' + f(P) + ' past ' + f(U) + ' shove ' + f(B, 0) + ' past ' + f(Bu, 1) + ' cam ' + f(C) + ' elbow ' + f(J, 0) + ' calm ' + (last[0] * 1000).toFixed(0) + burst;
+    });
+  },
   R, THREE, vm, errors, draw, size, log, p, F, settings, step, run, equip, WEAPONS, WEAPON_IDS,
   set(o) { Object.assign(p, o); },
   orbit(o) { orbit = o; },

@@ -6,6 +6,8 @@
 //
 // Conventions: Y up, metres. body.y is the height of the feet.
 
+import { lampLevel } from './lamps.js';
+
 const WALK = 1;
 const BULLETS = 2;
 const SIGHT = 4;
@@ -607,5 +609,77 @@ export class World {
     body.landSpeed = landSpeed;
     body.hitWall = hitWall;
     return body;
+  }
+}
+
+/**
+ * How light it is at a place, for whoever has to see there: 0 pitch black, 0.6 and more an ordinary room. Knows the
+ * lamps and the sky of the map, not the torches (those move). Cells are worked out when somebody first asks for them.
+ */
+export class LightField {
+  /** map: MapData; dark 0..1: how much of the daylight is missing. */
+  constructor(world, map, dark = 0) {
+    const lo = map.bounds.min, hi = map.bounds.max;
+    this.world = world; this.dark = dark; this.lamps = map.lamps || []; this.top = hi[1] + 2;
+    this.x0 = lo[0]; this.y0 = lo[1]; this.z0 = lo[2];
+    this.nx = Math.max(1, Math.ceil(hi[0] - lo[0])); this.ny = Math.max(1, Math.ceil((hi[1] - lo[1]) / 1.25)); this.nz = Math.max(1, Math.ceil(hi[2] - lo[2]));
+    const n = this.nx * this.ny * this.nz;
+    this.cells = dark > 0 ? new Uint8Array(n).fill(255) : null;
+    // Dying lamps: which of them a cell can see is remembered, how bright they are changes all the time.
+    this.weak = [];
+    for (let i = 0; i < this.lamps.length && this.weak.length < 32; i++) if (this.lamps[i].flicker > 0) this.weak.push(i);
+    this.sees = dark > 0 && this.weak.length ? new Uint32Array(n) : null;
+    this.level = new Float32Array(this.weak.length).fill(1);
+  }
+
+  /** Match clock of the lamps in seconds. Call once per frame. */
+  tick(time) {
+    for (let i = 0; i < this.weak.length; i++) this.level[i] = lampLevel(this.weak[i], this.lamps[this.weak[i]].flicker, time);
+  }
+
+  _reach(L, x, y, z) {
+    const R = L.radius || 6, dx = L.x - x, dy = L.y - y, dz = L.z - z, d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= R * R) return 0;
+    const f = 1 - d2 / (R * R);
+    return f * f * (L.intensity === undefined ? 1 : L.intensity) * 0.8;
+  }
+  _open(L, x, y, z) {
+    // Stop short of the lamp, so that its own housing does not count as an obstacle.
+    const dx = L.x - x, dy = L.y - y, dz = L.z - z, d = Math.sqrt(dx * dx + dy * dy + dz * dz), t = d > 0.4 ? (d - 0.3) / d : 0;
+    return d <= 0.4 || this.world.losClear(x, y, z, x + dx * t, y + dy * t, z + dz * t);
+  }
+
+  at(x, y, z) {
+    if (!this.cells) return 1;
+    const i = Math.max(0, Math.min(this.nx - 1, Math.floor(x - this.x0))), k = Math.max(0, Math.min(this.nz - 1, Math.floor(z - this.z0)));
+    const j = Math.max(0, Math.min(this.ny - 1, Math.floor((y - this.y0) / 1.25))), c = (k * this.ny + j) * this.nx + i;
+    let v = this.cells[c];
+    if (v === 255) {
+      v = this.cells[c] = Math.min(250, Math.round(this._measure(x, y, z) * 200));
+      if (this.sees) for (let q = 0; q < this.weak.length; q++) {
+        const L = this.lamps[this.weak[q]], R = (L.radius || 6) + 1;
+        if (Math.abs(L.x - x) < R && Math.abs(L.y - y) < R && Math.abs(L.z - z) < R && this._open(L, x, y, z)) this.sees[c] |= 1 << q;
+      }
+    }
+    let sum = v / 200;
+    if (this.sees && this.sees[c]) for (let q = 0, m = this.sees[c]; m; q++, m >>>= 1) if (m & 1) sum += this._reach(this.lamps[this.weak[q]], x, y, z) * this.level[q];
+    return sum < 1.25 ? sum : 1.25;
+  }
+
+  _measure(x, y, z) {
+    const w = this.world, day = 1 - this.dark, up = this.top - y;
+    let v = day * 0.35;
+    if (up > 0) {
+      // Straight up and slanted: through a window or a doorway some of the night sky comes in as well.
+      const s = Math.min(up, 14);
+      let sky = w.losClear(x, y, z, x, this.top, z) ? 0.4 : 0;
+      for (let q = 0; q < 4; q++) if (w.losClear(x, y, z, x + (q === 0 ? s : q === 1 ? -s : 0), y + s * 0.7, z + (q === 2 ? s : q === 3 ? -s : 0))) sky += 0.15;
+      v += sky * (0.22 + 0.7 * day);
+    }
+    for (let q = 0; q < this.lamps.length; q++) {
+      const L = this.lamps[q], a = this._reach(L, x, y, z);
+      if (a >= 0.02 && !this.weak.includes(q) && this._open(L, x, y, z)) v += a;
+    }
+    return Math.min(1.2, v);
   }
 }

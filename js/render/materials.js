@@ -2,7 +2,8 @@
 //
 // G-BUFFER (two RGBA8 targets + depth)
 //   location 0  oColor   rgb = what the pencils did to the paper, as transmittance (1 = bare paper, 0 = solid graphite)
-//                        a   = how much of the outline underneath survives (opaque surfaces 1, smoke lowers it)
+//                        a   = how much of the outline underneath survives (opaque surfaces 1, smoke lowers it; on
+//                              dark maps also how much light falls there: dark lines do not show on black)
 //   location 1  oNormal  rgb = world normal * k * 0.5 + 0.5, a = object id / 255
 //                        k = 1 world, 0.75 view model, 0.5 figures ('instanced'): the final pass uses it to give
 //                        figures a bolder contour and a halo of bare paper.
@@ -10,6 +11,9 @@
 // sketchMaterial(kind, side = 'front' | 'double')      cached, never dispose or clone it
 //   Attributes common to all kinds (missing ones fall back to the value in brackets):
 //     position vec3, normal vec3, color vec3 [1,1,1] display-space 0..1 (white = bare paper), aId float [1] 0..255
+//     color may be an RGBA8 attribute: for 'static' its fourth byte names the material (255 = unknown, 240 = glass,
+//     else 2 * index in SURFACES + 1 if the grain of the wood stands upright). SketchRenderer.setEnvironment() fills
+//     it in from the colliders, so map code only has to leave it at 255.
 //   'static'     map geometry. Hatching sticks to world space. Casts the baked sun shadow
 //                (mesh.castShadow is ignored; set mesh.userData.noShadow = true to opt out).
 //   'object'     a moving Mesh (props, grenades, dropped weapons). Hatching sticks to the object.
@@ -41,7 +45,12 @@
 //     opacity: 1 (uniform uOpacity), depthTest: true, side: 'double',
 //     minPx: 0 (billboard/streak never thinner than this many pixels),
 //     uniforms: { name: { value } } extra uniforms (declare them in your shape source)
+//     glow: 0..1 how much of the mark shines by itself in the dark (default: 1 for streaks and the shape 'burst',
+//           0 for decals, glass and puffs; a custom billboard shines where its pigment is fiery, a custom mesh where
+//           it is saturated). A shape may also decide per pixel: write the global float gGlow (0..1) in ink().
+//     wet: false turns off the sheen that saturated decals (paint) get by themselves
 //   }
+//   On maps with MapData.dark every mark that does not shine is lit like the surfaces around it.
 // inkQuads(max) -> InstancedBufferGeometry with the per-instance attributes of the three instanced modes
 //   (all DynamicDrawUsage; set geometry.instanceCount and attribute.needsUpdate = true yourself):
 //     iPos   vec4  centre xyz, size in metres (width of a streak)
@@ -161,6 +170,131 @@ function makeHatch() {
   return t;
 }
 
+// Surfaces, in the order of the layers of grainTexture. World collision materials map onto them by name.
+export const SURFACES = ['concrete', 'brick', 'plaster', 'wood', 'metal', 'dirt', 'carpet', 'tile'];
+/** Metres covered by one tile of each layer (u, v). u runs along the ground on walls and along the grain on wood. */
+const SURFACE_SPAN = [[1.7, 1.7], [1.0, 1.02], [2.3, 2.3], [1.3, 0.42], [0.8, 0.8], [1.5, 1.5], [0.34, 0.34], [1.2, 1.2]];
+
+/**
+ * What a pencil makes of each material: RG8 512x512x8. R = marks pressed into the paper, G = marks lifted with an eraser.
+ * Drawn once at start; one fetch per pixel whatever the material.
+ */
+function makeGrain() {
+  const S = 512, N = SURFACES.length, r = new Rng(60606);
+  const out = new Uint8Array(S * S * 2 * N);
+  let D, L, F;
+  const layer = (i, draw) => {
+    D = new Float32Array(S * S); L = new Float32Array(S * S); F = new Float32Array(S * S);
+    draw();
+    const o = i * S * S * 2;
+    for (let k = 0; k < S * S; k++) {
+      out[o + k * 2] = Math.min(255, Math.max(0, (D[k] + F[k]) * 255));
+      out[o + k * 2 + 1] = Math.min(255, Math.max(0, L[k] * 255));
+    }
+  };
+  /** A shaky line: from (x, y) towards angle a for len pixels, turning at random. */
+  const crack = (buf, x, y, a, len, w, p, bend) => {
+    const n = len / 0.7;
+    for (let i = 0; i < n; i++) {
+      const u = i / n;
+      stamp(buf, S, x, y, w * (1 - 0.6 * u), p * (1 - 0.55 * u));
+      a += r.range(-bend, bend);
+      x += Math.cos(a) * 0.7; y += Math.sin(a) * 0.7;
+    }
+    return a;
+  };
+  const dots = (buf, n, r0, r1, p0, p1) => { for (let i = 0; i < n; i++) stamp(buf, S, r.range(0, S), r.range(0, S), r.range(r0, r1), r.range(p0, p1)); };
+
+  layer(0, () => {                                   // concrete: pores, form-board seams, a crack or two
+    addNoise(F, S, 90, 0.10, r); addNoise(F, S, 11, 0.12, r);
+    dots(D, 1500, 0.35, 0.8, 0.2, 0.6); dots(D, 130, 0.9, 2.1, 0.35, 0.75);
+    for (let i = 0; i < 3; i++) for (let k = 0; k < 7; k++) crack(D, r.range(0, S), S * (i + 0.5) / 3 + r.range(-1.5, 1.5), r.range(-0.012, 0.012), r.range(40, 170), 0.7, r.range(0.2, 0.55), 0.01);
+    for (let i = 0; i < 5; i++) crack(D, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(60, 210), 0.65, 0.75, 0.22);
+    dots(L, 420, 0.5, 1.5, 0.2, 0.55);
+  });
+  layer(1, () => {                                   // brick: courses pressed unevenly, pitted faces
+    addNoise(F, S, 60, 0.12, r); addNoise(F, S, 170, 0.12, r);
+    const H = S / 12, W = S / 4;
+    for (let j = 0; j < 12; j++) {
+      const y = j * H;
+      for (let x = r.range(0, 60), end = x + S; x < end;) { const len = r.range(50, 150); crack(D, x, y + r.range(-1, 1), r.range(-0.012, 0.012), len, r.range(0.8, 1.5), r.range(0.45, 0.95), 0.012); x += len * r.range(0.9, 1.15); }
+      for (let i = 0; i < 4; i++) {
+        const x = (i + (j & 1) * 0.5) * W + r.range(-2, 2);
+        if (r.next() < 0.93) crack(D, x, y, Math.PI / 2 + r.range(-0.04, 0.04), H, r.range(0.8, 1.4), r.range(0.45, 0.95), 0.03);
+        // Every few bricks one is burnt darker, or has a chipped corner.
+        const q = r.next(), n = q < 0.22 ? 15 : q < 0.6 ? 6 : 2;
+        for (let k = 0; k < n; k++) crack(D, x + r.range(4, W * 0.45), y + 4 + (k + r.range(0, 1)) * (H - 8) / n, r.range(-0.10, 0.02), r.range(W * 0.25, W * 0.52), r.range(0.6, 1.1), r.range(0.22, 0.5), 0.03);
+        if (r.next() < 0.28) for (let k = 0; k < 5; k++) stamp(L, S, x + r.range(2, 13), y + r.range(1, 9), r.range(1.5, 4), 0.7);
+      }
+    }
+    dots(D, 700, 0.4, 1.2, 0.3, 0.7); dots(L, 260, 0.5, 1.6, 0.2, 0.55);
+  });
+  layer(2, () => {                                   // plaster: trowel arcs, hairline cracks that branch, blisters
+    addNoise(F, S, 7, 0.10, r); addNoise(F, S, 120, 0.08, r);
+    for (let i = 0; i < 90; i++) { const a = r.range(0, TAU), n = 90, R = r.range(26, 70), x = r.range(0, S), y = r.range(0, S), da = r.range(0.5, 1.3), p = r.range(0.07, 0.2); for (let k = 0; k < n; k++) { const t = a + da * k / n; stamp(D, S, x + Math.cos(t) * R, y + Math.sin(t) * R, 0.8, p * Math.sin(Math.PI * k / n)); } }
+    for (let i = 0; i < 6; i++) {
+      const x = r.range(0, S), y = r.range(0, S), a = r.range(0, TAU), len = r.range(90, 240);
+      crack(D, x, y, a, len, 0.75, 0.85, 0.20);
+      for (let k = 0; k < 3; k++) crack(D, x + Math.cos(a) * len * 0.22 * k, y + Math.sin(a) * len * 0.22 * k, a + r.range(-1.3, 1.3), r.range(20, 70), 0.6, 0.6, 0.25);
+    }
+    dots(D, 420, 0.4, 0.9, 0.15, 0.5); dots(L, 90, 1.2, 3.4, 0.15, 0.4);
+  });
+  layer(3, () => {                                   // wood: grain along u that swims round the knots
+    addNoise(F, S, 5, 0.08, r);
+    const knots = []; for (let i = 0; i < 3; i++) knots.push([r.range(0, S), (i + r.range(0.25, 0.75)) * S / 3, r.range(9, 20)]);
+    for (let i = 0; i < 64; i++) {
+      const y0 = (i + r.range(-0.35, 0.35)) * S / 64, ph = r.range(0, TAU), amp = r.range(1, 3.5), w = r.range(0.7, 1.7), p = r.range(0.25, 0.8), cut = r.range(0.2, 0.5), cp = r.range(0, TAU);
+      for (let x = 0; x < S; x += 0.8) {
+        let y = y0 + Math.sin(x / S * TAU + ph) * amp + Math.sin(x / S * TAU * 3 + ph * 2) * amp * 0.4;
+        for (const k of knots) { let dx = x - k[0]; dx -= Math.round(dx / S) * S; let dy = y - k[1]; dy -= Math.round(dy / S) * S; const g = Math.exp(-(dx * dx) / (k[2] * k[2] * 5) - (dy * dy) / (k[2] * k[2] * 2.2)); y += (dy < 0 ? -1 : 1) * g * k[2] * 0.95; }
+        const lift = Math.sin(x / S * TAU * 2 + cp) * 0.5 + 0.5;
+        stamp(D, S, x, y, w * (0.6 + 0.4 * lift), p * (lift < cut ? 0.25 : 1));
+      }
+    }
+    for (const k of knots) for (let q = 0; q < 3; q++) for (let t = 0; t < TAU; t += 0.06) stamp(D, S, k[0] + Math.cos(t) * k[2] * (0.2 + q * 0.22) * 1.5, k[1] + Math.sin(t) * k[2] * (0.2 + q * 0.22) * 0.7, 0.8, 0.75);
+    for (let i = 0; i < 26; i++) crack(L, r.range(0, S), r.range(0, S), r.range(-0.02, 0.02), r.range(20, 90), 0.8, 0.5, 0.01);
+  });
+  layer(4, () => {                                   // metal: brushed, scratched, rust creeping in from the seams
+    for (let i = 0; i < 330; i++) crack(D, r.range(0, S), r.range(0, S), Math.PI / 2 + r.range(-0.03, 0.03), r.range(40, 240), r.range(0.5, 0.9), r.range(0.06, 0.28), 0.004);
+    for (let i = 0; i < 9; i++) { const x = r.range(0, S), y = r.range(0, S), R = r.range(8, 26); for (let k = 0; k < 90; k++) { const a = r.range(0, TAU), d = R * Math.sqrt(r.next()); stamp(D, S, x + Math.cos(a) * d, y + Math.sin(a) * d * 1.5, r.range(0.5, 1.6), r.range(0.25, 0.7)); } }
+    for (let i = 0; i < 46; i++) crack(L, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(14, 90), 0.6, r.range(0.35, 0.9), 0.015);
+  });
+  layer(5, () => {                                   // ground: grit, wet leaves, blades of dead grass
+    addNoise(F, S, 40, 0.14, r); addNoise(F, S, 9, 0.14, r);
+    dots(D, 1700, 0.5, 1.7, 0.25, 0.75);
+    for (let i = 0; i < 260; i++) crack(D, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(5, 18), 0.8, r.range(0.35, 0.85), 0.12);
+    for (let i = 0; i < 90; i++) { const x = r.range(0, S), y = r.range(0, S), R = r.range(3, 7), e = r.range(0.5, 1), t0 = r.range(0, TAU); for (let t = 0; t < 4.6; t += 0.14) stamp(D, S, x + Math.cos(t + t0) * R, y + Math.sin(t + t0) * R * e, 0.7, 0.7); }
+    dots(L, 380, 0.7, 2.2, 0.25, 0.6);
+  });
+  layer(6, () => {                                   // cloth: over one, under one
+    for (let j = 0; j < 32; j++) for (let i = 0; i < 32; i++) {
+      const x = (i + 0.5) * 16, y = (j + 0.5) * 16, a = (i + j) & 1 ? 0 : Math.PI / 2;
+      for (let k = -1; k <= 1; k++) crack(D, x - Math.cos(a) * 7 - Math.sin(a) * k * 4 + r.range(-1, 1), y - Math.sin(a) * 7 + Math.cos(a) * k * 4 + r.range(-1, 1), a + r.range(-0.12, 0.12), r.range(9, 15), 0.9, r.range(0.25, 0.75), 0.02);
+    }
+    addNoise(F, S, 8, 0.12, r);
+  });
+  layer(7, () => {                                   // tiles: 15 cm grid, dirty joints, crazed glaze, a gleam
+    const n = 8, W = S / n;
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const x = i * W, y = j * W;
+      crack(D, x, y + r.range(-0.6, 0.6), 0, W, r.range(0.9, 1.6), r.range(0.45, 0.95), 0.008); crack(D, x + r.range(-0.6, 0.6), y, Math.PI / 2, W, r.range(0.9, 1.6), r.range(0.45, 0.95), 0.008);
+      const q = r.next();
+      if (q < 0.24) for (let k = 0; k < 4; k++) crack(D, x + r.range(6, W - 6), y + r.range(6, W - 6), r.range(0, TAU), r.range(12, 34), 0.55, 0.55, 0.3);
+      else if (q < 0.34) for (let k = 0; k < 9; k++) crack(D, x + 5, y + 5 + k * (W - 10) / 9, r.range(-0.05, 0.05), W - 10, 0.9, r.range(0.2, 0.42), 0.02);
+      else if (q < 0.75) for (let k = 0; k < 3; k++) crack(L, x + W * 0.25 + k * 6, y + W * 0.3 + k * 2, 0.8, r.range(12, 26), 1.0, 0.8, 0.02);
+      if (r.next() < 0.3) for (let k = 0; k < 12; k++) stamp(D, S, x + r.range(-3, 5), y + r.range(-3, 5), r.range(0.7, 2.1), 0.6);
+    }
+    addNoise(F, S, 9, 0.10, r);
+  });
+
+  const t = new THREE.DataArrayTexture(out, S, S, N);
+  t.format = THREE.RGFormat; t.type = THREE.UnsignedByteType;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true; t.anisotropy = 4; t.unpackAlignment = 2; t.needsUpdate = true;
+  return t;
+}
+
 /** RGBA8 256x256 tiling noise: R, G smooth (16 cells per tile), B smooth and slower (7 cells), A white noise. */
 function makeNoise() {
   const S = 256, r = new Rng(90210);
@@ -217,11 +351,15 @@ export const hatchTexture = makeHatch();
 export const noiseTexture = makeNoise();
 export const paperTexture = makePaper();
 export const voidVolume = makeVoidVolume();
+export const grainTexture = makeGrain();
 
 // ------------------------------------------------------------------------------------ shared uniforms
 
-export const MAX_POINTS = 4;
-export const MAX_SPOTS = 2;
+export const MAX_POINTS = 6;          // the last one is kept for the glow of the player's own torch on the wall it hits
+export const MAX_SPOTS = 4;
+export const MAX_FLICKER = 32;        // lamps of a map whose brightness may change
+export const GLOW = 200;              // vertex colour code: glowing part of dying lamp code - GLOW, or of a steady one (+ MAX_FLICKER)
+export const POINT_SHADOWS = 2;       // flashes that may cast shadows at the same time
 
 /** Shared uniforms: every material holds references to these very objects. SketchRenderer writes them. */
 export const sketch = {
@@ -244,15 +382,30 @@ export const sketch = {
   uDynMat: { value: new THREE.Matrix4() },
   uDynCfg: { value: new THREE.Vector2(0, 0.04) },                      // on, normal offset in m
   uVol: { value: voidVolume },                       // rgb lamps / 2, a open sky
+  uFlickOn: { value: 0 },                            // 1 = the map has dying lamps
+  uFlickVol: { value: voidVolume },                  // how strongly up to four of them reach a place, / 2
+  uFlickId: { value: voidVolume },                   // which ones: rows of uFlick
+  uFlick: { value: new Float32Array(MAX_FLICKER * 4) },                // rgb and level of each right now
   uVolMin: { value: new THREE.Vector3() },
   uVolInv: { value: new THREE.Vector3(0, 0, 0) },
   uPointCount: { value: 0 },
   uPointPos: { value: new Float32Array(MAX_POINTS * 4) },              // xyz, radius
-  uPointCol: { value: new Float32Array(MAX_POINTS * 4) },              // rgb
+  uPointCol: { value: new Float32Array(MAX_POINTS * 4) },              // rgb, row of the shadow atlas or -1
   uSpotCount: { value: 0 },
   uSpotPos: { value: new Float32Array(MAX_SPOTS * 4) },                // xyz, range
   uSpotDir: { value: new Float32Array(MAX_SPOTS * 4) },                // xyz, cos of the outer half angle
-  uSpotCol: { value: new Float32Array(MAX_SPOTS * 4) },                // rgb
+  uSpotCol: { value: new Float32Array(MAX_SPOTS * 4) },                // rgb, 1 = has a shadow map
+  uSpotMat: { value: new Float32Array(MAX_SPOTS * 16) },               // world -> its tile of the shadow atlas
+  uSpotRect: { value: new Float32Array(MAX_SPOTS * 4) },               // that tile in uv: min xy, max xy
+  uSpotSoft: { value: 0 },                           // 1 = four shadow taps for the player's own torch
+  uTorchMap: { value: null },                        // depth atlas of torches and flashes
+  uTorchTexel: { value: new THREE.Vector2(1, 1) },   // one texel of it in uv
+  uPointRow: { value: new Float32Array(POINT_SHADOWS * 4) },           // first tile xy, size of a tile xy (six in a row)
+  uPointZ: { value: new Float32Array(POINT_SHADOWS * 2) },             // near and far plane of each
+  uDark: { value: 0 },                               // MapData.dark: 1 = no light but what the lamps and torches give
+  uFloor: { value: 0.02 },                           // what an eye used to the dark still makes out
+  uDetail: { value: 2 },                             // 0 low, 1 medium, 2 high
+  uGrain: { value: grainTexture },
   uHatch: { value: hatchTexture },
   uNoise: { value: noiseTexture },
 };
@@ -290,7 +443,7 @@ void limb(in mat4 im, in vec3 p, in vec3 n, in vec2 cap, in float minRadiusAt1m,
 const VERT = /* glsl */`${PRECISION}
 in vec3 position;
 in vec3 normal;
-in vec3 color;
+in vec4 color;               // a: 1 = unknown material, otherwise the code written by SketchRenderer.setEnvironment()
 in float aId;
 #ifdef K_INSTANCED
 in mat4 instanceMatrix;
@@ -307,6 +460,9 @@ uniform mat4 uViewToWorld;
 uniform vec3 uCamPos;
 uniform float uPixel;
 uniform float uMinPx;
+#ifdef K_STATIC
+uniform vec4 uFlick[${MAX_FLICKER}];
+#endif
 out vec3 vW;
 out vec3 vN;
 out vec3 vC;
@@ -315,12 +471,32 @@ out vec3 vP;
 out vec3 vPN;
 #endif
 flat out vec3 vI;
+flat out vec4 vS;            // layer of the material texture, 1 = its u axis stands upright, strength, how much is dirt
 vec3 scaledNormal(mat3 m, vec3 n) {
   return normalize(m * (n / max(vec3(dot(m[0], m[0]), dot(m[1], m[1]), dot(m[2], m[2])), vec3(1e-9))));
 }
 void main() {
   float id = aId;
-  vC = color;
+  vC = color.rgb;
+  float hi = max(vC.r, max(vC.g, vC.b)), sat = hi - min(vC.r, min(vC.g, vC.b)), lum = dot(vC, vec3(0.3, 0.55, 0.15));
+  float woody = step(0.16, vC.r - vC.b) * step(vC.b, vC.g) * step(vC.g, vC.r - 0.06);
+#ifdef K_STATIC
+  float code = floor(color.a * 255.0 + 0.5);
+  vS = code > 250.0 ? vec4(2.0, 0.0, 0.5, 0.6) : vec4(floor(code * 0.5), mod(code, 2.0), 1.0, 1.0);
+  if (code == 240.0) vS = vec4(0.0);
+  else if (code >= ${GLOW}.0 && code <= ${GLOW + MAX_FLICKER}.0) {
+    int lamp = int(code) - ${GLOW};
+    vS = vec4(4.0, 0.0, 0.0, -(lamp < ${MAX_FLICKER} ? uFlick[min(lamp, ${MAX_FLICKER - 1})].w : 1.0) - 0.001);
+  }
+  // A tired estate in November: the colours have washed out, only the strongest pencils still speak.
+  float keep = mix(0.74, 0.94, smoothstep(0.30, 0.48, sat));
+  vC = mix(vec3(lum), vC, keep) * vec3(0.975, 0.985, 1.0);
+#elif defined(K_INSTANCED)
+  vS = vec4(6.0, 0.0, 0.45, 0.0);
+#else
+  vS = woody > 0.5 ? vec4(3.0, 0.0, 0.8, 0.0) : vec4(4.0, 0.0, sat < 0.16 ? 0.8 : 0.45, 0.0);
+  vC = mix(vec3(lum), vC, 0.86);
+#endif
 #if defined(K_INSTANCED)
   id += aInstId;
   vC *= instanceColor;
@@ -350,26 +526,91 @@ void main() {
 }
 `;
 
-const LIGHT_GLSL = /* glsl */`
+/**
+ * Torches and flashes: the parts that surfaces, dust motes and the beam pass share.
+ * The atlas is read as plain depth on purpose. Through ANGLE a comparing sampler (sampler2DShadow) counts as a gradient
+ * instruction: Direct3D then runs every branch of every loop, and in a vertex shader it takes the GPU process down.
+ */
+export const LAMP_GLSL = /* glsl */`
+uniform int uPointCount;
+uniform vec4 uPointPos[${MAX_POINTS}];
+uniform vec4 uPointCol[${MAX_POINTS}];
+uniform vec4 uPointRow[${POINT_SHADOWS}];
+uniform vec2 uPointZ[${POINT_SHADOWS}];
+uniform int uSpotCount;
+uniform vec4 uSpotPos[${MAX_SPOTS}];
+uniform vec4 uSpotDir[${MAX_SPOTS}];
+uniform vec4 uSpotCol[${MAX_SPOTS}];
+uniform mat4 uSpotMat[${MAX_SPOTS}];
+uniform vec4 uSpotRect[${MAX_SPOTS}];
+uniform float uSpotSoft;
+uniform vec2 uTorchTexel;
+#ifndef NO_SHADOW
+uniform sampler2D uTorchMap;
+float seen(vec3 c) { return step(c.z, textureLod(uTorchMap, c.xy, 0.0).r); }
+#endif
+
+/** Where torch i sees the point w in its own depth map; z < 0 = outside of it, nothing in the way. */
+vec3 spotSeat(int i, vec3 w) {
+  vec4 s = uSpotMat[i] * vec4(w, 1.0), r = uSpotRect[i];
+  vec3 c = s.xyz / max(s.w, 0.05);
+  float in_ = step(0.5, uSpotCol[i].w) * step(0.05, s.w) * step(r.x, c.x) * step(r.y, c.y) * step(c.x, r.z) * step(c.y, r.w);
+  return in_ > 0.5 ? c : vec3(0.5, 0.5, -1.0);
+}
+/** 1 where torch i sees the point w, 0 behind something. */
+#ifndef NO_SHADOW
+float spotOpen(int i, vec3 w) { vec3 c = spotSeat(i, w); return c.z < 0.0 ? 1.0 : seen(c); }
+#endif
+
+/** Shape of the beam across: a hot spot, an even field with a rim, a little spill. x = 0 on the axis, 1 on the rim. */
+float beamShape(float x) {
+  return 0.36 * (1.0 - smoothstep(0.46, 1.02, x)) + 1.45 * exp(-x * 8.5) + 0.08 * (1.0 - smoothstep(0.6, 2.2, x));
+}
+float beamAcross(int i, vec3 d, float inv) {
+  return (1.0 + dot(uSpotDir[i].xyz, d) * inv) / (1.0 - uSpotDir[i].w);
+}
+
+/** Flash i towards the point w; d runs from w to the light. Six tiles in a row: +x -x +y -y +z -z. */
+#ifdef NO_SHADOW
+float pointOpen(int i, vec3 d) { return 1.0; }
+#else
+float pointOpen(int i, vec3 d) {
+  float row = uPointCol[i].w;
+  if (row < -0.5) return 1.0;
+  int k = row > 0.5 ? 1 : 0;
+  vec3 v = -d, a = abs(v);
+  float m = max(a.x, max(a.y, a.z));
+  // x: side, y: across, z: up in the tile of that side
+  vec3 s = a.x >= m ? vec3(v.x > 0.0 ? 0.0 : 1.0, v.z * sign(v.x), v.y)
+         : a.y >= m ? vec3(v.y > 0.0 ? 2.0 : 3.0, v.x * sign(v.y), v.z)
+                    : vec3(v.z > 0.0 ? 4.0 : 5.0, -v.x * sign(v.z), v.y);
+  vec2 z = uPointZ[k], size = uPointRow[k].zw, rim = uTorchTexel / size;
+  vec2 q = clamp(s.yz / m * 0.5 + 0.5, rim, 1.0 - rim);
+  return seen(vec3(uPointRow[k].xy + (vec2(s.x, 0.0) + q) * size, (z.y - z.x * z.y / m) / (z.y - z.x)));
+}
+#endif
+`;
+
+const LIGHT_GLSL = /* glsl */`${LAMP_GLSL}
+uniform float uFlickOn;
+uniform sampler3D uFlickVol;
+uniform sampler3D uFlickId;
+uniform vec4 uFlick[${MAX_FLICKER}];
+uniform float uDark;
+uniform float uFloor;
 uniform vec3 uSunDir;
 uniform float uSunStrength;
 uniform float uAmbient;
+uniform sampler3D uVol;
+uniform vec3 uVolMin;
+uniform vec3 uVolInv;
+#ifndef SIMPLE
 uniform sampler2DShadow uShadowMap;
 uniform mat4 uShadowMat;
 uniform vec4 uShadowCfg;
 uniform sampler2DShadow uDynMap;
 uniform mat4 uDynMat;
 uniform vec2 uDynCfg;
-uniform sampler3D uVol;
-uniform vec3 uVolMin;
-uniform vec3 uVolInv;
-uniform int uPointCount;
-uniform vec4 uPointPos[${MAX_POINTS}];
-uniform vec4 uPointCol[${MAX_POINTS}];
-uniform int uSpotCount;
-uniform vec4 uSpotPos[${MAX_SPOTS}];
-uniform vec4 uSpotDir[${MAX_SPOTS}];
-uniform vec4 uSpotCol[${MAX_SPOTS}];
 
 float sunlight(vec3 w, vec3 n, vec2 jitter) {
   float ndl = dot(n, uSunDir);
@@ -398,30 +639,95 @@ float sunlight(vec3 w, vec3 n, vec2 jitter) {
 #endif
   return lit * smoothstep(0.0, 0.35, ndl) * (0.55 + 0.45 * ndl) * uSunStrength;
 }
+#endif
+#ifdef NO_SHADOW
+vec3 gTorch = vec3(0.0);     // light of the own torch, left for the fragment shader to shadow
+#endif
 
-/** rgb light arriving at a surface, about 0..1 in ordinary scenes. */
-vec3 lightAt(vec3 w, vec3 n, vec2 jitter) {
-  vec4 vol = textureLod(uVol, (w + n * 0.28 - uVolMin) * uVolInv, 0.0);
+/** Tone of the graphite where hardly any light falls: layer over layer, never quite an even black. */
+float night(float t, float stroke) { return mix(1.0, mix(0.10 + 0.11 * stroke, 1.0, smoothstep(0.0, 0.40, t)), uDark); }
+
+/** Light of torch i on a surface before shadows; at = where to look that up. The rim is drawn by hand, it bulges a little. */
+float torchOn(int i, vec3 w, vec3 n, float shake, float wrap, out vec3 at) {
+  vec3 d = uSpotPos[i].xyz - w;
+  float q = dot(d, d), inv = inversesqrt(q + 1e-4), a = 1.0 - q / (uSpotPos[i].w * uSpotPos[i].w);
+  at = vec3(0.5, 0.5, -1.0);
+  if (a <= 0.0) return 0.0;
+  float x = beamAcross(i, d, inv) * (1.0 + 0.10 * shake);
+  float ndl = mix(0.10 + 0.90 * dot(n, d) * inv, 0.7, wrap);
+  if (x > 2.2 || ndl <= 0.0) return 0.0;
+  at = spotSeat(i, w + n * (0.012 + 0.006 * sqrt(q)));
+  return beamShape(x) * a * ndl / (1.0 + 0.014 * q);
+}
+
+/** rgb light arriving at a surface, about 0..1 in ordinary scenes. wrap 1 = lit from every side, like smoke. */
+vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
+  vec3 seat = (w + n * 0.28 - uVolMin) * uVolInv;
+  vec4 vol = textureLod(uVol, seat, 0.0);
+  if (uFlickOn > 0.5) {
+    // Dying lamps: the volume knows how far each one reaches, the table how bright it is at this moment.
+    vec4 f = textureLod(uFlickVol, seat, 0.0);
+    if (max(max(f.x, f.y), max(f.z, f.w)) > 0.003) {
+      ivec4 q = ivec4(textureLod(uFlickId, seat, 0.0) * 255.0 + 0.5) & ${MAX_FLICKER - 1};
+      vol.rgb += uFlick[q.x].rgb * f.x + uFlick[q.y].rgb * f.y + uFlick[q.z].rgb * f.z + uFlick[q.w].rgb * f.w;
+    }
+  }
   // Flat faces of a box must never share a tone, or the drawing loses its volume.
   float face = 0.80 + 0.20 * n.y + 0.10 * n.x + 0.05 * n.z;
-  vec3 L = vec3(uAmbient * face * (0.54 + 0.46 * vol.a) + sunlight(w, n, jitter)) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+  float sky = mix(0.62 + 0.38 * vol.a, uFloor + 0.42 * vol.a * vol.a, uDark);
+#ifdef SIMPLE
+  vec3 L = vec3(uAmbient * face * sky) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+#else
+  vec3 L = vec3(uAmbient * face * sky + sunlight(w, n, jitter)) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+#endif
+  vec3 hot = vec3(0.0);
   for (int i = 0; i < ${MAX_POINTS}; i++) {
     if (i >= uPointCount) break;
     vec3 d = uPointPos[i].xyz - w;
     float q = dot(d, d);
-    float a = max(0.0, 1.0 - q / (uPointPos[i].w * uPointPos[i].w));
-    L += uPointCol[i].rgb * (a * a * max(0.0, 0.25 + 0.75 * dot(n, d) * inversesqrt(q + 1e-4)));
+    float a = 1.0 - q / (uPointPos[i].w * uPointPos[i].w);
+    if (a <= 0.0) continue;
+    float ndl = dot(n, d) * inversesqrt(q + 1e-4);
+    hot += uPointCol[i].rgb * (a * a / (1.0 + 0.16 * q) * mix(max(0.0, 0.16 + 0.84 * ndl), 0.75, wrap) * pointOpen(i, d - n * (0.02 + 0.008 * sqrt(q))));
   }
-  for (int i = 0; i < ${MAX_SPOTS}; i++) {
+#ifndef K_VIEW
+  // The own torch; the weapon itself is left out, because the torch sits on it and shines away from it.
+  if (uSpotCount > 0) {
+    vec3 at;
+    float k = torchOn(0, w, n, jitter.x, wrap, at);
+  #ifdef NO_SHADOW
+    gTorch = uSpotCol[0].rgb * k;
+  #else
+    if (k > 0.0) {
+      float open = 1.0;
+      if (at.z > 0.0) {
+  #if !defined(SIMPLE)
+        // The strokes themselves fray the edge of the shadow.
+        at.xy += jitter * uTorchTexel * 0.8;
+        if (uSpotSoft > 0.5) {
+          vec2 a = uTorchTexel * vec2(1.4, 0.55), b = vec2(-a.y, a.x);
+          open = 0.2 * (seen(at) + seen(vec3(at.xy + a, at.z)) + seen(vec3(at.xy - a, at.z)) + seen(vec3(at.xy + b, at.z)) + seen(vec3(at.xy - b, at.z)));
+        } else
+  #endif
+          open = seen(at);
+      }
+      hot += uSpotCol[0].rgb * (k * open);
+    }
+  #endif
+  }
+#endif
+  for (int i = 1; i < ${MAX_SPOTS}; i++) {
     if (i >= uSpotCount) break;
-    vec3 d = uSpotPos[i].xyz - w;
-    float q = dot(d, d);
-    float inv = inversesqrt(q + 1e-4);
-    float cone = smoothstep(uSpotDir[i].w, mix(uSpotDir[i].w, 1.0, 0.45), -dot(uSpotDir[i].xyz, d) * inv);
-    float a = max(0.0, 1.0 - q / (uSpotPos[i].w * uSpotPos[i].w));
-    L += uSpotCol[i].rgb * (cone * a * max(0.0, 0.2 + 0.8 * dot(n, d) * inv));
+    vec3 at;
+    float k = torchOn(i, w, n, jitter.x, wrap, at);
+  #ifdef NO_SHADOW
+    hot += uSpotCol[i].rgb * (k * 0.6);
+  #else
+    if (k > 0.0) hot += uSpotCol[i].rgb * (at.z < 0.0 ? k : k * seen(at));
+  #endif
   }
-  return L;
+  // A lamp held close makes the paper bright, not blank.
+  return L + hot / (1.0 + 0.42 * max(hot.r, hot.g));
 }
 `;
 
@@ -436,9 +742,15 @@ in vec3 vP;
 in vec3 vPN;
 #endif
 flat in vec3 vI;
+flat in vec4 vS;
 uniform sampler2D uHatch;
 uniform sampler2D uNoise;
+uniform highp sampler2DArray uGrain;
 uniform float uHatchK;
+uniform float uDetail;
+const vec2 SPAN[8] = vec2[8](${SURFACE_SPAN.map((v) => `vec2(${(1 / v[0]).toFixed(4)}, ${(1 / v[1]).toFixed(4)})`).join(', ')});
+// How hard each material's own marks are pressed, how much the eraser took back, and how rough its shading is.
+const vec3 PRESS[8] = vec3[8](vec3(0.50, 0.34, 0.0), vec3(0.62, 0.40, 0.0), vec3(0.46, 0.24, 0.0), vec3(0.52, 0.30, 0.0), vec3(0.50, 0.50, 0.0), vec3(0.58, 0.34, 0.0), vec3(0.42, 0.0, 0.0), vec3(0.46, 0.62, 0.0));
 ${LIGHT_GLSL}
 void main() {
   vec3 n = normalize(vN);
@@ -451,7 +763,9 @@ void main() {
   vec3 P = vP, H = abs(vPN);
 #endif
   // Strokes lie in the plane the surface faces most.
-  vec2 p = H.y > H.x && H.y > H.z ? P.xz : (H.x > H.z ? P.zy : P.xy);
+  bool flat_ = H.y > H.x && H.y > H.z;
+  vec2 p = flat_ ? P.xz : (H.x > H.z ? P.zy : P.xy);
+  vec2 lay = p;
   p = mat2(vI.y, vI.z, -vI.z, vI.y) * p;
 
   // Metres per pixel pick the stroke size, so the spacing on the page stays the same at any distance.
@@ -463,33 +777,73 @@ void main() {
   float oo = 2.0 * floor(l * 0.5) + 1.0;
   vec4 h = mix(texture(uHatch, p * exp2(-oo) + 0.37), texture(uHatch, p * exp2(-oe)), smoothstep(0.2, 0.8, 1.0 - abs(l - oe)));
 
-  vec3 L = lightAt(vW, n, (h.ga - 0.4) * 2.2);
+  vec3 L = lightAt(vW, n, (h.ga - 0.4) * 2.2, 0.0);
   float t = dot(L, vec3(0.35, 0.45, 0.2));
-  vec3 warm = clamp(L / max(t, 0.05), 0.55, 1.35);
+  vec3 warm = clamp(L / max(t, 0.05), 0.42, 1.45);
   t = clamp(t, 0.0, 1.0);
+
+  // ---- what the thing is made of, in true size: courses of brick, grain, pores, joints
+  int kind = int(vS.x + 0.5);
+  if (vS.y > 0.5) lay = lay.yx;
+#ifdef K_STATIC
+  if (kind == 3 || kind == 6) lay += vI.yz * 7.31;                       // every board is cut from another tree
+  vec2 cell = lay * SPAN[kind];
+#else
+  vec2 cell = (H.y > H.x && H.y > H.z ? P.zx : H.x > H.z ? P.zy : P.yx) * (kind == 6 ? 9.0 : 3.2) * vec2(1.0, kind == 3 ? 2.0 : 1.0) + vI.yz * 3.7;
+#endif
+  vec2 mark = texture(uGrain, vec3(cell, vS.x)).rg * vS.z;
+  float soil = 0.0;
+#ifdef K_STATIC
+  if (uDetail > 0.5) {
+    // Years of damp: broad blotches, and on walls the runs below sills and gutters.
+    vec4 b = texture(uNoise, lay * 0.043 + vI.x * 0.7);
+    vec4 r = flat_ ? texture(uNoise, lay.yx * 0.19) : texture(uNoise, vec2(lay.x * 0.62, lay.y * 0.028) + 0.31);
+    float damp_ = smoothstep(0.44, 0.78, b.x);
+    soil = (damp_ * 0.45 + smoothstep(0.58, 0.80, r.y) * smoothstep(0.50, 0.72, b.z) * 0.62) * vS.w * vS.z;
+    if (kind == 7 || kind == 3) soil *= 0.55;
+  }
+#endif
+  float own = mark.r * PRESS[kind].x * (0.75 + 0.5 * h.a);
 
 #ifdef K_INSTANCED
   // Figures: pressed hard, only the lit side lets a little paper through.
   float cover = 0.90 + 0.10 * h.a;
   vec3 pig = mix(vec3(1.0), vC, cover);
-  float g = (h.r * 0.5 + h.b * 0.35) * (1.0 - 0.55 * t) + 0.18 * (1.0 - t);
-  oColor = vec4(pig * (1.0 - 0.75 * g), 1.0);
+  float g = (h.r * 0.5 + h.b * 0.35) * (1.0 - 0.55 * t) + 0.18 * (1.0 - t) + 0.20 * own;
+  vec3 c = pig * (1.0 - 0.75 * min(g, 1.0)) * mix(vec3(1.0), warm, 0.5 * t);
+  // In the dark a figure is a hole in the drawing until light finds it.
+  oColor = vec4(c * night(t, h.r * 0.6), mix(1.0, smoothstep(0.02, 0.22, t), uDark));
   oNormal = vec4(n * 0.25 + 0.5, vI.x);
 #else
   // Coloured pencil: streaky, light where the light is strong, with bare paper between the strokes.
   float cover = clamp((0.34 + 0.62 * h.a) * (1.06 - 0.34 * t), 0.0, 1.0);
   vec3 pig = mix(vec3(1.0), vC, cover);
+  pig *= 1.0 - own * vec3(0.80, 0.80, 0.76);
+  pig = mix(pig, vec3(0.97), mark.g * PRESS[kind].y * (0.35 + 0.65 * t));
   // Graphite: more layers of crossing strokes the darker it gets, over a faint smudge.
   float g1 = h.r * (1.0 - smoothstep(0.54, 0.86, t));
   float g2 = h.g * (1.0 - smoothstep(0.34, 0.64, t));
   float g3 = h.b * (1.0 - smoothstep(0.10, 0.34, t));
-  float g = 1.0 - (1.0 - 0.56 * g1) * (1.0 - 0.47 * g2) * (1.0 - 0.66 * g3);
+  float dirt = soil * (0.30 + 0.70 * h.g);
+  float g = 1.0 - (1.0 - 0.56 * g1) * (1.0 - 0.47 * g2) * (1.0 - 0.66 * g3) * (1.0 - 0.40 * dirt);
+  if (uDetail > 0.5) {
+    // A sharper pencil between the broad strokes: half as wide, laid across them, denser in the shade.
+    float even = smoothstep(0.2, 0.8, 1.0 - abs(l - oe));
+    vec2 s = vec2(p.y, -p.x) * 2.17 + 0.19;
+    float fine = uDetail > 1.5 ? mix(texture(uHatch, s * exp2(-oo)).r, texture(uHatch, s * exp2(-oe)).r, even) : mix(0.26, texture(uHatch, s * exp2(-oe)).r, even);
+    g = 1.0 - (1.0 - g) * (1.0 - fine * mix(0.30, 0.13, t));
+  }
   g = 1.0 - (1.0 - g) * (1.0 - 0.34 * (1.0 - t) * (1.0 - t));
   vec3 lead = mix(vec3(1.0), vec3(0.20, 0.20, 0.235), g);
   // A blue pencil laid over the shadows, so sunlit paper looks warm next to them. Strong colours keep their hue.
   float grey = 1.0 - min(1.0, 1.6 * (max(vC.r, max(vC.g, vC.b)) - min(vC.r, min(vC.g, vC.b))));
-  lead *= mix(vec3(1.0), vec3(0.885, 0.915, 0.975), (1.0 - smoothstep(0.38, 0.90, t)) * grey);
-  oColor = vec4(pig * lead * mix(vec3(1.0), warm, 0.5 * t), 1.0);
+  lead *= mix(vec3(1.0), vec3(0.880, 0.915, 0.970), (1.0 - smoothstep(0.38, 0.90, t)) * grey);
+  vec3 c = pig * lead * mix(vec3(1.0), warm, mix(0.55, 0.46, uDark) * t) * night(t, max(h.r, h.b));
+  oColor = vec4(c, mix(1.0, smoothstep(0.02, 0.22, t), uDark));
+  #ifdef K_STATIC
+  // The glass of a lamp shines by itself: bare paper while it burns, grey glass when it is out.
+  if (vS.w < 0.0) oColor = vec4(mix(c, vec3(1.0, 0.995, 0.955), smoothstep(0.0, 0.5, -vS.w)), max(oColor.a, min(1.0, -vS.w * 2.0)));
+  #endif
   #ifdef K_VIEW
   oNormal = vec4(n * 0.375 + 0.5, vI.x);
   #else
@@ -500,9 +854,12 @@ void main() {
 `;
 
 const pick = (names) => { const o = {}; for (const n of names) o[n] = sketch[n]; return o; };
+/** Uniforms read by LAMP_GLSL. */
+export const LAMP_UNIFORMS = ['uPointCount', 'uPointPos', 'uPointCol', 'uPointRow', 'uPointZ', 'uSpotCount', 'uSpotPos', 'uSpotDir', 'uSpotCol',
+  'uSpotMat', 'uSpotRect', 'uSpotSoft', 'uTorchMap', 'uTorchTexel'];
 const LIGHT_UNIFORMS = ['uSunDir', 'uSunStrength', 'uAmbient', 'uShadowMap', 'uShadowMat', 'uShadowCfg', 'uDynMap', 'uDynMat',
-  'uDynCfg', 'uVol', 'uVolMin', 'uVolInv', 'uPointCount', 'uPointPos', 'uPointCol', 'uSpotCount', 'uSpotPos', 'uSpotDir', 'uSpotCol'];
-const SURFACE_UNIFORMS = [...LIGHT_UNIFORMS, 'uHatch', 'uNoise', 'uHatchK', 'uPixel', 'uMinPx', 'uCamPos', 'uViewToWorld'];
+  'uDynCfg', 'uVol', 'uFlickOn', 'uFlickVol', 'uFlickId', 'uFlick', 'uVolMin', 'uVolInv', 'uDark', 'uFloor', ...LAMP_UNIFORMS];
+const SURFACE_UNIFORMS = [...LIGHT_UNIFORMS, 'uHatch', 'uNoise', 'uGrain', 'uDetail', 'uHatchK', 'uPixel', 'uMinPx', 'uCamPos', 'uViewToWorld'];
 
 const KINDS = { static: 'K_STATIC', instanced: 'K_INSTANCED', object: 'K_OBJECT', view: 'K_VIEW' };
 const cache = new Map();
@@ -610,6 +967,8 @@ const SHAPES = {
 };
 
 const INK_VERT = /* glsl */`${PRECISION}
+#define SIMPLE
+#define NO_SHADOW
 in vec3 position;
 in vec2 uv;
 uniform mat4 modelMatrix;
@@ -623,6 +982,12 @@ uniform float uMinWidth;
 out vec2 vUv;
 out vec3 vW;
 out vec3 vN;
+out vec3 vEye;
+#if defined(I_BILLBOARD) || defined(I_STREAK)
+${LIGHT_GLSL}
+out vec3 vLit;               // light on this corner, and what the own torch adds unless something is in its way
+out vec3 vTorch;
+#endif
 flat out vec4 vColor;
 flat out vec4 vData;
 #ifdef I_MESH
@@ -674,6 +1039,11 @@ void main() {
   #endif
 #endif
   vW = w;
+  vEye = uCamPos - w;
+#if defined(I_BILLBOARD) || defined(I_STREAK)
+  vLit = vTorch = vec3(0.0);
+  if (uDark > 0.001) { vLit = lightAt(w, normalize(vEye), vec2(0.0), 1.0); vTorch = gTorch; }
+#endif
   gl_Position = projectionMatrix * (viewMatrix * vec4(w, 1.0));
 #ifdef I_DECAL
   gl_Position.z -= 0.00015 * gl_Position.w;
@@ -682,18 +1052,27 @@ void main() {
 `;
 
 const inkFrag = (shape) => /* glsl */`${PRECISION}
+#define SIMPLE
 layout(location = 0) out vec4 oColor;
 layout(location = 1) out vec4 oNormal;
 in vec2 vUv;
 in vec3 vW;
 in vec3 vN;
+in vec3 vEye;
 flat in vec4 vColor;
 flat in vec4 vData;
 uniform float uTime;
 uniform float uBoil;
 uniform float uOpacity;
+uniform float uGlow;
 uniform sampler2D uHatch;
 uniform sampler2D uNoise;
+#if defined(I_BILLBOARD) || defined(I_STREAK)
+in vec3 vLit;
+in vec3 vTorch;
+#endif
+${LIGHT_GLSL}
+float gGlow = -1.0;
 #ifdef I_MAP
 uniform sampler2D uMap;
 uniform vec2 uCells;
@@ -710,6 +1089,43 @@ void main() {
 #endif
   c.a *= uOpacity;
   if (c.a < 0.004) discard;
+  float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+#if defined(I_DECAL) && !defined(I_DRY)
+  // Paint is wet: deep where it lies thick, a dark bead along its rim, and gleams that slide as you walk past.
+  float wet = smoothstep(0.20, 0.38, sat) * smoothstep(0.55, 0.85, c.a);
+  if (wet > 0.01) {
+    vec2 e = normalize(vEye).xz * 0.10 + normalize(vEye).y * 0.07;
+    vec4 b = textureLod(uNoise, vUv * 0.33 + vData.y * 5.7 + e, 0.0);
+    float slope = dot(vec2(dFdx(c.a), dFdy(c.a)), vec2(0.7, -0.7));
+    c.rgb = pow(c.rgb, vec3(1.0 + 0.55 * wet)) * (1.0 - 0.30 * wet * (1.0 - smoothstep(0.70, 0.98, c.a)));
+    float gleam = smoothstep(0.66, 0.72, b.x) * smoothstep(0.42, 0.60, b.y) + clamp(slope * 2.2, 0.0, 0.8);
+    c.rgb = mix(c.rgb, vec3(1.0), min(1.0, gleam) * 0.72 * wet);
+  }
+#endif
+  float glow = gGlow >= 0.0 ? gGlow : uGlow;
+#if defined(I_BILLBOARD) || defined(I_STREAK)
+  // Fire shines, dust and smoke only show what falls on them.
+  if (glow < 0.0) glow = smoothstep(0.30, 0.55, c.r - c.b);
+  if (uDark > 0.001 && glow < 1.0) {
+    vec3 L = vLit + vTorch * spotOpen(0, vW);
+    float t = dot(L, vec3(0.35, 0.45, 0.2));
+    c.rgb *= mix(mix(vec3(1.0), clamp(L / max(t, 0.05), 0.42, 1.45), 0.7 * uDark) * night(t, 0.5), vec3(1.0), glow);
+  }
+#else
+  if (uDark > 0.001) {
+    if (glow < 0.0) glow = smoothstep(0.30, 0.45, sat);
+    vec3 n = normalize(vN);
+  #ifdef I_PALE
+    // Sunbeams and the like: pale marks in the air have nothing to live on here.
+    c.a *= mix(1.0, 0.30, uDark * (1.0 - glow));
+  #else
+    vec3 L = lightAt(vW, dot(n, vEye) < 0.0 ? -n : n, vec2(0.0), 0.0);
+    float t = dot(L, vec3(0.35, 0.45, 0.2));
+    vec3 tint = mix(vec3(1.0), clamp(L / max(t, 0.05), 0.42, 1.45), 0.7 * uDark);
+    c.rgb *= mix(tint * night(t, 0.5) * mix(1.0, 0.45 + 0.55 * min(t * 1.6, 1.0), uDark), vec3(1.0), glow);
+  #endif
+  }
+#endif
   oColor = clamp(c, 0.0, 1.0);
   oNormal = vec4(0.0);
 }
@@ -724,8 +1140,11 @@ export function inkMaterial(opts = {}) {
   const src = SHAPES[shape] || shape;
   if (src.indexOf('vec4 ink(') < 0) throw new Error('inkMaterial: unknown shape ' + shape);
   const defines = { [MODES[mode]]: 1 };
-  const uniforms = Object.assign(pick(['uTime', 'uBoil', 'uCamPos', 'uCamRight', 'uCamUp', 'uPixel', 'uHatch', 'uNoise']), {
-    uOpacity: { value: opts.opacity ?? 1 }, uMinWidth: { value: opts.minPx ?? 0 },
+  if (opts.wet === false) defines.I_DRY = 1;
+  if (mode === 'mesh' && !SHAPES[shape]) defines.I_PALE = 1;
+  const glow = opts.glow ?? (mode === 'streak' || shape === 'burst' ? 1 : mode === 'decal' || shape === 'puff' || shape === 'glass' ? 0 : -1);
+  const uniforms = Object.assign(pick([...LIGHT_UNIFORMS, 'uTime', 'uBoil', 'uCamPos', 'uCamRight', 'uCamUp', 'uPixel', 'uHatch', 'uNoise']), {
+    uOpacity: { value: opts.opacity ?? 1 }, uMinWidth: { value: opts.minPx ?? 0 }, uGlow: { value: glow },
   }, opts.uniforms);
   if (opts.map) {
     defines.I_MAP = 1;

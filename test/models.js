@@ -2,17 +2,20 @@
 // Everything is driven by functions on window, so it also works in a background tab:
 //   sheet(kind, ids, opts)  kind: 'side' | 'left' | 'quarter' | 'top' | 'ads' | 'explode' | 'far' | 'anchors'
 //   one(id, opts)           one weapon large; opts: { yaw, pitch, dist, sight, suppressor, laser, light, open, x, y, z }
+//   kit(ids, sets, opts)    the same weapons with several sets of modifications, one row per weapon; far: true = third person
 //   check()                 geometry, anchors, sight lines, triangle counts -> { ok, rows, errors }
 import * as THREE from 'three';
-import { WEAPONS, WEAPON_IDS } from '../js/weapons/defs.js';
+import { WEAPONS, WEAPON_IDS, modChoices } from '../js/weapons/defs.js';
 import * as M from '../js/weapons/models.js';
 import { sketchMaterial } from '../js/render/materials.js';
-import { SketchRenderer } from '../js/render/renderer.js';
 
 const sheetCanvas = document.getElementById('sheet');
 const g2 = sheetCanvas.getContext('2d');
 const glCanvas = document.getElementById('gl');
-const R = new SketchRenderer(glCanvas, { quality: 'high', fov: 82, lens: 0, grain: 0, targetFps: 60 });
+// ?numbers in the address: no WebGL, for check() alone.
+const blind = location.search.includes('numbers');
+const R = blind ? { scene: new THREE.Scene(), viewRoot: new THREE.Group(), camera: new THREE.PerspectiveCamera(), stats: { tris: 0 }, resize() {}, bakeShadows() {}, render() {} }
+  : new (await import('../js/render/renderer.js')).SketchRenderer(glCanvas, { quality: 'high', fov: 82, lens: 0, grain: 0, targetFps: 60 });
 R.fixedScale = 1;
 R.bakeShadows({ min: [-3, -3, -15], max: [3, 3, 3] }, [0.45, 0.8, 0.4]);   // the shadow map must exist before the first draw
 const FX = { time: 1.3, exposure: 1, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0, grain: 0, indoor: 0 };
@@ -22,7 +25,7 @@ const box = new THREE.Box3(), size = new THREE.Vector3(), mid = new THREE.Vector
 
 function setSize(w, h) { glCanvas.style.width = w + 'px'; glCanvas.style.height = h + 'px'; R.resize(); R.fixedScale = 1; }
 function clearScene() { while (R.scene.children.length) R.scene.remove(R.scene.children[0]); while (R.viewRoot.children.length) R.viewRoot.remove(R.viewRoot.children[0]); }
-function blit(x, y, w, h, fx = FX) { R.render(1 / 60, fx); g2.drawImage(glCanvas, x, y, w, h); }
+function blit(x, y, w, h, fx = FX) { if (blind) return; R.render(1 / 60, fx); g2.drawImage(glCanvas, x, y, w, h); }
 function label(t, x, y) { g2.fillStyle = '#333'; g2.font = '13px system-ui'; g2.fillText(t, x + 6, y + 15); }
 
 /** Frames an object so that it fills the view from a given direction. */
@@ -71,7 +74,7 @@ window.one = (id, o = {}) => {
   const w = o.w || 1280, h = o.h || 720;
   sheetCanvas.width = w; sheetCanvas.height = h;
   setSize(w, h); clearScene();
-  const rig = M.buildWeapon(id, { sight: o.sight || 'iron', suppressor: o.suppressor, laser: o.laser, light: o.light }, matObj);
+  const rig = M.buildWeapon(id, { ...o, sight: o.sight || 'iron' }, matObj);
   if (o.open) openRig(rig, o.open === true ? 1 : o.open);
   R.scene.add(rig.root);
   frame(rig.root, o.yaw === undefined ? Math.PI / 2 : o.yaw, o.pitch || 0, w / h, o.zoom || 1);
@@ -94,7 +97,7 @@ window.sheet = (kind, ids = [...WEAPON_IDS, ...EXTRA], o = {}) => {
   cells.forEach(([id, sight], i) => {
     const x = (i % cols) * cw, y = Math.floor(i / cols) * ch;
     clearScene();
-    const opt = { sight, suppressor: !!o.suppressor, laser: !!o.laser, light: !!o.light };
+    const opt = { ...o, sight };
     if (kind === 'far') {
       const m = new THREE.Mesh(M.thirdPersonGeometry(id, opt), matObj);
       R.scene.add(m);
@@ -137,6 +140,23 @@ window.sheet = (kind, ids = [...WEAPON_IDS, ...EXTRA], o = {}) => {
   });
   clearScene();
   return cells.length;
+};
+
+window.KITS = [{}, { muzzle: 'suppressor', grip: 'vertical', mag: 'ext', laser: true, light: true }, { muzzle: 'brake', grip: 'angled', mag: 'fast', light: true }, { muzzle: 'comp', grip: 'stubby', mag: 'ext', laser: true }];
+window.kit = (ids, sets = window.KITS, o = {}) => {
+  const cols = sets.length * (o.pair || 1), cw = Math.floor((o.width || 1280) / cols), ch = Math.round(cw * (o.ratio || 0.5));
+  sheetCanvas.width = cw * cols; sheetCanvas.height = ch * Math.ceil(ids.length / (o.pair || 1)); setSize(cw * 2, ch * 2);
+  let most = 0;
+  ids.forEach((id, n) => sets.forEach((q, i) => {
+    clearScene();
+    const x = (i + sets.length * (n % (o.pair || 1))) * cw, y = Math.floor(n / (o.pair || 1)) * ch;
+    const root = o.far ? new THREE.Mesh(M.thirdPersonGeometry(id, q), matObj) : M.buildWeapon(id, { sight: 'iron', ...q }, matObj).root;
+    if (o.far) most = Math.max(most, root.geometry.index.count / 3);
+    R.scene.add(root); frame(root, o.yaw === undefined ? -0.95 : o.yaw, o.pitch === undefined ? 0.12 : o.pitch, cw / ch, o.zoom || 1);
+    blit(x, y, cw, ch); label(id + ' ' + [q.muzzle, q.grip, q.mag].filter(Boolean).join(' '), x, y);
+  }));
+  clearScene();
+  return most;
 };
 
 const ray = new THREE.Raycaster();
@@ -264,6 +284,28 @@ window.check = () => {
     }
     row.full = most; row.farMax = worst;
     row.parts = Object.keys(w.parts).join(' ');
+    // Every possible set: triangles from afar, anchors in place, the parts that were asked for.
+    if (def) {
+      const c = modChoices(id), std = w.parts.mag, C0 = w.anchors;
+      for (const muzzle of c.muzzle) for (const grip of c.grip) for (const mag of c.mag) {
+        const q = { sight: c.sight[c.sight.length - 1], muzzle, grip, mag, laser: c.laser, light: true }, tag = muzzle + '/' + grip + '/' + mag;
+        const n = M.thirdPersonGeometry(id, q).index.count / 3; if (n > worst) worst = n;
+        const rig = M.buildWeapon(id, q, probeMat), a = rig.anchors, h = M.weaponHold(id, q);
+        if (!!rig.parts.suppressor !== (muzzle === 'suppressor') || !!rig.parts.muzzle !== (muzzle === 'brake' || muzzle === 'comp') || !!rig.parts.grip !== (grip !== 'none')) bad(id, tag + ' parts');
+        if (muzzle !== 'none' && (a.muzzle.z > C0.muzzle.z - 0.03 || rig.parts.device)) bad(id, tag + ' muzzle anchor or factory device');
+        if (h.muzzle.distanceTo(a.muzzle) + h.gripL.distanceTo(a.gripL) + h.light.distanceTo(a.light) > 1e-6 || h.support !== rig.dims.support) bad(id, tag + ' weaponHold differs from the rig');
+        if (cast(meshesOf(rig, ['lens']), a.muzzle.x, a.muzzle.y, a.muzzle.z - 0.001, 0, 0, -1, 1).length) bad(id, tag + ' something in front of the muzzle');
+        if (c.laser && cast(meshesOf(rig, ['lens']), a.laser.x, a.laser.y, a.laser.z - 0.001, 0, 0, -1, 1).length) bad(id, tag + ' laser looks into the weapon');
+        if (cast(meshesOf(rig, ['lens']), a.light.x, a.light.y, a.light.z - 0.001, 0, 0, -1, 1).length) bad(id, tag + ' torch looks into the weapon');
+        if (std && mag !== 'std') {
+          const k = -(rig.parts.mag.geometry.boundingBox.min.y - std.geometry.boundingBox.min.y) * 1000; (row.grow || (row.grow = {}))[mag] = +k.toFixed(0);
+          if (mag === 'ext' && k < 5) bad(id, 'the bigger magazine is not longer'); if (!(rig.parts.mag.userData.base < 0)) bad(id, tag + ' no base');
+          const top = rig.parts.mag.position.y + rig.parts.mag.geometry.boundingBox.max.y - rig.parts.mag.userData.travel * -rig.parts.mag.userData.axis.y;
+          if (top > a.magWell.y + 0.004) bad(id, tag + ' does not clear the well');
+        }
+      }
+      row.farMax = worst;
+    }
     if (worst >= 900) bad(id, 'third person model has ' + worst + ' triangles');
     if (def && (bare < 1100 || bare > 4000 || most > 6000)) bad(id, 'triangles ' + bare + ' bare, ' + most + ' with everything on');
     rows.push(row);

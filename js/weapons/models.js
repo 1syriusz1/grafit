@@ -2,7 +2,9 @@
 //
 //   getWeaponModel(id)                       -> cached { id, parts, anchors, dims }
 //   buildWeapon(id, attachments, material)   -> { id, root, parts, anchors, dims, attachments }
-//   thirdPersonGeometry(id, attachments)     -> cached merged BufferGeometry (< 900 triangles)
+//   thirdPersonGeometry(id, attachments)     -> cached merged BufferGeometry (< 900 triangles); userData.parts[name] =
+//                                               { start, count } vertex run of every part (mag, slide, pump ...)
+//   weaponHold(id, attachments)              -> cached { gripL, support, muzzle, light, laser, magGrip } without building meshes
 //   movePart(part, t, t2)                    -> poses one moving part from its userData
 //   setBeltRounds(part, n)                   -> how many rounds of a belt are drawn
 //   preloadWeapons(ids)                      -> builds and caches models up front (call while loading)
@@ -13,7 +15,11 @@
 // dims (metres): length, height, width, boreY, gripRake (radians the grip leans back), gripWidth, foreWidth,
 //   eyeRelief (comfortable eye distance behind anchors.sight) and support, which says what gripL means:
 //   'under' palm contact point on the bottom of the handguard | 'foregrip' centre of a vertical foregrip |
-//   'wrap' left palm closing over the right-hand fingers (pistols). gripR and magGrip are centre-line points.
+//   'wrap' left palm closing over the right-hand fingers (pistols) | fitted grips: 'foregrip' (vertical), 'stubby'
+//   (centre of the short knob), 'angled' (middle of the slope the palm lies on). gripR and magGrip are centre-line points.
+//
+// attachments: { sight, muzzle: none|suppressor|brake|comp, grip: none|vertical|angled|stubby, mag: std|ext|fast, laser, light }.
+// The old flag `suppressor` still works when `muzzle` is missing.
 //
 // Every moving part is an Object3D whose own origin is its real pivot, so `part.position` at rest is the
 // pivot in the parent's space. userData:
@@ -38,9 +44,11 @@
 //   shell       the loose shell / pair of shells / single round held in the fingers, rim at the origin
 //   irons / dot / holo / scope housing is always parts.sight; the glass with the reticle is parts.lens
 //   pin, lever  grenades
+//   device      the muzzle device the weapon is born with, foregrip: a built-in front grip; both give way to fitted parts
+//   mag.userData.base = bottom of the floor plate below the pivot (m), .loop = pull loop below it, .kind = std|ext|fast
 
 import * as THREE from 'three';
-import { WEAPONS, WEAPON_IDS, MELEE, THROWABLES } from './defs.js';
+import { WEAPONS, WEAPON_IDS, MELEE, THROWABLES, modChoices } from './defs.js';
 
 const MM = 0.001;           // all shapes below are authored in millimetres
 const PI = Math.PI;
@@ -524,6 +532,7 @@ class Part {
   }
   /** Muzzle devices. */
   muzzleDevice(kind, y, f0, f1, r, rb, o = {}) {
+    if (this.name !== 'device' && this.ctx.part) return (this.ctx.byName.device || this.ctx.part('device')).muzzleDevice(kind, y, f0, f1, r, rb, o);
     const col = o.col === undefined ? C.g1 : o.col;
     if (kind === 'cage') {
       this.barrel(y, f0, f1, r, rb, { col, seg: 12 });
@@ -638,6 +647,7 @@ class Model {
    * curve (extra forward bend over the length), len, depth (front-back), w, ribs, base height, round kind, rock.
    */
   magazine(o) {
+    if (!o.kind) this.magSpec = o;
     const rake = o.rake || 0, curve = o.curve || 0, L = o.len, n = curve ? (this.lod ? 3 : Math.max(5, Math.ceil(curve * 11))) : 1;
     const ds = 1;
     const at = (s) => {                          // point and heading at arc length s (mm)
@@ -654,17 +664,37 @@ class Model {
     const d = o.depth, w = o.w, col = o.col === undefined ? C.g2 : o.col;
     const pivot = o.rock ? [0, o.y - 4, o.f + d / 2 - 2] : [0, o.y, o.f];
     const m = this.slider('mag', pivot, [0, -Math.cos(rake), Math.sin(rake)], o.travel || 90, o.rock ? { rock: 0.42 } : {});
-    seg(0, L, [w, d, 3.5], n, { col });
+    m.data.kind = o.kind || 'std'; m.data.loop = !!o.loop;
+    if (o.step && this.lod) { seg(0, o.step, [w, d, 0], Math.max(1, n - 1), { col }); seg(o.step, L, [w + (o.fat || 3), d + 2.5, 0], 1, { col: o.addCol }); } else if (o.step) {
+      // Lengthened: the plain body ends in a collar, the added length is a sleeve in the weapon's colour.
+      const s0 = o.step, W = w + (o.fat || 3), k = Math.max(1, Math.round(n * (1 - s0 / L)));
+      seg(0, s0, [w, d, 3.5], Math.max(1, n - k), { col });
+      if (o.fat > 6) seg(s0 - 16, s0 + 2, (t) => [w + (W - w) * t, d + 2 * t, 3.5], 1, { col });
+      seg(s0, L, [W, d + 2.5, 4], k, { col: o.addCol });
+      m.detail(() => {
+        seg(s0 - 1, s0 + 6, [W + 2.4, d + 5, 3.5], 1, { col: C.g1 });
+        for (const x of [0.34, 0.6, 0.86]) { const q = s0 + 6 + (L - s0 - 12) * x; seg(q, q + 3.2, [W + 1.2, d + 3.6, 3.5], 1, { col: C.g1 }); }
+      });
+    } else seg(0, L, [w, d, 3.5], n, { col });
     m.detail(() => {
-      const nr = o.ribs === undefined ? 4 : o.ribs;
+      const nr = o.step ? 0 : o.ribs === undefined ? 4 : o.ribs;
       const from = o.ribFrom || 0.34;
       for (let i = 0; i < nr; i++) { const s = L * (from + (0.94 - from) * (i / Math.max(1, nr))); seg(s, s + (o.ribW || 5), [w + 2, d + 1.6, 3.5], 1, { col: o.ribCol || col }); }
-      if (o.spine) seg(L * 0.2, L * 0.97, [w + 1.6, d * 0.24, 0], n, { col: o.ribCol || col });
+      if (o.spine && !o.step) seg(L * 0.2, L * 0.97, [w + 1.6, d * 0.24, 0], n, { col: o.ribCol || col });
       const q = at(3);
       m.at({ f: q[0], y: q[1], rx: -q[2] }, () => m.box(w - 6, -1, 4, -d / 2 + 3, d / 2 - 5, { col: C.g3 }));
     });
     const bh = o.base || 9;
-    seg(L - 2, L + bh, (t) => [w + 5 - t * 1.5, d + (o.lip || 7), 3], 1, { col: o.baseCol === undefined ? C.g1 : o.baseCol });
+    seg(L - 2, L + bh, (t) => [w + (o.step ? o.fat || 3 : 0) + 5 - t * 1.5, d + (o.lip || 7), 3], 1, { col: o.baseCol === undefined ? C.g1 : o.baseCol });
+    { const e = at(L + bh); m.data.base = (e[1] - d / 2 * Math.abs(Math.sin(e[2])) - pivot[1]) * MM; }
+    if (o.loop) {
+      // Webbing loop under the floor plate: two fingers go in and pull.
+      const e = at(L + bh - 1), a = Math.min(d * 0.36, 20);
+      m.at({ f: e[0], y: e[1], rx: -e[2] }, () => {
+        m.sweep([[-a, 3], [-a - 3, -17, 8], [-a * 0.4, -27, 10], [a * 0.4, -27, 10], [a + 3, -17, 8], [a, 3]], [Math.min(15, w - 4), 3.4, 0], { col: this.accent, rs: 3 });
+        m.detail(() => m.box(Math.min(17, w - 2), -2.5, 1.5, -a - 4, a + 4, { col: C.ink }));
+      });
+    }
     if (!this.lod && o.round) {
       const r = this.part('magRounds', pivot, { type: 'fixed' }, 'mag');
       const R = ROUND[o.round][0], tl = ROUND[o.round][3];
@@ -835,6 +865,7 @@ function scope(p, y, f0, len, obj, accent) {
 const SIDE = { L: [-1, 0], R: [1, 0], B: [0, -1], T: [0, 1] };
 function laserBox(p, at, accent) {
   const [x, y, f, side] = at, d = SIDE[side], cx = x + d[0] * 13, cy = y + d[1] * 13;
+  if (p.lod) { p.box(17, cy - 9, cy + 10, f - 22, f + 23, { x: cx, col: C.g1 }); return [cx, cy + 2.6, f + 26]; }
   p.box(d[0] ? 6 : 14, cy - (d[0] ? 7 : 13), cy + (d[0] ? 7 : 13), f - 15, f + 13, { x: x + d[0] * 2, col: C.g3 });
   p.loft([[f - 22, 19, cy - 10, cy + 10, 3], [f + 22, 19, cy - 10, cy + 10, 3]], { x: cx, col: C.g1, end: 1.5 });
   p.lathe([[f + 21, 5.2], [f + 26, 5.2], [f + 26, 3.4, C.red], [f + 24, 3.4, C.red], [f + 24, 0]], { x: cx, y: cy + 2.6, seg: 10, col: C.g3 });
@@ -843,13 +874,90 @@ function laserBox(p, at, accent) {
 }
 function torch(p, at, accent) {
   const [x, y, f, side] = at, d = SIDE[side], cx = x + d[0] * 15, cy = y + d[1] * 15;
+  if (p.lod) { p.lathe([[f - 38, 9], [f + 42, 13.6, C.yellow], [f + 42, 0]], { x: cx, y: cy, lodSeg: 5, col: C.g1 }); return [cx, cy, f + 42]; }
   p.box(d[0] ? 8 : 14, cy - (d[0] ? 7 : 14), cy + (d[0] ? 7 : 14), f - 12, f + 12, { x: x + d[0] * 3, col: C.g3 });
   p.lathe([[f - 38, 0], [f - 38, 8], [f - 35, 10], [f + 20, 10], [f + 28, 13.6], [f + 42, 13.6], [f + 42, 11.4, C.g4], [f + 36, 9, C.yellow], [f + 34, 0]], { x: cx, y: cy, seg: 12, col: C.g1, crease: 0.86 });
   p.detail(() => {
+    // Notched bezel, so that the head reads as a lamp from the side as well.
+    for (let i = 0; i < 6; i++) p.at({ x: cx, y: cy, rz: i * PI / 3 }, () => p.box(4.6, 11.6, 14.6, f + 37, f + 44.4, { col: C.g3 }));
     p.lathe([[f - 8, 9], [f - 8, 11.6], [f + 8, 11.6], [f + 8, 9]], { x: cx, y: cy, seg: 12, loop: true, col: C.g2 });
     p.lathe([[f - 43, 0], [f - 43, 5.5], [f - 37, 5.5], [f - 37, 0]], { x: cx, y: cy, seg: 8, col: accent });
   });
   return [cx, cy, f + 42];
+}
+
+/** Side-venting brake: a slim collar and three swept chevrons between two rails, open to both sides. */
+function brake(p, tip) {
+  const { y, f, r, back = 14, rb } = tip, w = r * 1.42, h = r * 0.84, a = f - Math.min(back, 40), b = f + 50, s0 = Math.max(a + 8, f - 14);
+  if (p.lod) {
+    p.lathe([[a, r * 0.6], [b, r * 0.5, C.ink], [b, 0]], { y, lodSeg: 5, col: C.g2 });
+    for (const c of [s0 + 6, b - 8]) p.box(w * 1.9, y - h, y + h, c - 9, c + 4, { col: C.g1 });
+    return [0, y, b];
+  }
+  p.lathe([[a, r * 0.5], [a + 3, r * 0.68], [s0 + 6, r * 0.68], [s0 + 6, 0]], { y, seg: 12, lodSeg: 6, col: C.g2 });
+  p.lathe([[s0, r * 0.46], [b - 1, r * 0.46], [b, r * 0.42], [b, rb, C.ink], [b - 18, rb, C.ink], [b - 18, 0]], { y, seg: 12, lodSeg: 5, col: C.g3 });
+  const n = 3, st = (b - s0 - 12) / (n - 1);
+  for (let i = 0; i < n; i++) {
+    const c = s0 + 6 + i * st, k = i === n - 1 ? 1 : 0.92;       // chevrons: the wings point back at the shooter
+    p.slab([[0, c + 6], [w * k, c - 6, 2], [w * k, c - 11, 2], [0, c], [-w * k, c - 11, 2], [-w * k, c - 6, 2]], y - h, y + h, { col: i === n - 1 ? C.g1 : C.g2, bev: 1 });
+  }
+  for (const q of [-1, 1]) p.box(r * 0.62, y + q * h - 2.4, y + q * h + 2.4, s0, b - 4, { col: C.g1, bev: 1 });
+  p.detail(() => p.box(r * 0.3, y + h + 2, y + h + 4.4, s0 + 4, b - 14, { col: p.ctx.accent }));
+  return [0, y, b];
+}
+/** Compensator: a round body with a flat keel on top, three slanted ports in it and a crown of prongs. */
+function comp(p, tip) {
+  const { y, f, r, back = 14, rb } = tip, R = r * 0.76, a = f - Math.min(back, 30), b = f + 40, s0 = Math.max(a + 6, f - 12);
+  if (p.lod) { p.lathe([[a, R * 0.8], [b - 12, R], [b, R * 1.16, C.ink], [b, 0]], { y, lodSeg: 6, col: C.g2 }); p.box(r * 0.78, y + R * 0.5, y + R * 1.42, s0, b - 13, { col: C.g1 }); return [0, y, b]; }
+  p.lathe( [[a, R * 0.66], [a + 4, R * 0.86], [s0, R], [b - 16, R], [b - 13, R * 0.86], [b - 10, R * 0.86], [b - 7, R * 1.1], [b, R * 1.18], [b, rb + 3, C.ink], [b - 12, rb, C.ink], [b - 12, 0]], { y, seg: 14, lodSeg: 6, col: C.g2, crease: 0.82 });
+  p.loft([[s0 - 2, r * 0.5, y + R * 0.5, y + R * 0.95, 2], [s0 + 6, r * 0.78, y + R * 0.5, y + R * 1.42, 2.5], [b - 13, r * 0.78, y + R * 0.5, y + R * 1.42, 2.5]], { col: C.g1 });
+  p.detail(() => {
+    for (let i = 0; i < 3; i++) { const c = s0 + 11 + i * (b - s0 - 30) / 2; p.box(r * 0.52, y + R * 1.3, y + R * 1.42 + 0.7, c - 2.6, c + 2.6, { col: C.ink }); for (const q of [-1, 1]) p.box(0.9, y + R * 0.95, y + R * 1.3, c - 2.6, c + 2.6, { x: q * r * 0.39, col: C.ink }); }
+    for (let i = 0; i < 4; i++) p.at({ y, rz: i * PI / 2 + PI / 4 }, () => p.box(r * 0.3, R * 0.6, R * 1.24, b - 9, b + 0.6, { col: C.ink }));
+    p.lathe([[s0 + 1, R - 1], [s0 + 1, R + 0.9], [s0 + 4.5, R + 0.9], [s0 + 4.5, R - 1]], { y, seg: 14, loop: true, col: p.ctx.accent });
+  });
+  return [0, y, b];
+}
+/** Grips under the handguard. at = [underside y, f]. Returns the anchor the support hand uses. */
+function foreGrip(p, kind, at, accent) {
+  const [y, f] = at, t = y - 7;
+  if (p.lod) {                                       // from afar: the silhouette in one solid
+    if (kind === 'angled') p.prism([[f + 50, y], [f + 16, t - 13], [f - 24, t - 40], [f - 40, t - 37], [f - 34, y]], 25, { col: C.g1 });
+    else if (kind === 'vertical') p.loft([[f - 14, 25, t - 76, y + 2], [f + 17, 25, t - 76, y + 2]], { col: C.g1 });
+    else p.at({ y, f, rx: -PI / 2 }, () => p.lathe([[-2, 15], [17, 11], [51, 18.5], [51, 0]], { lodSeg: 5, col: C.g1 }));
+    return { at: [0, kind === 'vertical' ? t - 36 : kind === 'stubby' ? t - 18 : t - 17, kind === 'vertical' ? f + 2 : kind === 'stubby' ? f : f + 6], support: kind === 'vertical' ? 'foregrip' : kind };
+  }
+  p.box(19, y - 4, y + 5, f - 21, f + 21, { col: C.g1, bev: 1 });
+  if (kind === 'vertical') {                         // waisted post, a little forward, with a coloured heel cap
+    p.box(23, t - 3, y - 2, f - 17, f + 17, { col: C.g2, bev: 2 });
+    p.prism([[f - 13, t], [f + 14, t], [f + 13, t - 12, 6], [f + 16, t - 40, 24], [f + 21, t - 70, 4], [f - 7, t - 74, 4], [f - 9, t - 40, 24], [f - 14, t - 12, 6]], 25, { col: C.g1, bev: 6.5 });
+    p.detail(() => { for (let i = 0; i < 4; i++) { const q = t - 18 - i * 11, d = i * 1.6; p.prism([[f - 6 + d, q], [f + 11 + d, q + 1], [f + 11 + d, q - 3], [f - 6 + d, q - 4]], 26.2, { col: C.ink }); } });
+    p.prism([[f - 8, t - 70, 3], [f + 22, t - 66, 3], [f + 23, t - 75, 4], [f - 8, t - 80, 4]], 28, { col: accent, bev: 3 });
+    return { at: [0, t - 36, f + 2], support: 'foregrip' };
+  }
+  if (kind === 'stubby') {                           // short bell: narrow neck, wide foot
+    p.at({ y: t, f, rx: -PI / 2 }, () => p.lathe(p.lod ? [[-2, 15], [10, 11], [38, 18], [44, 0]] : [[-3, 16.5], [2, 16.5], [5, 12.4], [16, 11.6], [27, 14], [33, 18.4], [38, 19], [43, 15.5], [44, 0]], { seg: 14, lodSeg: 6, col: C.g1, crease: 0.7 }));
+    p.detail(() => { p.at({ y: t, f, rx: -PI / 2 }, () => { p.lathe([[33.4, 18], [33.4, 19.9], [37.6, 19.9], [37.6, 18]], { seg: 14, loop: true, col: accent }); for (const q of [10, 15, 20]) p.lathe([[q, 11], [q, 13.2 + (q - 10) * 0.08], [q + 2, 13.4 + (q - 10) * 0.08], [q + 2, 11]], { seg: 14, loop: true, col: C.ink }); }); });
+    return { at: [0, t - 18, f], support: 'stubby' };
+  }
+  // Angled: an open sail, thin in front and deep behind, whose slope pushes into the palm.
+  p.prism([[f + 52, y - 1, 4], [f + 50, t - 4, 5], [f + 16, t - 13, 30], [f - 24, t - 40, 9], [f - 40, t - 37, 6], [f - 36, t - 8, 10], [f - 34, y - 1, 3]], 25, {
+    col: C.g1, bev: 5, holes: [[[f + 8, t - 2, 4], [f - 20, t - 23, 5], [f - 27, t - 21, 4], [f - 25, t - 2, 4]]],
+  });
+  p.prism([[f + 42, t - 5.5], [f + 15, t - 12.8, 28], [f - 20, t - 37], [f - 22, t - 34], [f + 14, t - 9, 28], [f + 41, t - 2]], 20, { col: accent });
+  return { at: [0, t - 17, f + 6], support: 'angled' };
+}
+/** The magazine of a weapon with other proportions. Curvature per millimetre stays that of the original. */
+function magSpec(m, kind) {
+  const o = m.magSpec, pistol = m.def.cls === 'pistol', L = o.len, c = o.curve || 0;
+  if (kind === 'ext') {
+    // Magazines that are long already grow sideways instead: four columns under a two-column neck.
+    if (L > 240) return { ...o, kind, len: L * 1.05, curve: c * 1.05, step: L * 0.42, fat: 23, addCol: m.accent, baseCol: C.g1, gripAt: L * 0.6 };
+    const add = pistol ? (L > 140 ? 50 : 42) : Math.min(92, Math.max(38, L * 0.42)), len = L + add;
+    return { ...o, kind, len, curve: c * len / L, step: pistol ? L - 1 : L * 0.86, fat: pistol ? 4 : 3, addCol: m.accent, baseCol: C.g1, travel: (o.travel || 90) + (pistol ? add : add * 0.35), gripAt: pistol ? L + add * 0.6 : o.gripAt ? o.gripAt + add * 0.6 : len * 0.66 };
+  }
+  const len = pistol ? L : L * (L > 120 ? 0.84 : 0.92);
+  return { ...o, kind, len, curve: c * len / L, loop: true, ribs: Math.max(0, (o.ribs === undefined ? 4 : o.ribs) - 1), col: C.g3, ribCol: C.g2, baseCol: C.g1, base: Math.max(6, (o.base || 9) - 2), gripAt: pistol ? o.gripAt : Math.min(o.gripAt || 1e3, len * 0.8) };
 }
 function silencer(p, tip) {
   const { y, f, r, len, back = 14 } = tip, a = f - back, b = f + len;
@@ -1028,9 +1136,9 @@ BUILD.jaskolka = (M) => {                          // slim and swept, forked tai
   M.trigger(64, 16);
   M.magazine({ f: 109, y: 24, rake: 0.09, curve: 0.2, len: 186, depth: 35, w: 21, ribs: 5, travel: 96, round: 'p9', wellY: -1 });
   M.foreWidth = 34;
-  M.anchor('gripL', 0, 29, 228); M.anchor('boltRelease', -19, 31, 75); M.anchor('stock', 0, 10, -244);
+  M.anchor('gripL', 0, 29, 226); M.anchor('boltRelease', -19, 31, 75); M.anchor('stock', 0, 10, -244);
   M.tip = { y: B, f: 365, r: 17, len: 140, rb: 5, back: 34 };
-  M.mount = { parent: 'root', y: 75, f: 60, scopeF: -40, laser: [-15.4, 49, 258, 'L'], light: [15.4, 49, 252, 'R'],
+  M.mount = { parent: 'root', y: 75, f: 60, scopeF: -40, laser: [-14, 49, 292, 'L'], light: [14, 49, 298, 'R'],
     irons: (p) => { rearSight(p, 'ring', -26, 75, 95); frontSight(p, 'wings', 284, 59, 95); return [0, 95, -26]; } };
 };
 
@@ -1039,8 +1147,9 @@ BUILD.wrobel = (M) => {                            // round little body, perfora
   const b = M.part('body');
   b.receiver([[-48, 14, 12], [-52, 62, 18], [-26, 80, 16], [146, 80, 12], [190, 68, 14], [190, 36, 12], [172, 15, 12], [120, 12, 6], [60, 13, 6], [0, 8, 10]], 40, port, { col: A, bev: 9 });
   b.loft([[-34, 26, 74, 86, [6, 0]], [150, 26, 74, 86, [6, 0]]], { col: C.g1 });
-  b.prism([[146, 18], [188, 18], [193, -12, 12], [186, -56, 8], [161, -57, 8], [160, -18, 14], [150, 4, 8]], 27, { col: C.g1, bev: 6.5 });
-  b.detail(() => { for (let i = 0; i < 3; i++) b.prism([[167, -18 - i * 11], [182, -18 - i * 11], [182, -22 - i * 11], [167, -22 - i * 11]], 28, { col: C.ink }); });
+  const fg = M.part('foregrip');
+  fg.prism([[146, 18], [188, 18], [193, -12, 12], [186, -56, 8], [161, -57, 8], [160, -18, 14], [150, 4, 8]], 27, { col: C.g1, bev: 6.5 });
+  fg.detail(() => { for (let i = 0; i < 3; i++) fg.prism([[167, -18 - i * 11], [182, -18 - i * 11], [182, -22 - i * 11], [167, -22 - i * 11]], 28, { col: C.ink }); });
   b.prism([[80, 16], [124, 16], [130, -9, 4], [84, -13, 4]], 28, { col: C.g1, bev: 3 });
   b.pipe(B, 186, 286, 16.5, 11, { seg: 14, col: C.g2, inner: C.ink, lip: 1.5 });
   b.detail(() => { for (let i = 0; i < 4; i++) for (const q of [-1.57, 0, 1.57]) b.at({ y: B, rz: q + (i % 2) * 0.35, f: 206 + i * 20 }, () => b.rod([0, 15, 0], [0, 17, 0], 5, { col: C.ink, seg: 8 })); });
@@ -1059,6 +1168,7 @@ BUILD.wrobel = (M) => {                            // round little body, perfora
   M.trigger(66, 12);
   M.magazine({ f: 101, y: 22, rake: 0.19, len: 208, depth: 30, w: 19, ribs: 6, base: 8, travel: 104, round: 'pdw', wellY: -12, col: C.g3, baseCol: A });
   M.foreWidth = 27; M.support = 'foregrip';
+  M.gripAt = [15, 158];
   M.anchor('gripL', 0, -20, 174); M.anchor('boltRelease', -22, 27, 77); M.anchor('stock', 0, 14, -180);
   M.tip = { y: B, f: 320, r: 17.5, len: 125, rb: 4, back: 30 };
   M.mount = { parent: 'root', y: 93, f: 62, laser: [-19.5, 52, 168, 'L'], light: [19.5, 48, 160, 'R'],
@@ -1091,9 +1201,9 @@ BUILD.kawka = (M) => {                             // welded tube receiver, dril
   M.trigger(68, 12, { w: 9 });
   M.magazine({ f: 128, y: 18, rake: 0, len: 196, depth: 46, w: 28, ribs: 0, spine: true, base: 10, travel: 100, round: 'p45', wellY: -26, col: C.g3 });
   M.foreWidth = 40;
-  M.anchor('gripL', 0, 30, 262); M.anchor('eject', 18, 66, 78); M.anchor('boltRelease', -21, 0, 100); M.anchor('stock', 0, 6, -261);
+  M.anchor('gripL', 0, 30, 252); M.anchor('eject', 18, 66, 78); M.anchor('boltRelease', -21, 0, 100); M.anchor('stock', 0, 6, -261);
   M.tip = { y: B, f: 400, r: 21, len: 150, rb: 6.4, back: 22 };
-  M.mount = { parent: 'root', y: 79, f: 66, laser: [-19, 50, 296, 'L'], light: [19, 50, 286, 'R'],
+  M.mount = { parent: 'root', y: 79, f: 66, laser: [-19, 50, 318, 'L'], light: [19, 50, 324, 'R'],
     irons: (p) => { rearSight(p, 'peep', -40, 71, 92); frontSight(p, 'wings', 314, 69, 92); return [0, 92, -40]; } };
 };
 
@@ -1125,9 +1235,9 @@ BUILD.sokol = (M) => {                             // modern carbine: hex-vented
   M.trigger(64, 16);
   M.magazine({ f: 112, y: 26, rake: 0.1, curve: 0.36, len: 196, depth: 62, w: 24, ribs: 5, spine: true, travel: 92, round: 'r5', wellY: -2 });
   M.foreWidth = 45;
-  M.anchor('gripL', 0, 28, 280); M.anchor('boltRelease', -20, 33, 65); M.anchor('stock', 0, 12, -275);
+  M.anchor('gripL', 0, 28, 296); M.anchor('boltRelease', -20, 33, 65); M.anchor('stock', 0, 12, -275);
   M.tip = { y: B, f: 545, r: 19, len: 145, rb: 4, back: 46 };
-  M.mount = { parent: 'root', y: 87, f: 66, scopeF: -42, laser: [-22, 55, 350, 'L'], light: [22, 55, 340, 'R'],
+  M.mount = { parent: 'root', y: 87, f: 66, scopeF: -42, laser: [-22, 55, 378, 'L'], light: [22, 55, 374, 'R'],
     irons: (p) => { rearSight(p, 'ring', -30, 87, 110); frontSight(p, 'wings', 372, 87, 110); return [0, 110, -30]; } };
 };
 
@@ -1141,8 +1251,9 @@ BUILD.jastrzab = (M) => {                          // 7.62: stepped receiver, ho
   b.barrel(B, 200, 590, 9, 4.2, { col: C.g3 });
   b.lathe([[430, 14], [440, 14], [443, 10.5], [448, 10.5], [450, 13], [456, 13], [458, 10.5], [463, 10.5], [465, 12], [471, 12], [473, 9]], { y: B, seg: 12, lodSeg: 4, col: C.g1 });
   // Muzzle brake: three swept fins on a sleeve.
-  b.barrel(B, 532, 590, 10.6, 5, { col: C.g1 });
-  for (let i = 0; i < 3; i++) b.prism([[540 + i * 16, B - 17, 3], [547 + i * 16, B - 17, 3], [555 + i * 16, B + 17, 3], [548 + i * 16, B + 17, 3]], 25, { col: C.g2, bev: 2 });
+  const dv = M.part('device');
+  dv.barrel(B, 532, 590, 10.6, 5, { col: C.g1 });
+  for (let i = 0; i < 3; i++) dv.prism([[540 + i * 16, B - 17, 3], [547 + i * 16, B - 17, 3], [555 + i * 16, B + 17, 3], [548 + i * 16, B + 17, 3]], 25, { col: C.g2, bev: 2 });
   b.grip({ rake: 0.4, len: 98, depth: 42, w: 31, col: C.g1 });
   b.guard(46, 86, 16, -18);
   b.prism([
@@ -1158,9 +1269,9 @@ BUILD.jastrzab = (M) => {                          // 7.62: stepped receiver, ho
   M.trigger(64, 14);
   M.magazine({ f: 126, y: 28, rake: 0.06, curve: 0.66, len: 222, depth: 60, w: 27, ribs: 5, ribW: 11, ribFrom: 0.3, base: 10, rock: true, travel: 86, round: 'r7s', wellY: 16, col: C.g2, ribCol: C.g3, baseCol: A });
   M.foreWidth = 46;
-  M.anchor('gripL', 0, 22, 300); M.anchor('boltRelease', 0, 0, 83); M.anchor('stock', 0, -4, -290);
+  M.anchor('gripL', 0, 23, 312); M.anchor('boltRelease', 0, 0, 83); M.anchor('stock', 0, -4, -290);
   M.tip = { y: B, f: 590, r: 20, len: 145, rb: 5, back: 60 };
-  M.mount = { parent: 'root', y: 84, f: 62, scopeF: -52, laser: [-22.5, 50, 384, 'L'], light: [22.5, 50, 372, 'R'],
+  M.mount = { parent: 'root', y: 84, f: 62, scopeF: -52, laser: [-22.5, 50, 396, 'L'], light: [22.5, 50, 390, 'R'],
     irons: (p) => { rearSight(p, 'peep', -8, 84, 102); frontSight(p, 'hood', 374, 84, 102); return [0, 102, -8]; } };
 };
 
@@ -1193,9 +1304,9 @@ BUILD.orlik = (M) => {                             // bullpup: wedge shell, maga
   M.trigger(66, 13);
   M.magazine({ f: -138, y: 28, rake: 0.08, curve: 0.34, len: 190, depth: 62, w: 24, ribs: 5, travel: 92, round: 'r5', wellY: -2, col: C.g3 });
   M.foreWidth = 42;
-  M.anchor('gripL', 0, 8, 182); M.anchor('boltRelease', 0, -2, -204); M.anchor('stock', 0, 16, -330);
+  M.anchor('gripL', 0, 8, 184); M.anchor('boltRelease', 0, -2, -204); M.anchor('stock', 0, 16, -330);
   M.tip = { y: B, f: 370, r: 19, len: 145, rb: 4, back: 45 };
-  M.mount = { parent: 'root', y: 107, f: 58, scopeF: -48, laser: [-20, 62, 232, 'L'], light: [20, 62, 226, 'R'],
+  M.mount = { parent: 'root', y: 107, f: 58, scopeF: -48, laser: [-20, 62, 250, 'L'], light: [20, 62, 250, 'R'],
     irons: (p) => { rearSight(p, 'peep', -54, 107, 124); frontSight(p, 'hood', 170, 107, 124); return [0, 124, -54]; } };
 };
 
@@ -1228,9 +1339,9 @@ BUILD.myszolow = (M) => {                          // full-power battle rifle: s
   M.trigger(68, 17, { w: 8 });
   M.magazine({ f: 135, y: 26, rake: 0.04, curve: 0.1, len: 152, depth: 74, w: 28, ribs: 3, base: 10, travel: 94, round: 'r7', wellY: -2, spine: true });
   M.foreWidth = 48;
-  M.anchor('gripL', 0, 28, 312); M.anchor('boltRelease', -23, 35, 81); M.anchor('stock', 0, -4, -320);
+  M.anchor('gripL', 0, 28, 336); M.anchor('boltRelease', -23, 35, 81); M.anchor('stock', 0, -4, -320);
   M.tip = { y: B, f: 660, r: 21.5, len: 150, rb: 5.4, back: 62 };
-  M.mount = { parent: 'root', y: 89, f: 64, scopeF: -54, scopeLen: 240, laser: [-23, 55, 404, 'L'], light: [23, 55, 394, 'R'],
+  M.mount = { parent: 'root', y: 89, f: 64, scopeF: -54, scopeLen: 240, laser: [-23, 55, 418, 'L'], light: [23, 55, 414, 'R'],
     irons: (p) => { rearSight(p, 'ring', -40, 89, 111); frontSight(p, 'wings', 465, 83, 111); return [0, 111, -40]; } };
 };
 
@@ -1303,9 +1414,9 @@ BUILD.bocian = (M) => {                            // magazine-fed shotgun: thum
   M.trigger(70, 12, { w: 9 });
   M.magazine({ f: 142, y: 22, rake: 0.03, curve: 0.26, len: 176, depth: 80, w: 36, ribs: 4, ribW: 9, base: 9, rock: true, travel: 96, round: 'shell', wellY: 8, col: C.g2 });
   M.gripRake = 0.3; M.gripWidth = 36; M.foreWidth = 47;
-  M.anchor('gripR', 0, -44, 12); M.anchor('gripL', 0, 16, 312); M.anchor('boltRelease', 0, 2, 94); M.anchor('stock', 0, -4, -320);
+  M.anchor('gripR', 0, -44, 12); M.anchor('gripL', 0, 16, 314); M.anchor('boltRelease', 0, 2, 94); M.anchor('stock', 0, -4, -320);
   M.tip = { y: B, f: 600, r: 21, len: 0, rb: 10 };
-  M.mount = { parent: 'root', y: 81, f: 70, laser: [-22.5, 48, 366, 'L'], light: [22.5, 48, 356, 'R'],
+  M.mount = { parent: 'root', y: 81, f: 70, laser: [-22.5, 48, 382, 'L'], light: [22.5, 48, 382, 'R'],
     irons: (p) => { rearSight(p, 'ring', -22, 81, 103); frontSight(p, 'wings', 500, 60, 103); return [0, 103, -22]; } };
 };
 
@@ -1378,7 +1489,7 @@ BUILD.krogulec = (M) => {                          // long and light: slim handg
   M.trigger(68, 18);
   M.magazine({ f: 138, y: 26, rake: 0.02, len: 104, depth: 72, w: 27, ribs: 2, base: 9, travel: 92, round: 'r7', wellY: 0, col: C.g3, baseCol: A, gripAt: 88 });
   M.foreWidth = 41;
-  M.anchor('gripL', 0, 33, 312); M.anchor('boltRelease', -21, 34, 85); M.anchor('stock', 0, -4, -328);
+  M.anchor('gripL', 0, 34, 346); M.anchor('boltRelease', -21, 34, 85); M.anchor('stock', 0, -4, -328);
   M.tip = { y: B, f: 750, r: 21, len: 150, rb: 5.4, back: 62 };
   M.mount = { parent: 'root', y: 89, f: 70, scopeF: -48, scopeLen: 275, scopeObj: 23, laser: [-19.5, 56, 456, 'L'], light: [19.5, 56, 448, 'R'],
     irons: (p) => { rearSight(p, 'ring', -40, 89, 111); frontSight(p, 'hood', 455, 89, 111); return [0, 111, -40]; } };
@@ -1428,7 +1539,7 @@ BUILD.orzel = (M) => {                             // bolt action: heavy fluted 
   M.gripRake = 0.3; M.gripWidth = 37; M.foreWidth = 46;
   M.anchor('gripR', 0, -44, 14); M.anchor('gripL', 0, 6, 262); M.anchor('eject', 20, 60, 82); M.anchor('bolt', 58, B - 35, -3); M.anchor('boltRelease', -16, 60, -60); M.anchor('stock', 0, -14, -357);
   M.tip = { y: B, f: 820, r: 24, len: 165, rb: 6.6, back: 70 };
-  M.mount = { parent: 'root', y: 82, f: 60, scopeF: -92, scopeLen: 320, scopeObj: 28, laser: [-23, 24, 304, 'L'], light: [23, 24, 292, 'R'],
+  M.mount = { parent: 'root', y: 82, f: 60, scopeF: -92, scopeLen: 320, scopeObj: 28, laser: [-23, 24, 326, 'L'], light: [23, 24, 322, 'R'],
     irons: (p) => { rearSight(p, 'ring', -66, 82, 103); frontSight(p, 'hood', 712, 64, 103); return [0, 103, -66]; } };
 };
 
@@ -1498,7 +1609,7 @@ BUILD.zuraw = (M) => {                             // belt fed: long top cover, 
   M.anchor('gripL', 0, 20, 318); M.anchor('eject', 24, 33, 132); M.anchor('boltRelease', 0, 92, -63); M.anchor('coverGrip', 0, 88, -60);
   M.anchor('magWell', -37, 12, 126); M.anchor('magGrip', -37, -58, 126); M.anchor('stock', 0, -4, -310); M.anchor('port', -22, 84, 124);
   M.tip = { y: B, f: 720, r: 20.5, len: 150, rb: 5, back: 58 };
-  M.mount = { parent: 'cover', y: 104, f: 40, laser: [-24.5, 44, 392, 'L'], light: [24.5, 44, 380, 'R'],
+  M.mount = { parent: 'cover', y: 104, f: 40, laser: [-24.5, 44, 392, 'L'], light: [24.5, 44, 392, 'R'],
     irons: (p) => { rearSight(p, 'peep', -20, 104, 121); return [0, 121, -20]; },
     fixed: (p) => frontSight(p, 'wings', 498, 65, 121) };
 };
@@ -1534,9 +1645,9 @@ BUILD.bielik = (M) => {                            // magazine-fed gun: finned b
   M.trigger(66, 14, { w: 8 });
   M.magazine({ f: 130, y: 24, rake: 0.04, curve: 0.52, len: 286, depth: 62, w: 29, ribs: 6, ribW: 13, ribFrom: 0.24, base: 11, rock: true, travel: 88, round: 'r7s', wellY: 15, col: C.g2, ribCol: C.g3, baseCol: A, gripAt: 150 });
   M.foreWidth = 56;
-  M.anchor('gripL', 0, 11, 306); M.anchor('boltRelease', 0, -1, 85); M.anchor('stock', 0, -10, -320);
+  M.anchor('gripL', 0, 11, 318); M.anchor('boltRelease', 0, -1, 85); M.anchor('stock', 0, -10, -320);
   M.tip = { y: B, f: 720, r: 21.5, len: 150, rb: 5.6, back: 62 };
-  M.mount = { parent: 'root', y: 80, f: 64, laser: [-27.5, 46, 384, 'L'], light: [27.5, 46, 372, 'R'],
+  M.mount = { parent: 'root', y: 80, f: 64, laser: [-27.5, 46, 400, 'L'], light: [27.5, 46, 396, 'R'],
     irons: (p) => { rearSight(p, 'ring', -16, 80, 102); frontSight(p, 'wings', 623, 63, 102); return [0, 102, -16]; } };
 };
 
@@ -1671,14 +1782,17 @@ function raw(id, lod) {
   }
   return m;
 }
+const choices = {};
 /** Which options are really possible for this weapon. */
 function normalise(id, o) {
   const def = WEAPONS[id];
-  if (!def) return { sight: 'none', suppressor: false, laser: false, light: false };
-  const want = (o && o.sight) || def.sights[0];
+  if (!def) return { sight: 'none', suppressor: false, muzzle: 'none', grip: 'none', mag: 'std', laser: false, light: false };
+  const want = (o && o.sight) || def.sights[0], c = choices[id] || (choices[id] = modChoices(id));
+  const wantM = o && o.muzzle !== undefined ? o.muzzle : o && o.suppressor ? 'suppressor' : 'none', muzzle = c.muzzle.includes(wantM) ? wantM : 'none';
   return {
+    muzzle, grip: o && c.grip.includes(o.grip) ? o.grip : 'none', mag: o && c.mag.includes(o.mag) ? o.mag : 'std',
     sight: def.sights.includes(want) ? want : def.sights.includes('iron') ? 'iron' : def.sights[0],
-    suppressor: !!(o && o.suppressor && def.suppressible), laser: !!(o && o.laser), light: !!(o && o.light),
+    suppressor: muzzle === 'suppressor', laser: !!(o && o.laser), light: !!(o && o.light),
   };
 }
 
@@ -1698,6 +1812,52 @@ function variant(id, what, make) {
   let v = variantCache.get(key);
   if (!v) { v = make(); variantCache.set(key, v); }
   return v;
+}
+
+/** Every fixed add-on of a set: [part name, cache key, maker]. Makers return the anchor [x, y, f], grips { at, support }. */
+function addOns(m, at) {
+  const mt = m.mount, list = [];
+  if (!mt) return list;
+  if (at.muzzle === 'suppressor') list.push(['suppressor', 'suppressor', (p) => silencer(p, m.tip)]);
+  else if (at.muzzle !== 'none') list.push(['muzzle', at.muzzle, at.muzzle === 'brake' ? (p) => brake(p, m.tip) : (p) => comp(p, m.tip)]);
+  if (at.grip !== 'none') list.push(['grip', 'grip:' + at.grip, (p) => { const g = m.anchors.gripL; return foreGrip(p, at.grip, m.gripAt || [g.y / MM, -g.z / MM - 8], m.accent); }]);
+  if (at.laser) list.push(['laser', 'laser', (p) => laserBox(p, mt.laser, m.accent)]);
+  if (at.light) list.push(['light', 'light', (p) => torch(p, mt.light, m.accent)]);
+  return list;
+}
+const V3mm = (a) => new THREE.Vector3(a[0] * MM, a[1] * MM, -a[2] * MM);
+function addOn(id, m, lod, e) {
+  return variant(id, e[1] + (lod ? '#' : ''), () => {
+    const p = new Part(m, e[0], [0, 0, 0], 'root', { type: 'fixed' }), a = e[2](p);
+    return { part: p, geometry: lod ? null : toGeometry(p), anchor: V3mm(Array.isArray(a) ? a : a.at), support: a.support || null, triangles: p.tris };
+  });
+}
+/** Factory parts that a fitted one replaces. */
+const replaced = (name, at) => (name === 'device' && at.muzzle !== 'none') || (name === 'foregrip' && at.grip !== 'none');
+/** Magazine of another size: its own parts, same pivot, same rails. */
+function magParts(id, kind, lod) {
+  return variant(id, 'mag:' + kind + (lod ? '#' : ''), () => {
+    const m = raw(id, lod), v = Object.create(m);
+    v.parts = []; v.byName = {}; v.anchors = {}; v._id = m._id + 60;
+    v.magazine(magSpec(m, kind));
+    const e = { grip: v.anchors.magGrip, mag: v.byName.mag, magRounds: v.byName.magRounds || null, geo: null };
+    if (!lod) { e.geo = { mag: toGeometry(e.mag) }; if (e.magRounds) e.geo.magRounds = toGeometry(e.magRounds); }
+    return e;
+  });
+}
+/** Where the hands, the muzzle and the lamps of a modified weapon are (weapon space, metres). Cached: never write to it. */
+export function weaponHold(id, attachments) {
+  const at = normalise(id, attachments);
+  return variant(id, 'hold:' + at.muzzle + '|' + at.grip + '|' + at.mag, () => {
+    const model = getWeaponModel(id), m = raw(id, false), A = model.anchors;
+    const h = { gripR: A.gripR, gripL: A.gripL, support: model.dims.support, muzzle: A.muzzle, magGrip: A.magGrip || null, laser: null, light: null };
+    for (const e of addOns(m, { ...at, laser: true, light: true })) {
+      const v = addOn(id, m, false, e);
+      if (e[0] === 'grip') { h.gripL = v.anchor; h.support = v.support; } else h[e[0] === 'suppressor' ? 'muzzle' : e[0]] = v.anchor;
+    }
+    if (at.mag !== 'std') h.magGrip = magParts(id, at.mag, false).grip;
+    return h;
+  });
 }
 
 const modelCache = new Map();
@@ -1857,18 +2017,22 @@ export function buildWeapon(id, attachments, material) {
   const parts = {}, anchors = {};
   for (const k in model.anchors) anchors[k] = model.anchors[k].clone();
   const dims = { ...model.dims };
+  const mv = at.mag !== 'std' && model.parts.mag ? magParts(id, at.mag, false) : null;
+  if (mv) anchors.magGrip.copy(mv.grip);
   for (const k in model.parts) {
+    if (replaced(k, at)) continue;
     const p = model.parts[k];
-    let g = p.geometry;
+    let g = p.geometry, data = p.data;
+    if (mv && mv.geo[k]) { g = mv.geo[k]; data = mv[k].data; }
     if (k === 'belt') {                             // own draw range, shared buffers
       const o = new THREE.BufferGeometry();
       for (const a in g.attributes) o.setAttribute(a, g.attributes[a]);
       o.setIndex(g.index); o.boundingBox = g.boundingBox; o.boundingSphere = g.boundingSphere;
       g = o;
     }
-    parts[k] = makeMesh(k, g, main, p.position, p.data);
+    parts[k] = makeMesh(k, g, main, p.position, data);
   }
-  for (const k in model.parts) (parts[model.parts[k].parent] || root).add(parts[k]);
+  for (const k in parts) (parts[model.parts[k].parent] || root).add(parts[k]);
   if (m.mount) {
     const s = variant(id, 'sight:' + at.sight, () => finishSight(m, at.sight));
     const host = parts[s.parent] || root;
@@ -1881,20 +2045,14 @@ export function buildWeapon(id, attachments, material) {
     }
     anchors.sight.copy(s.anchor);
     dims.eyeRelief = s.relief;
-    const add = (name, make, data) => {
-      const v = variant(id, name, () => {
-        const p = new Part(m, name, [0, 0, 0], 'root', data), a = make(p);
-        return { geometry: toGeometry(p), anchor: new THREE.Vector3(a[0] * MM, a[1] * MM, -a[2] * MM), triangles: p.tris };
-      });
-      // Add-ons clamped to a moving barrel assembly must move with it.
-      const on = parts.barrels || null;
+    // Add-ons clamped to a moving barrel assembly must move with it.
+    const on = parts.barrels || null;
+    for (const e of addOns(m, at)) {
+      const v = addOn(id, m, false, e), name = e[0];
       parts[name] = makeMesh(name, v.geometry, main, on ? on.position.clone().negate() : new THREE.Vector3(), { type: 'fixed' });
       (on || root).add(parts[name]);
-      return v.anchor;
-    };
-    if (at.suppressor) anchors.muzzle.copy(add('suppressor', (p) => silencer(p, m.tip)));
-    if (at.laser) anchors.laser = add('laser', (p) => laserBox(p, m.mount.laser, m.accent)).clone();
-    if (at.light) anchors.light = add('light', (p) => torch(p, m.mount.light, m.accent)).clone();
+      if (name === 'grip') { anchors.gripL.copy(v.anchor); dims.support = v.support; } else anchors[name === 'suppressor' ? 'muzzle' : name] = v.anchor.clone();
+    }
   }
   return { id, root, parts, anchors, dims, attachments: at };
 }
@@ -1927,19 +2085,22 @@ const farCache = new Map();
 /** One merged low-poly geometry in weapon space for characters, drops and pickups. */
 export function thirdPersonGeometry(id, attachments) {
   const at = normalise(id, attachments);
-  const key = id + '|' + at.sight + '|' + at.suppressor;
+  const key = id + '|' + at.sight + '|' + at.muzzle + '|' + at.grip + '|' + at.mag + (at.laser ? '|l' : '') + (at.light ? '|t' : '');
   let g = farCache.get(key);
   if (g) return g;
   const m = raw(id, true);
-  const list = m.parts.filter((p) => !p.data.hidden && p.name !== 'trigger');
+  const mv = at.mag !== 'std' && m.byName.mag ? magParts(id, at.mag, true) : null;
+  const list = m.parts.filter((p) => !p.data.hidden && p.name !== 'trigger' && !replaced(p.name, at)).map((p) => (mv && mv[p.name]) || p);
   if (m.mount) {
     if (m.mount.fixed) { const p = new Part(m, 'fixed', [0, 0, 0], 'root', { type: 'fixed' }); m.mount.fixed(p); list.push(p); }
     list.push(makeSight(m, at.sight).part);
-    if (at.suppressor) { const p = new Part(m, 'suppressor', [0, 0, 0], 'root', { type: 'fixed' }); silencer(p, m.tip); list.push(p); }
+    for (const e of addOns(m, at)) list.push(addOn(id, m, true, e).part);
   }
+  const runs = {};
   const out = { p: [], n: [], c: [], a: [], i: [] };
   for (const p of list) {
     const base = out.p.length / 3;
+    runs[p.name] = { start: base, count: p.p.length / 3 };
     for (let i = 0; i < p.p.length; i += 3) out.p.push(p.p[i] + p.ox, p.p[i + 1] + p.oy, p.p[i + 2] + p.oz);
     for (let i = 0; i < p.n.length; i++) out.n.push(p.n[i]);
     for (let i = 0; i < p.c.length; i++) out.c.push(p.c[i]);
@@ -1947,7 +2108,7 @@ export function thirdPersonGeometry(id, attachments) {
     for (let i = 0; i < p.i.length; i++) out.i.push(p.i[i] + base);
   }
   g = toGeometry(out);
-  g.name = 'far:' + key;
+  g.name = 'far:' + key; g.userData.parts = runs;
   farCache.set(key, g);
   return g;
 }

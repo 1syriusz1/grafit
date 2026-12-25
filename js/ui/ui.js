@@ -2,7 +2,7 @@
 // All drawings are generated here as SVG strokes. Text that comes from players is only ever
 // written through text nodes.
 import { DEFAULTS, saveSettings } from '../core/settings.js';
-import { CLASS_NAMES, SIGHT_NAMES, THROWABLES, MELEE } from '../weapons/defs.js';
+import { CLASS_NAMES, SIGHT_NAMES, SIGHT_TEXT, THROWABLES, MELEE, MODS, EXTRAS, defaultMods, modChoices, modsOf, tunedDef } from '../weapons/defs.js';
 import { Rng, clamp, clamp01 } from '../core/math.js';
 import { weaponThumb } from './preview.js';
 
@@ -663,15 +663,74 @@ const short = (code) => keyName(code).replace(/^Lewy |^Prawy /, '');
 const HINTS = [
   { id: 'move', keys: (b) => [b.forward, b.left, b.back, b.right], text: (b) => `Tak się chodzi. ${short(b.sprint)} to bieg, ${short(b.crouch)} to kucanie.` },
   { id: 'lean', keys: (b) => [b.leanL, b.leanR], text: () => 'Wyjrzyj zza rogu. Zza ściany wystają ci tylko głowa i bark.' },
-  { id: 'aim', keys: () => ['Mouse2'], text: () => 'Celujesz. Kula leci tam, gdzie patrzy lufa, więc na środku ekranu nic nie ma.' },
+  { id: 'aim', keys: () => ['Mouse2'], text: () => 'Celujesz. Kulka leci tam, gdzie patrzy lufa, więc na środku ekranu nic nie ma.' },
   { id: 'reload', keys: (b) => [b.reload], text: () => 'Oddaj parę strzałów i przeładuj, zanim magazynek będzie pusty.' },
-  { id: 'check', keys: (b) => [b.check], text: () => 'Zerknij, ile nabojów zostało w magazynku. Potem licznik znika.' },
+  { id: 'check', keys: (b) => [b.check], text: () => 'Zerknij, ile kulek zostało w magazynku. Potem licznik znika.' },
 ];
 
-const SETUP_KEY = 'grafit.setup.v1';
+const SETUP_KEY = 'grafit.setup.v2';
 const FOCUSABLE = 'button:not([disabled]),input:not([disabled]),a[href],[tabindex="0"]';
 const FIRE_MODES = { auto: 'Ogień ciągły', burst: 'Seria', semi: 'Pojedynczy' };
 const FIRE_MARKS = { semi: 1, burst: 3, auto: 6 };
+
+// ============================================================================ workbench
+
+/** What the bars of the armoury show. get: the number the match uses; bar: 0..1, longer is always better; low: less is better. */
+const WEAPON_STATS = [
+  { name: 'Siła trafienia', get: (d) => d.dmg * d.pellets, bar: (v) => Math.sqrt(v / 190), text: (v, d) => (d.pellets > 1 ? `${d.pellets} × ${d.dmg}` : String(d.dmg)) },
+  { name: 'Szybkostrzelność', get: (d) => d.rpm, bar: (v) => v / 1050, text: (v) => v + '/min' },
+  { name: 'Zasięg', get: (d) => d.range[1], bar: (v) => Math.sqrt(v / 220), text: (v) => Math.round(v) + ' m' },
+  { name: 'Podrzut lufy', low: true, get: (d) => d.recoil.pitch * (0.6 + 0.4 * d.recoil.climb / 0.4), bar: (v) => 1.04 - Math.sqrt(v / 10.5), text: (v) => comma(v, 1) + '°' },
+  { name: 'Szarpanie na boki', low: true, get: (d) => d.recoil.yaw, bar: (v) => 1.04 - Math.sqrt(v / 2.6), text: (v) => comma(v, 2) + '°' },
+  { name: 'Składanie się', low: true, get: (d) => d.ads, bar: (v) => 1.1 - v * 1.9, text: (v) => comma(v, 2) + ' s' },
+  { name: 'Rozrzut z biodra', low: true, get: (d) => d.hip, bar: (v) => 1.05 - Math.sqrt(v / 3.2), text: (v) => comma(v, 1) + '°' },
+  { name: 'Magazynek', abs: '', get: (d) => d.mag, bar: (v) => Math.sqrt(v / 150), text: (v) => `${v} ${plural(v, 'kulka', 'kulki', 'kulek')}` },
+  { name: 'Wymiana', low: true, get: (d) => (d.reload.style === 'tube' ? d.reload.start + d.reload.shell * d.mag + d.reload.end : d.reload.tactical), bar: (v) => 1.08 - v / 6.4, text: (v) => comma(v, 1) + ' s' },
+  { name: 'Masa', low: true, abs: ' kg', get: (d) => d.mass, bar: (v) => 1.05 - v / 8.4, text: (v) => comma(v, 1) + ' kg' },
+];
+const signed = (v, unit) => (v > 0 ? '+' : '−') + (unit ? comma(Math.abs(v), 1) : String(Math.abs(Math.round(v)))) + unit;
+const PART_SLOTS = [['sight', 'Celownik'], ['muzzle', 'Wylot lufy'], ['grip', 'Chwyt'], ['mag', 'Magazynek']];
+const PART_SHORT = {
+  iron: 'Muszka', dot: 'Kolimator', holo: 'Holograf', scope: 'Luneta', none: 'Nic', suppressor: 'Tłumik', brake: 'Hamulec', comp: 'Kompensator',
+  vertical: 'Pionowy', angled: 'Skośny', stubby: 'Krótki', std: 'Zwykły', ext: 'Duży', fast: 'Szybki',
+};
+const BARE = { muzzle: 'Goła lufa: krótka, lekka, bez dodatków.', grip: 'Dłoń trzyma samo łoże. Nic nie waży.', mag: 'Taki, z jakim broń wyszła z warsztatu.' };
+const NO_PART = { sight: 'Tylko muszka i szczerbinka.', muzzle: 'Na tę lufę nic nie wejdzie.', grip: 'Nie ma gdzie go przykręcić.', mag: 'Ładowanie bez wymiennego magazynka.' };
+
+/** A small pencil drawing of every part, all on a 60 x 34 sheet. */
+function partArt(k, v) {
+  const p = new Pen(k.length * 37 + String(v).length * 11 + String(v).charCodeAt(0));
+  const ln = (d) => `<path class="pi" d="${d}"/>`, thin = (d) => `<path class="pi th" d="${d}"/>`, red = (d) => `<path class="pi rd" d="${d}"/>`;
+  const body = (pts, gap = 2.6) => `<path class="pi-bg" d="${p.blob(pts, 0)}"/>` + thin(p.hatch([pts], 0.8, gap, 0.25)) + ln(p.poly(pts, 0.35));
+  const box = (x, y, w, q, gap) => body([[x, y], [x + w, y], [x + w, y + q], [x, y + q]], gap);
+  if (k === 'muzzle') {
+    const barrel = box(3, 14, v === 'none' ? 36 : 17, 7, 3.4);
+    if (v === 'suppressor') return barrel + box(18, 10, 38, 15) + thin(p.line(26, 10, 26, 25, 0.3) + p.line(49, 10, 49, 25, 0.3));
+    if (v === 'brake') return barrel + box(18, 10, 25, 15, 3.4) + ln(p.line(25, 13, 25, 22, 0.2) + p.line(31, 13, 31, 22, 0.2) + p.line(37, 13, 37, 22, 0.2)) + thin(p.line(26, 8, 22, 2, 0.4) + p.line(35, 8, 31, 2, 0.4) + p.line(26, 27, 22, 32, 0.4) + p.line(35, 27, 31, 32, 0.4));
+    if (v === 'comp') return barrel + box(18, 11, 20, 13, 3.4) + ln(p.line(23, 11, 25, 16, 0.2) + p.line(29, 11, 31, 16, 0.2)) + thin(p.line(24, 8, 24, 2, 0.4) + p.line(29, 8, 29, 1, 0.4) + p.line(34, 8, 34, 2, 0.4));
+    return barrel + thin(p.line(35, 13, 35, 22, 0.2));
+  }
+  if (k === 'grip') {
+    const rail = box(4, 5, 52, 7, 3.4);
+    if (v === 'vertical') return body([[25, 12], [35, 12], [34, 31], [26, 31]]) + rail;
+    if (v === 'angled') return body([[14, 12], [45, 12], [42, 16], [23, 26], [17, 25]]) + rail;
+    if (v === 'stubby') return body([[24, 12], [36, 12], [35, 20], [32, 23], [28, 23], [25, 20]]) + rail;
+    return rail + thin(p.line(14, 5, 14, 12, 0.2) + p.line(30, 5, 30, 12, 0.2) + p.line(46, 5, 46, 12, 0.2));
+  }
+  if (k === 'mag') {
+    if (v === 'ext') return body([[24, 2], [36, 2], [35, 15], [30, 32], [17, 30], [22, 15]]) + thin(p.line(22, 15, 35, 16, 0.2));
+    if (v === 'fast') return body([[24, 4], [36, 4], [34, 21], [22, 20]]) + ln(p.loop(27, 25.5, 5.5, 5, 0.4, 1.05));
+    return body([[24, 4], [36, 4], [33, 27], [20, 25]]) + thin(p.line(23, 9, 35, 10, 0.2));
+  }
+  if (k === 'sight') {
+    if (v === 'dot') return box(16, 24, 28, 5, 3) + ln(p.loop(30, 14, 10.5, 10, 0.5, 1.05)) + `<path class="pi-dot" d="${p.loop(30, 14, 1.8, 1.8, 0.2, 1)}"/>`;
+    if (v === 'holo') return box(10, 24, 40, 6, 3) + ln(p.rect(13, 4, 34, 20, 0.4, 2)) + red(p.loop(30, 14, 6, 6, 0.3, 1)) + `<path class="pi-dot" d="${p.loop(30, 14, 1.3, 1.3, 0.2, 1)}"/>`;
+    if (v === 'scope') return body([[4, 8], [16, 8], [21, 12], [40, 12], [45, 6], [57, 6], [57, 26], [45, 26], [40, 20], [21, 20], [16, 24], [4, 24]], 3) + box(27, 7, 7, 5) + box(24, 20, 14, 7, 3);
+    return ln(p.poly([[12, 28], [12, 12], [20, 12], [20, 20], [40, 20], [40, 12], [48, 12], [48, 28]], 0.4, false)) + ln(p.line(4, 29, 56, 29, 0.4)) + body([[28.4, 28], [28.4, 9], [31.6, 9], [31.6, 28]], 2);
+  }
+  if (k === 'laser') return box(4, 11, 20, 12, 3) + red(p.line(25, 17, 52, 17, 0.4)) + `<path class="pi-dot" d="${p.loop(54, 17, 2.2, 2.2, 0.2, 1)}"/>`;
+  return body([[3, 12], [18, 12], [24, 8], [29, 8], [29, 26], [24, 26], [18, 22], [3, 22]], 3) + thin(p.line(32, 9, 55, 2, 0.6) + p.line(32, 14, 56, 11, 0.6) + p.line(32, 20, 56, 23, 0.6) + p.line(32, 25, 55, 32, 0.6));
+}
 
 // ============================================================================ UI
 
@@ -1007,11 +1066,9 @@ export class UI {
 
   /** Picks a map of the right size when the current one does not suit the mode. */
   _fitMap(s, force = false) {
-    const want = s.mode === 'duel' ? 'duel' : 'medium';
     const cur = this.maps.find((m) => m.id === s.map);
     if (cur && !force && cur.maxPlayers >= Math.min(this._seats(s), cur.maxPlayers)) return;
-    const pick = this.maps.find((m) => m.size === want) || this.maps[0];
-    s.map = pick.id;
+    s.map = this.maps[0].id;               // the list opens with the map we want people to see first
   }
 
   /** What the game receives in 'ui:play', 'ui:host', 'ui:config' and 'ui:start'. */
@@ -1061,17 +1118,21 @@ export class UI {
     const cards = [];
     const grid = h('div', { class: 'maps' });
     this.maps.forEach((m) => {
-      const b = this._f(h('button', { type: 'button', class: 'card map', title: m.desc || null, on: { click: () => { s.map = m.id; this._snd('toggle'); changed(); } } },
-        this._plan(m.id), h('strong', { text: m.name }), h('small', null, h('span', { text: m.size === 'duel' ? 'mała, ' : 'średnia, ' }), 'do ' + m.maxPlayers + ' osób')), 'card');
+      const b = this._f(h('button', { type: 'button', class: 'card map' + (m.dark ? ' dark' : ''), title: m.desc || null, on: { click: () => { s.map = m.id; this._snd('toggle'); changed(); } } },
+        this._plan(m.id), h('strong', { text: m.name }), h('small', null, h('span', { text: m.size === 'duel' ? 'mała, ' : 'średnia, ' }), 'do ' + m.maxPlayers + ' osób'),
+        m.dark ? h('small', { class: 'lampnote' }, svg('0 0 60 34', partArt('light'), 'part-a'), 'potrzebna latarka') : null), 'card');
       cards.push([b, m]); grid.append(b);
     });
-    const desc = h('p', { class: 'mapdesc' });
-    const el = h('div', { class: 'mapbox' }, h('h2', { text: 'Mapa' }), grid, desc);
+    const desc = h('p', { class: 'mapdesc' }), warn = h('p', { class: 'mapwarn', hidden: true });
+    const el = h('div', { class: 'mapbox' + (this.maps.length > 4 ? ' many' : '') }, h('h2', { text: 'Mapa' }), grid, desc, warn);
     let locked = false;
     el.refresh = () => {
       for (const [b, m] of cards) { b.setAttribute('aria-pressed', String(m.id === s.map)); b.disabled = locked; }
       const m = this.maps.find((x) => x.id === s.map);
-      setText(desc, m && m.desc ? m.desc : '');
+      const o = this.settings.loadout, id = o.primary, bare = m && m.dark && this.weapons[id] && !modsOf(o, id).light;
+      setText(desc, !m ? '' : (m.desc || '') + (m.dark ? ` Latarkę zapala i gasi ${keyName(this.settings.binds.light)}, jej snop widzą wszyscy.` : ''));
+      setText(warn, bare ? `${this.weapons[id].name} nie ma latarki. Zamontujesz ją w arsenale.` : '');
+      show(warn, !!bare);
     };
     el.lock = (on) => { locked = on; el.refresh(); };
     return el;
@@ -1322,7 +1383,7 @@ export class UI {
 
   _s_arsenal() {
     const l = () => this.settings.loadout, W = this.weapons, rows = [];
-    let seen = '';
+    let seen = '', ghost = null;
     const list = h('div', { class: 'guns' });
     const groups = {};
     for (const id in W) (groups[W[id].cls] = groups[W[id].cls] || []).push(id);
@@ -1337,72 +1398,126 @@ export class UI {
     }
     const title = h('h2', { class: 'gun-n' }), text = h('p', { class: 'gun-d' });
     const hook = h('div', { id: 'weapon-preview' }), still = h('div', { class: 'still' });
-    const bars = [];
+
+    // What the weapon can do, straight from the numbers the match uses. The tick on each bar is the bare weapon.
     const stats = h('dl', { class: 'stats' });
-    ['Obrażenia', 'Szybkostrzelność', 'Zasięg', 'Panowanie nad odrzutem', 'Poręczność', 'Magazynek'].forEach((name, i) => {
-      const p = new Pen(320 + i), v = h('span', { class: 'st-v' });
-      const bar = svg('0 0 200 12', `<path class="st-g" d="${p.rect(1, 1.5, 198, 9, 0.7, 2)}"/><path class="st-f" pathLength="1" d="${p.hatch([boxPts(2, 2, 196, 8)], -1, 2.7, 0.6, true)}"/>`, 'st-b', 'preserveAspectRatio="none"');
-      stats.append(h('dt', { text: name }), h('dd', null, bar, v));
-      bars.push([bar.querySelector('.st-f'), v]);
+    const bars = WEAPON_STATS.map((s, i) => {
+      const p = new Pen(320 + i), v = h('span', { class: 'st-v' }), diff = h('span', { class: 'st-d' });
+      const bar = svg('0 0 200 12', `<path class="st-g" d="${p.rect(1, 1.5, 198, 9, 0.7, 2)}"/><path class="st-f" pathLength="1" d="${p.hatch([boxPts(2, 2, 196, 8)], -1, 2.7, 0.6, true)}"/><path class="st-m" d="M0 -2V14"/>`, 'st-b', 'preserveAspectRatio="none"');
+      stats.append(h('dt', { text: s.name }), h('dd', null, bar, v, diff));
+      return { s, fill: bar.querySelector('.st-f'), mark: bar.querySelector('.st-m'), v, diff };
     });
+
     const slotCard = (label) => {
       const art = h('span', { class: 'slot-a' }), nm = h('strong');
       const b = this._f(h('button', { type: 'button', class: 'slot', on: { click: () => { this._snd('click'); view(b.gun); } } }, h('small', { text: label }), art, nm), 'box');
-      b.set = (id) => { b.gun = id; art.textContent = ''; const d = W[id]; if (d) { art.append(this._gun(d)); setText(nm, d.name); } };
+      b.set = (id) => { if (b.gun === id) return; b.gun = id; art.textContent = ''; const d = W[id]; if (d) { art.append(this._gun(d)); setText(nm, d.name); } };
       return b;
     };
     const s1 = slotCard('Broń główna'), s2 = slotCard('Broń boczna');
     s1.setAttribute('data-first', '');
-    const sight = this._chips('Celownik', [], () => l().sight, (v) => { l().sight = v; this._changedLoadout(); peek(); });
-    const supp = this._check('Tłumik', () => l().suppressor, (v) => { l().suppressor = v; this._changedLoadout(); peek(); }, 'Ciszej, bez błysku');
-    const laser = this._check('Laser', () => l().laser, (v) => { l().laser = v; this._changedLoadout(); peek(); }, 'Czerwona kropka tam, gdzie patrzy lufa');
-    const light = this._check('Latarka', () => l().light, (v) => { l().light = v; this._changedLoadout(); peek(); }, 'Rozjaśnia ciemne kąty, ale widzą ją też inni');
+
+    // The workbench: a row of parts per slot, each with its own little drawing.
+    const mods = () => modsOf(l(), seen);
+    let last = 'muzzle';                                 // the slot the note talks about when nothing is pointed at
+    const setMod = (k, v) => {
+      const m = mods(), o = l();
+      m[k] = v; delete m.suppressor;
+      o.mods = o.mods || {}; o.mods[seen] = m;
+      if (k !== 'laser' && k !== 'light') last = k;
+      this._snd('toggle'); this._changedLoadout(); ghost = null; refresh(); peek();
+    };
+    const hover = (k, v) => { ghost = k ? [k, v] : null; paint(); };
+    const tile = (k, v, name) => {
+      const b = this._f(h('button', { type: 'button', class: 'part', on: {
+        click: () => setMod(k, v === undefined ? !mods()[k] : v), pointerenter: () => hover(k, v), pointerleave: () => hover(null), focus: () => { if (b.matches(':focus-visible')) hover(k, v); }, blur: () => hover(null),
+      } }, svg('0 0 60 34', partArt(k, v), 'part-a'), h('span', { text: name })), 'chip');
+      b.v = v;
+      return b;
+    };
+    const slots = PART_SLOTS.map(([k, label]) => {
+      const box = h('div', { class: 'parts', role: 'group', 'aria-label': label }), none = h('p', { class: 'hint' });
+      return { k, box, none, tiles: [], el: h('div', { class: 'bench-r' }, h('span', { class: 'lab', text: label }), box, none) };
+    });
+    const extra = [tile('laser', undefined, EXTRAS.laser.name), tile('light', undefined, EXTRAS.light.name)];
+    const extras = h('div', { class: 'bench-r' }, h('span', { class: 'lab', text: 'Pod lufą' }), h('div', { class: 'parts', role: 'group', 'aria-label': 'Laser i latarka' }, ...extra));
+    const reset = this._btn('Od nowa', 'text', () => { const o = l(); o.mods = o.mods || {}; o.mods[seen] = defaultMods(seen); this._changedLoadout(); ghost = null; refresh(); peek(); }, { class: 'btn btn-text undo', title: 'Zdejmij wszystkie dodatki z tej broni' });
+    const tell = h('p', { class: 'tell', 'aria-live': 'polite' });
+
     const nade = h('div', { class: 'chips nades', role: 'group', 'aria-label': 'Do rzucania' }), nades = [];
     for (const id in THROWABLES) {
       const b = this._f(h('button', { type: 'button', class: 'chip nadechip', on: { click: () => { l().throwable = id; this._snd('toggle'); this._changedLoadout(); refresh(); } } }, throwArt(id), h('span', { text: THROWABLES[id].name })), 'chip');
       nades.push([id, b]); nade.append(b);
     }
     const later = h('p', { class: 'hint later', text: 'Zmiany zobaczysz, gdy następnym razem wejdziesz do gry.' });
-    const peek = () => { const o = l(); this._emit('ui:preview', seen, { sight: o.sight, suppressor: o.suppressor, laser: o.laser, light: o.light }); };
+    const peek = () => this._emit('ui:preview', seen);
+
+    /** Bars, numbers and the line about the part: for the fitted set, or for the one under the pointer. */
+    const paint = () => {
+      const m = mods(), show1 = { ...m };
+      if (ghost) show1[ghost[0]] = ghost[1] === undefined ? m[ghost[0]] : ghost[1];
+      const base = W[seen], d = tunedDef(seen, show1);
+      for (const b of bars) {
+        const v = b.s.get(d), v0 = b.s.get(base), better = b.s.low ? v < v0 : v > v0, same = Math.abs(v - v0) < 1e-6;
+        b.fill.style.strokeDashoffset = String(N2(1 - clamp(b.s.bar(v), 0.03, 1)));
+        b.mark.setAttribute('transform', `translate(${N2(2 + 196 * clamp(b.s.bar(v0), 0.03, 1))} 0)`);
+        b.mark.style.opacity = same ? '0' : '1';
+        setText(b.v, b.s.text(v, d));
+        const pc = Math.round((v / v0 - 1) * 100);
+        setText(b.diff, same ? '' : b.s.abs ? signed(v - v0, b.s.abs) : (pc > 0 ? '+' : '−') + Math.abs(pc) + '%');
+        b.diff.className = 'st-d ' + (same ? '' : better ? 'up' : 'down');
+      }
+      const k = ghost ? ghost[0] : last, v = k ? show1[k] : '';
+      const part = k === 'sight' ? { name: SIGHT_NAMES[v], text: SIGHT_TEXT[v] } : k === 'laser' || k === 'light' ? EXTRAS[k] : k ? MODS[k][v] : null;
+      tell.textContent = '';
+      if (part) tell.append(h('b', { text: part.name + '. ' }), part.text || BARE[k] || '');
+      if (ghost && ghost[0] !== 'laser' && ghost[0] !== 'light') last = ghost[0];
+    };
     const view = (id) => {
       const d = W[id];
       if (!d) return;
-      seen = id;
+      seen = id; ghost = null;
       setText(title, d.name); setText(text, d.desc);
       still.textContent = ''; still.append(gunPortrait(d));
-      const vals = [
-        [clamp01(d.dmg * d.pellets / 150), d.pellets > 1 ? `${d.pellets} × ${d.dmg}` : String(d.dmg)], [clamp01(d.rpm / 1050), d.rpm + '/min'], [clamp01(Math.sqrt(d.range[1] / 220)), d.range[1] + ' m'],
-        [clamp01(1.06 - Math.sqrt(d.recoil.pitch * (0.6 + d.recoil.yaw * 0.3) / 9)), ''], [clamp01(1.08 - d.mass / 8.4 - d.ads * 0.35), comma(d.mass, 1) + ' kg'], [clamp01(Math.sqrt(d.mag / 100)), String(d.mag)]];
-      vals.forEach(([v, t], i) => { bars[i][0].style.strokeDashoffset = String(N2(1 - Math.max(0.03, v))); setText(bars[i][1], t); });
+      const c = modChoices(id);
+      for (const s of slots) {
+        const some = c[s.k].length > 1;
+        s.box.textContent = '';
+        s.tiles = some ? c[s.k].map((v) => tile(s.k, v, PART_SHORT[v] || v)) : [];
+        s.box.append(...s.tiles);
+        show(s.box, some); show(s.none, !some);
+        if (!some) setText(s.none, NO_PART[s.k]);
+      }
+      extra[0].disabled = !c.laser;
+      last = c.muzzle.length > 1 ? 'muzzle' : 'sight';
       refresh(); peek();
     };
     const pick = (id) => {
-      const d = W[id], o = l();
+      const o = l();
       this._snd('toggle');
-      if (d.slot === 2) o.secondary = id;
-      else { o.primary = id; if (!d.sights.includes(o.sight)) o.sight = d.sights[0]; if (!d.suppressible) o.suppressor = false; }
+      if (W[id].slot === 2) o.secondary = id; else o.primary = id;
       this._changedLoadout(); view(id);
     };
     const refresh = () => {
-      const o = l(), p = W[o.primary];
+      const o = l(), m = mods();
       for (const [id, b] of rows) { b.setAttribute('aria-pressed', String(id === o.primary || id === o.secondary)); b.classList.toggle('seen', id === seen); }
       s1.set(o.primary); s2.set(o.secondary);
-      sight.fill((p ? p.sights : ['iron']).map((x) => [x, SIGHT_NAMES[x]])); sight.refresh();
-      supp.refresh(); laser.refresh(); light.refresh();
-      supp.lock(!!p && !p.suppressible, 'Ta broń nie ma gwintu');
+      for (const s of [s1, s2]) s.classList.toggle('on', s.gun === seen);
+      for (const s of slots) for (const b of s.tiles) b.setAttribute('aria-pressed', String(m[s.k] === b.v));
+      extra[0].setAttribute('aria-pressed', String(m.laser)); extra[1].setAttribute('aria-pressed', String(m.light));
+      const def = defaultMods(seen);
+      reset.disabled = PART_SLOTS.every(([k]) => m[k] === def[k]) && m.laser === def.laser && m.light === def.light;
       for (const [id, b] of nades) b.setAttribute('aria-pressed', String(id === o.throwable));
       show(later, this.paused);
+      paint();
     };
     const el = h('section', { 'aria-label': 'Arsenał' }, this._head('Arsenał'),
       h('div', { class: 'ars' }, list,
         h('div', { class: 'ars-m' }, this._f(h('div', { class: 'stage' }, hook, still, h('small', { class: 'spin', text: 'Przeciągnij, żeby obrócić' })), 'box'), title, text, stats),
-        h('div', { class: 'ars-r' }, s1, s2, h('h2', { text: 'Dodatki do broni' }), sight, supp, laser, light, h('h2', { text: 'Do rzucania' }), nade, later)));
-    el.enter = () => {
-      const o = l(), p = W[o.primary];
-      if (p) { if (!p.sights.includes(o.sight)) o.sight = p.sights[0]; if (!p.suppressible) o.suppressor = false; }
-      view(o.primary);
-    };
-    el.leave = () => this._emit('ui:preview', null);
+        h('div', { class: 'ars-r' }, h('div', { class: 'slots' }, s1, s2), h('div', { class: 'bench-h' }, h('h2', { text: 'Warsztat' }), reset),
+          ...slots.map((s) => s.el), extras, this._f(h('div', { class: 'tellbox' }, tell), 'note'), h('div', { class: 'bench-r' }, h('span', { class: 'lab', text: 'Do rzucania' }), nade), later)));
+    el.enter = () => view(W[seen] ? seen : l().primary);
+    el.leave = () => { ghost = null; this._emit('ui:preview', null); };
     return el;
   }
 
@@ -1633,7 +1748,7 @@ export class UI {
   /** Reusable score table; rows are recycled between calls. */
   _table(box) {
     const pool = [];
-    const head = h('div', { class: 'tr th' }, h('span'), h('span', { text: 'Gracz' }), h('span', { text: 'Rundy' }), h('span', { text: 'Eliminacje' }), h('span', { text: 'Zgony' }), h('span', { text: 'Obrażenia' }), h('span', { text: 'Ping' }));
+    const head = h('div', { class: 'tr th' }, h('span'), h('span', { text: 'Gracz' }), h('span', { text: 'Rundy' }), h('span', { text: 'Eliminacje' }), h('span', { text: 'Zgony' }), h('span', { text: 'Trafienia' }), h('span', { text: 'Ping' }));
     box.append(head);
     // `final`: the match is over, so nobody is crossed out any more. Rounds make no sense without rounds.
     return (rows, final) => {
@@ -1676,6 +1791,12 @@ export class UI {
     for (let i = 0; i < n; i++) o.loadP[i].style.strokeDashoffset = String(N2(1 - clamp01(p * n - i)));
   }
 
+  /** On a map without light the display is written in chalk, not in graphite. */
+  night(on) { this.e.hud.classList.toggle('night', !!on); }
+  /** First seconds on a dark map: which key it is, or that there is nothing to switch on. */
+  torchHint(fitted) {
+    this.toast(fitted ? `Ciemno tu. Latarka: ${keyName(this.settings.binds.light)}. Jej światło widzą też inni.` : 'Ciemno tu, a twoja broń nie ma latarki. Zamontujesz ją w arsenale.');
+  }
   toast(text) {
     const box = this.o.toasts;
     while (box.children.length > 2) box.firstChild.remove();
@@ -2085,7 +2206,7 @@ export class UI {
     const c = this.c, e = this.e, B = this.settings.binds;
     c.hint = k; c.reload = B.reload; c.slot2 = B.slot2;
     if (k) {
-      e.hintT.textContent = k === 1 ? 'Kończą się naboje' : k === 2 ? 'Pusty magazynek' : k === 3 ? 'Brak nabojów' : 'Ostatnie naboje';
+      e.hintT.textContent = k === 1 ? 'Kończą się kulki' : k === 2 ? 'Pusty magazynek' : k === 3 ? 'Nie ma już kulek' : 'Ostatnie kulki';
       e.hintK.textContent = k === 4 ? '' : keyName(k === 3 ? B.slot2 : B.reload);
       e.hintK.hidden = k === 4;
     }

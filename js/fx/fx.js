@@ -1,14 +1,21 @@
 // GRAFIT effects: everything that flashes, flies, smokes, splashes or falls on the floor.
 //
 // HOW IT IS DRAWN (at most 5 draw calls + one per visible dropped magazine)
-//   soft     one instanced billboard batch for flashes, dust, chips, smoke and motes, sorted back to front
-//   streaks  one instanced ribbon batch for tracers, sparks and flying ink drops
-//   decals   one instanced batch: 16 contact shadows / shock rings, 256 bullet marks, 96 ink stains, 16 scorch marks
+//   soft     one instanced billboard batch for flashes, paint balls, paint on people, dust, chips, smoke and motes,
+//            sorted back to front
+//   streaks  one instanced ribbon batch for the smear behind a ball, sparks and flying drops of paint
+//   decals   one instanced batch: 16 contact shadows / shock rings, 192 scuffs, 640 splats of paint, 16 scorch marks
 //   brass    two InstancedMeshes: metal cases and shotgun hulls
-// All shapes come from one 1536 px atlas that is drawn with a wobbling pencil at start-up:
+// Pencil shapes come from one 1536 px atlas that is drawn with a wobbling pencil at start-up:
 //   green = body of the shape (a height field: the threshold rises while a cloud dissolves),
-//   red   = pencil lines, blue = hot core (flashes) or arrival time (drips).
+//   red   = pencil lines, blue = hot core (flashes).
+// Paint comes from a second atlas: the thickness of 16 different splats as a height field. The shader turns and
+// stretches it along the flight of the ball, cuts it off where the wall ends and lets it run down.
 // Shapes are redrawn (warped, swapped) at the boil rate of the whole picture, positions move smoothly.
+// inkMaterial() lights everything but the fire, so nothing glows in a dark cellar.
+//
+// A round is a ball of paint. What it hits is decided at once by the game; the ball is seen flying there, and
+// impact() and ink() that follow a muzzle() in the same frame show their paint when the ball arrives.
 //
 // Nothing is allocated after the constructor, except when a magazine model is needed for the first time.
 //
@@ -19,6 +26,8 @@
 //   shadow(x, y, z, size, alpha)       contact shadow for THIS frame only, call it before update()
 //   smokeAt(x, y, z)                   optical density (1/m) at a point
 //   Tumbler                            the rigid body shared with projectiles.js
+//   figures = null                     the StickmanSystem: with it, paint sticks to the limb that was hit
+//   muzzle(pos, dir, size, own, def, device)   def = weapon definition, device = 'none'|'suppressor'|'brake'|'comp'
 //   stats                              live counters { particles, streaks, decals, awake, smokes, drawn }
 
 import * as THREE from 'three';
@@ -37,7 +46,7 @@ const COLS = 6;
 const CELL = 256;
 const A = {
   BURST: 0, TONGUE: 4, PUFF: 6, CURL: 10, FIRE: 12, RING: 15, PING: 16, CHIP: 17, SPLINTER: 20, SHARD: 22, DOT: 23,
-  STONE: 24, WOOD: 27, METAL: 28, GLASS: 29, SPLAT: 30, POOL: 33, SCORCH: 34, BLOB: 35, VEIL: 36,
+  STONE: 24, WOOD: 27, METAL: 28, GLASS: 29, JET: 30, POOL: 33, SCORCH: 34, BLOB: 35, VEIL: 36, BALL: 37, PAINT: 64,
 };
 
 function drawAtlas() {
@@ -345,7 +354,22 @@ function drawAtlas() {
     fill(lump(7, 0.075, 0.3), 'r');
   });
 
-  // --- ink stains. Drips store in blue how late they arrive.
+  // --- gas that leaves through the ports of a muzzle device: thin, hard, torn at the end. Base at the left edge.
+  for (let c = 0; c < 3; c++) cell(A.JET + c, () => {
+    const up = [], lo = [], n = 9;
+    for (let i = 0; i <= n; i++) {
+      const u = i / n, w = (0.07 + 0.34 * u) * (1 - u ** 5), x = lerp(-0.96, 0.62, u);
+      up.push(x + (i & 1 ? R(0.02, 0.09) : 0), w * (i & 1 ? 1.12 : 0.82)); lo.push(x + (i & 1 ? 0 : R(0.02, 0.09)), -w * (i & 1 ? 0.8 : 1.1));
+    }
+    const p = up.slice();
+    for (let i = 0; i < 4; i++) { const y = 0.2 - i * 0.13; p.push(R(0.72, 0.97), y, R(0.42, 0.58), y - 0.065); }
+    for (let i = lo.length - 2; i >= 0; i -= 2) p.push(lo[i], lo[i + 1]);
+    fill(p, 'g'); fill([-0.96, 0.05, -0.2, 0.15, 0.45, 0.03, -0.2, -0.14, -0.96, -0.05], 'b');
+    line(close(p.slice()), 0.03, 0.8, 'r', 0.02, 0.05);
+    for (let i = 0; i < 4; i++) { const y = R(-0.14, 0.14); line([-0.5, y * 0.4, R(0.2, 0.6), y], 0.016, 0.5); }
+  });
+
+  // --- a burst of paint in the air
   const satellites = (n, y0, k0, k1) => {
     for (let i = 0; i < n; i++) {
       const a = R(0, TAU), k = R(k0, k1), q = R(0.018, 0.055) * (1.5 - k), x = Math.cos(a) * k, y = y0 + Math.sin(a) * k;
@@ -359,21 +383,6 @@ function drawAtlas() {
       g.fillStyle = tone('g', 1); g.beginPath(); g.arc(ca * e, y0 + sa * e, w * R(0.6, 1.1), 0, TAU); g.fill();
     }
   };
-  for (let c = 0; c < 3; c++) cell(A.SPLAT + c, () => {
-    const y0 = 0.36, p = round(lump(13, 0.31, 0.2, 1.08, 0.95, 0, y0));
-    fill(p, 'g'); fingers(13 + c * 2, y0, 0.27, 0.6); satellites(24, y0, 0.36, 0.62);
-    line(p.slice(0, 60), 0.022, 0.8, 'r', 0.1, 0.2); loops(R(-0.05, 0.05), y0, 0.2, 3, 0.022, 0.55);
-    for (let i = 0; i < 4 + c; i++) {
-      const x = R(-0.36, 0.36), top = y0 - 0.1, len = R(0.35, 1.02) * (1 - Math.abs(x) * 0.9), w = R(0.035, 0.062), m = 26;
-      const at = (u) => [x + 0.02 * noise1(u * 3 + x * 40, 7), top - len * u];
-      for (let k = 0; k < m; k++) {
-        const a = at(k / m), b = at((k + 1) / m), u = (k + 1) / m;
-        g.strokeStyle = tone('g', 1); g.lineWidth = w * (u > 0.9 ? 1.45 : 1 - 0.35 * u); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
-        if (a[1] < y0 - 0.3) { g.strokeStyle = tone('b', 0.12 + 0.85 * u); g.lineWidth = w * 2.4; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
-      }
-      line(curve(10, (u) => { const q = at(0.15 + u * 0.8); return [q[0] + w * 0.3, q[1]]; }), 0.014, 0.5);
-    }
-  });
   cell(A.POOL, () => {
     const p = round(lump(15, 0.42, 0.2));
     fill(p, 'g'); fingers(19, 0, 0.36, 0.92); satellites(34, 0, 0.5, 0.95);
@@ -391,23 +400,104 @@ function drawAtlas() {
   return cv;
 }
 
+// Splats as a field of thickness: round ones, fans thrown along +x, and loose drops. Lobes add up, so they melt together.
+const PCOLS = 4, PCELL = 256;
+const S = { ROUND: 0, ROUNDS: 7, FAN: 7, FANS: 5, MIST: 12, MISTS: 4 };
+
+function drawPaint() {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = PCOLS * PCELL;
+  const g = cv.getContext('2d'), r = new Rng(90210), R = (a, b) => r.range(a, b);
+  g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
+  /** Drop with the visible radius rad, drawn out by `long` along the angle a. */
+  const drop = (x, y, rad, long = 1, a = 0) => {
+    const q = g.createRadialGradient(0, 0, 0, 0, 0, rad / 0.64);
+    q.addColorStop(0, 'rgba(255,0,0,1)'); q.addColorStop(0.35, 'rgba(255,0,0,0.88)'); q.addColorStop(0.62, 'rgba(255,0,0,0.52)'); q.addColorStop(0.82, 'rgba(255,0,0,0.2)'); q.addColorStop(1, 'rgba(255,0,0,0)');
+    g.save(); g.translate(x, y); g.rotate(a); g.scale(long, 1); g.fillStyle = q; g.beginPath(); g.arc(0, 0, rad / 0.64, 0, TAU); g.fill(); g.restore();
+  };
+  /** A finger: from (x, y) outwards, thinner and thinner, with a bead where it stopped. */
+  const finger = (x, y, a, k0, k1, w) => {
+    const n = Math.max(3, Math.ceil((k1 - k0) / 0.045)), bend = R(-0.22, 0.22);
+    for (let i = 0; i <= n; i++) { const u = i / n, k = lerp(k0, k1, u), b = a + bend * u * u; drop(x + Math.cos(b) * k, y + Math.sin(b) * k, w * lerp(1, 0.32, Math.sqrt(u)), 1.5, b); }
+    drop(x + Math.cos(a + bend) * k1, y + Math.sin(a + bend) * k1, w * R(0.6, 1.05));
+  };
+  for (let c = 0; c < PCOLS * PCOLS; c++) {
+    g.save();
+    g.beginPath(); g.rect((c % PCOLS) * PCELL, (PCOLS - 1 - Math.floor(c / PCOLS)) * PCELL, PCELL, PCELL); g.clip();
+    g.translate((c % PCOLS + 0.5) * PCELL, (PCOLS - 0.5 - Math.floor(c / PCOLS)) * PCELL); g.scale(PCELL * 0.49, PCELL * 0.49);
+    g.globalCompositeOperation = 'lighter';
+    if (c < S.FAN) {
+      const core = R(0.24, 0.31), n = 8 + (c & 3), a0 = R(0, TAU), heavy = R(0, TAU);
+      drop(0, 0, core);
+      for (let i = 0; i < n; i++) { const a = a0 + ((i + R(-0.3, 0.3)) / n) * TAU, k = core * R(0.72, 1.08); drop(Math.cos(a) * k, Math.sin(a) * k, core * R(0.24, 0.46)); }
+      const f = 10 + c;
+      for (let i = 0; i < f; i++) { const a = a0 + ((i + R(-0.42, 0.42)) / f) * TAU, more = 0.75 + 0.25 * Math.cos(a - heavy); finger(0, 0, a, core * 0.85, lerp(0.42, 0.93, r.next() ** 1.9) * more, R(0.03, 0.062)); }
+      for (let i = 0; i < 34; i++) { const a = R(0, TAU), k = lerp(0.42, 0.95, r.next() ** 0.9); drop(Math.cos(a) * k, Math.sin(a) * k, R(0.008, 0.03) * (1.5 - k), R(1, 2.4), a); }
+    } else if (c < S.MIST) {
+      const ox = -0.52, core = R(0.17, 0.22);
+      drop(ox, 0, core, 1.35);
+      for (let i = 0; i < 7; i++) drop(ox + R(-0.1, 0.34), R(-0.16, 0.16), core * R(0.3, 0.6), 1.4);
+      for (let i = 0; i < 11; i++) { const a = R(-0.62, 0.62) * R(0.5, 1); finger(ox, 0, a, core * 0.8, lerp(0.5, 1.42, r.next() ** 1.3) * (1 - 0.45 * Math.abs(a)), R(0.026, 0.055)); }
+      for (let i = 0; i < 40; i++) { const a = R(-0.6, 0.6) * R(0.4, 1), k = lerp(0.5, 1.46, r.next() ** 0.8); drop(ox + Math.cos(a) * k, Math.sin(a) * k, R(0.008, 0.028) * (1.6 - k * 0.6), R(1.3, 3.6), a); }
+      for (let i = 0; i < 8; i++) { const a = R(1.6, 4.7), k = R(0.2, 0.4); drop(ox + Math.cos(a) * k, Math.sin(a) * k, R(0.008, 0.022)); }
+    } else {
+      for (let i = 0; i < 46; i++) { const a = R(0, TAU), k = Math.min(0.95, Math.abs(r.gauss()) * 0.42), big = i < 5 ? 2.1 : 1; drop(Math.cos(a) * k, Math.sin(a) * k, R(0.01, 0.034) * big * (1.25 - 0.6 * k), R(1, 1.9), a); }
+    }
+    g.restore();
+  }
+  return cv;
+}
+
 // ------------------------------------------------------------------------------------------------ shaders
 
-const CELL_GLSL = /* glsl */`
+// Shapes for inkMaterial(), which also lights them. gGlow = how much of a pixel shines by itself in the dark.
+const INK_GLSL = /* glsl */`
 uniform sampler2D uAtlas;
+uniform sampler2D uPaint;
 vec4 cellTex(vec2 uv, float cell) {
   vec2 c = vec2(mod(cell, ${COLS}.0), ${COLS - 1}.0 - floor(cell / ${COLS}.0));
   return texture(uAtlas, (c + clamp(uv, 0.006, 0.994)) / ${COLS}.0);
 }
+/** Thickness of the paint, q = -0.5..0.5 across one cell. */
+float thick(vec2 q, float cell) {
+  vec2 a = abs(q);
+  return texture(uPaint, (vec2(mod(cell, ${PCOLS}.0), floor(cell / ${PCOLS}.0)) + clamp(q, -0.49, 0.49) + 0.5) / ${PCOLS}.0).r * step(max(a.x, a.y), 0.49);
+}
+/** Pigment pooled along the rim, a gleam where the wet edge turns up to the light. h = thickness, up = the same a little higher. */
+vec3 wetPaint(vec3 c, float h, float up, float wet, float grain) {
+  c *= (1.0 - 0.46 * (1.0 - smoothstep(0.48, 0.74, h))) * (0.90 + 0.20 * grain);
+  c *= 1.0 - 0.22 * smoothstep(0.05, 0.35, up - h);
+  return mix(c, vec3(1.0, 0.995, 0.97), 0.78 * wet * smoothstep(0.10, 0.34, h - up) * smoothstep(0.52, 0.66, h));
+}
 `;
+/** Swaps a piece of a shader that belongs to materials.js; complains instead of failing silently when it has moved. */
+function swap(code, from, to) {
+  if (!code.includes(from)) console.warn('fx: shader piece not found: ' + from);
+  return code.replace(from, () => to);
+}
 
 // data: x = how far the shape has dissolved 0..1, y = seed, w = atlas cell + strength of the lines (fraction)
-const SOFT_GLSL = /* glsl */`${CELL_GLSL}
+const SOFT_GLSL = /* glsl */`${INK_GLSL}
 vec4 ink(vec2 uv, vec4 color, vec4 data) {
   float cell = floor(data.w), press = fract(data.w) * 1.02;
   vec2 q = uv - 0.5;
   vec4 o;
-  if (cell > 35.5) {
+  gGlow = 0.0;
+  if (cell > ${A.PAINT - 1}.5) {
+    // Paint in the air or on somebody.
+    vec2 b = q + (noiseTex(q * 0.21 + data.y * 5.3).xy - 0.5) * 0.10;
+    float k = cell - ${A.PAINT}.0, h = thick(b, k);
+    o = vec4(wetPaint(color.rgb, h, thick(b + vec2(0.0, 0.03), k), 0.8, noiseTex(q * 0.5 + data.y).x), smoothstep(0.42, 0.52, h) * color.a);
+  } else if (cell > ${A.BALL - 1}.5) {
+    // The ball: a glossy sphere with a hard dark outline.
+    vec2 p = q * 2.0;
+    float r = length(p), z = sqrt(max(0.0, 1.0 - r * r));
+    vec3 c = color.rgb * (0.50 + 0.62 * clamp(dot(vec3(p, z), vec3(-0.40, 0.66, 0.63)), 0.0, 1.0));
+    c = mix(c, vec3(1.0), 0.92 * (1.0 - smoothstep(0.13, 0.27, length(p - vec2(-0.30, 0.36)))));
+    c = mix(c, color.rgb * 0.22, smoothstep(0.72, 0.86, r));
+    gGlow = 0.6;                                       // or nobody could follow it in the dark
+    o = vec4(c, color.a * (1.0 - smoothstep(0.90, 1.0, r)));
+  } else if (cell > ${A.VEIL - 1}.5) {
     // The eye is inside a cloud: slow streaks of grey over everything.
     vec4 m = noiseTex(q * 0.16 + vec2(uTime * 0.006, data.y));
     float s = hatchTex(q * 1.7 + m.xy * 0.10 + floor(uTime * 8.0) * 0.137).r;
@@ -423,56 +513,77 @@ vec4 ink(vec2 uv, vec4 color, vec4 data) {
       // The torn rim of a dissolving cloud gets a thin line of its own.
       lead = max(lead, 0.55 * press * (1.0 - smoothstep(0.03, 0.10, abs(h - th - 0.07))) * smoothstep(0.12, 0.3, gone) * (1.0 - gone));
     }
-    float body = smoothstep(th - 0.06, th + 0.06, h);
-    vec3 c = mix(color.rgb, vec3(1.0, 0.99, 0.93), t.b * step(cell, 14.5) * (1.0 - gone) * smoothstep(0.40, 0.95, color.r));
+    float body = smoothstep(th - 0.06, th + 0.06, h), hot = step(cell, 14.5) + step(${A.JET - 1}.5, cell) * step(cell, ${A.JET + 2}.5);
+    vec3 c = mix(color.rgb, vec3(1.0, 0.99, 0.93), t.b * hot * (1.0 - gone) * smoothstep(0.40, 0.95, color.r));
     c = mix(c, color.rgb * 0.24, min(1.0, lead * 1.1));
+    gGlow = hot * (1.0 - step(5.5, cell) * step(cell, 11.5)) * smoothstep(0.30, 0.60, color.r - color.b);
     o = vec4(c, max(body, lead) * color.a);
   }
   return o;
 }`;
 
-// data.x = time of birth, y = seed, w = cell. Drips run for three seconds, everything else is there at once.
-const DECAL_GLSL = /* glsl */`${CELL_GLSL}
+// data.x = time of birth, y = seed, z = height / width, w = cell.
+// Paint: vAim = angle of flight, stretch, length of the drips and one metre (both in units of the size); vClip = how far
+// the wall goes on to the left, right, down and up. The splat jumps open, the drips run for a second or two.
+const DECAL_GLSL = /* glsl */`${INK_GLSL}
+flat in vec4 vAim;
+flat in vec4 vClip;
 vec4 ink(vec2 uv, vec4 color, vec4 data) {
   float age = uTime - data.x;
-  float born = step(0.0, age) + step(age, -3.0);      // a clock that was set back shows old marks at once
-  float grown = age < 0.0 ? 1.0 : clamp(age / 3.2, 0.0, 1.0);
-  grown = 1.0 - (1.0 - grown) * (1.0 - grown);
-  vec4 t = cellTex(uv, floor(data.w));
-  float body = smoothstep(0.32, 0.55, t.g) * (1.0 - smoothstep(grown, grown + 0.05, t.b));
-  float lead = t.r * mix(1.0, body, step(29.5, data.w) * step(data.w, 33.5));
-  vec3 grey = vec3(0.11, 0.11, 0.135);
-  return vec4(mix(color.rgb, grey, min(1.0, lead * 1.15)), max(body, lead) * color.a * min(born, 1.0));
-}`;
-// data: x = head of the tracer (share of its path), y = seed, z = length in metres, w = 0 tracer, 1 spark, 2 ink drop
-const STREAK_GLSL = /* glsl */`
-uniform vec3 uCamPos;
-uniform float uPixel;
-vec4 ink(vec2 uv, vec4 color, vec4 data) {
-  float v = abs(uv.y * 2.0 - 1.0);
-  vec4 o;
-  if (data.w > 0.5) {
-    float u = uv.x;
-    float w = data.w > 1.5 ? 0.25 + 0.75 * smoothstep(0.0, 0.8, u) * sqrt(max(0.0, 1.0 - pow(max(0.0, u - 0.72) / 0.28, 2.0))) : 0.2 + 0.8 * u;
-    float k = 1.0 - smoothstep(w - 0.25, w, v);
-    float core = data.w > 1.5 ? 0.0 : (1.0 - smoothstep(0.1, 0.5, v / w)) * smoothstep(0.35, 0.8, u);
-    o = vec4(mix(color.rgb, vec3(1.0, 0.98, 0.86), core), color.a * k);
-  } else {
-  float m = uv.x * data.z, back = data.x * data.z - m;
-  float len = clamp(data.z * 0.55, 1.2, 7.5);
-  float hot = back < 0.0 ? 0.0 : 1.0 - clamp(back / len, 0.0, 1.0);
-  float pencil = noiseTex(vec2(m * 0.045 + data.y * 7.0, data.y)).x;
-  float dash = smoothstep(0.40, 0.47, pencil + hot * 0.45);
-  float rest = back < 0.0 ? 0.0 : 0.62 * smoothstep(0.46, 0.52, noiseTex(vec2(m * 0.08 + data.y * 3.0, data.y + 0.4)).x);
-  // A pencil line stays a line: where the round passes close to the eye it does not swell into a beam.
-  float slim = min(1.0, 8.0 * uPixel * distance(vW, uCamPos) / 0.028);
-  float w = (0.55 + 0.45 * sqrt(hot)) * slim;
-  float k = 1.0 - smoothstep(w - 0.3 * slim, w, v);
-  float a = max(dash * hot, rest) * k * smoothstep(0.35, 1.6, m);
-  vec3 c = mix(vec3(0.30, 0.29, 0.31), color.rgb, smoothstep(0.05, 0.5, hot));
-  o = vec4(mix(c, vec3(1.0, 0.97, 0.84), smoothstep(0.7, 1.0, hot) * (1.0 - smoothstep(0.0, 0.5, v / slim))), a * color.a);
+  if (age < 0.0 && age > -3.0) return vec4(0.0);
+  if (age < 0.0) age = 60.0;                          // a clock that was set back shows old marks at once
+  float cell = floor(data.w);
+  if (cell > ${A.PAINT - 1}.5) {
+    cell -= ${A.PAINT}.0;
+    float seed = data.y;
+    vec2 p = (uv - 0.5) * vec2(1.0, data.z);
+    if (p.x < -vClip.x || p.x > vClip.y || p.y < -vClip.z || p.y > vClip.w) return vec4(0.0);
+    vec2 b = p - vec2(0.0, (data.z - 1.0) * 0.5), dir = vec2(cos(vAim.x), sin(vAim.x));
+    vec2 q = b / (0.45 + 0.55 * smoothstep(0.0, 0.075, age)) + (noiseTex(b * 0.19 + seed * 7.7).xy - 0.5) * 0.085;
+    vec2 u = vec2(0.0, 0.016);
+    q = vec2(dot(q, dir), dot(q, vec2(-dir.y, dir.x)) * vAim.y);
+    u = vec2(dot(u, dir), dot(u, vec2(-dir.y, dir.x)) * vAim.y);
+    float h = thick(q, cell), up = thick(q + u, cell);
+    if (vAim.z > 0.01) {
+      vec2 from = cell > ${S.FAN - 1}.5 ? dir * -0.24 : vec2(0.0);
+      for (int i = 0; i < 4; i++) {
+        float k = float(i), r1 = hash1(seed * 3.7 + k * 1.31), r2 = hash1(seed * 5.9 + k * 2.17), r3 = hash1(seed * 7.3 + k * 0.77);
+        float w = max(0.0062 * vAim.w * (0.65 + 0.75 * r3), fwidth(b.x) * 0.8);      // a thread stays a line, however flat it is seen
+        float run = 1.0 - exp(-max(0.0, age - 0.10 - 0.35 * r3) * (0.9 + 1.3 * r2));
+        float end = from.y - 0.10 - vAim.z * (0.12 + 0.88 * r2 * r2) * run;
+        float x = b.x - from.x - (r1 - 0.5) * 0.25 - (noiseTex(vec2(b.y * 0.10 * vAim.z + r1, r2)).x - 0.5) * 2.4 * w;
+        float near = 1.0 - smoothstep(0.0, 5.0 * w, b.y - end);
+        float d = length(vec2(x, max(0.0, end - b.y) * 0.8)) / (w * (0.72 + 0.62 * near));
+        float f = (1.0 - 0.62 * smoothstep(0.35, 1.15, d)) * step(b.y, from.y + 0.02) * step(d, 1.6);
+        if (f > h) { h = f; up = f - 0.5 * near * smoothstep(0.0, 0.8, x / w * -1.0) + 0.05; }
+      }
+    }
+    float wet = 0.25 + 0.75 * exp(-age * 0.06);
+    vec3 c = wetPaint(color.rgb, h, up, wet, noiseTex(b * 0.6 + seed).x);
+    c *= 1.0 - 0.13 * hatchTex(p / vAim.w * 1.3 + seed).r * (1.0 - wet * 0.6);
+    return vec4(c, smoothstep(0.42, 0.52, h) * color.a);
   }
-  return o;
+  vec4 t = cellTex(uv, cell);
+  float body = smoothstep(0.32, 0.55, t.g);
+  return vec4(mix(color.rgb, vec3(0.11, 0.11, 0.135), min(1.0, t.r * 1.15)), max(body, t.r) * color.a);
+}`;
+// data: y = seed, z = length in metres, w = 1 spark, 2 drop of paint, 3 smear behind a ball. The head is at u = 1.
+const STREAK_GLSL = /* glsl */`
+uniform sampler2D uAtlas;
+vec4 ink(vec2 uv, vec4 color, vec4 data) {
+  float v = abs(uv.y * 2.0 - 1.0), u = uv.x;
+  if (data.w > 2.5) {
+    // A smear: full behind the ball, thinner and torn by the pencil towards its end.
+    float w = 0.16 + 0.84 * u * sqrt(u), torn = smoothstep(0.30, 0.52, noiseTex(vec2(u * data.z * 0.12 + data.y * 9.0, data.y)).x + 0.75 * u - 0.12);
+    gGlow = 0.6;
+    return vec4(mix(color.rgb * 0.62, color.rgb, u), color.a * u * (0.30 + 0.70 * u) * torn * (1.0 - smoothstep(w - 0.3, w, v)));
+  }
+  bool drop = data.w > 1.5;
+  gGlow = drop ? 0.0 : 1.0;
+  float w = drop ? 0.25 + 0.75 * smoothstep(0.0, 0.8, u) * sqrt(max(0.0, 1.0 - pow(max(0.0, u - 0.72) / 0.28, 2.0))) : 0.2 + 0.8 * u;
+  float k = 1.0 - smoothstep(w - 0.25, w, v);
+  float core = drop ? 0.0 : (1.0 - smoothstep(0.1, 0.5, v / w)) * smoothstep(0.35, 0.8, u);
+  return vec4(mix(color.rgb, vec3(1.0, 0.98, 0.86), core), color.a * k);
 }`;
 
 // ---------------------------------------------------------------------------------------------- materials
@@ -725,20 +836,36 @@ const PMAX = 720;             // particles
 const PS = 24;                // floats per particle
 const X = 0, VX = 3, AGE = 6, LIFE = 7, S0 = 8, S1 = 9, ROT = 10, ROTV = 11, CR = 12, CA = 15, SEED = 16, CELLF = 17, DRAG = 18,
   GRAV = 19, ASP = 20, FLOOR = 21, MODE = 22, FRESH = 23;
-const M_PUFF = 0, M_FLASH = 1, M_CHIP = 2, M_JET = 3, M_FIRE = 4, M_CURL = 5, M_MARK = 6;
+const M_PUFF = 0, M_FLASH = 1, M_CHIP = 2, M_JET = 3, M_FIRE = 4, M_CURL = 5, M_MARK = 6, M_BALL = 7;
 
-const TMAX = 260;             // streaks
-const TS = 20;                // type, xyz, dir/velocity xyz, age, life, width, rgba, seed, length, speed, floor
-const T_TRACER = 0, T_SPARK = 1, T_DROP = 2;
+const TMAX = 320;             // streaks
+const TS = 18;                // type, xyz, velocity xyz, age, life, width, rgba, seed, longest, floor, fresh
+const T_SPARK = 1, T_DROP = 2, T_SMEAR = 3;
 
 const CLOUDS = 6;
 const LUMPS = 18;             // puffs per smoke cloud: they are what is seen AND what blocks the view
 const SMOKE_K = 0.62;         // optical density per metre in the middle of one lump
 
-const TEMP = 16, HOLES = 256, STAINS = 96, BURNS = 16;
+const TEMP = 16, HOLES = 192, STAINS = 640, BURNS = 16;
 const DMAX = TEMP + HOLES + STAINS + BURNS;
+const BODY = 64;              // splats that sit on somebody
+const BS = 20;                // on, piece, instance, place xyz and direction xyz in its frame, size, rgb, birth, seed, cell, world xyz, facing
 const BUCKETS = 512;
 const DRAWN = 1100;           // most billboards drawn at once
+
+// What leaves the muzzle, per class: star, tongue ahead, petals of flame, sparks, smoke, light and how far it reaches (m),
+// width of the splat a ball leaves (m).
+const BLAST = {
+  pistol: { star: 0.84, ahead: 0.85, petals: 1, sparks: 3, smoke: 0.6, light: 1.0, reach: 6.0, splat: 0.33 },
+  smg: { star: 0.90, ahead: 1.0, petals: 1, sparks: 3, smoke: 0.65, light: 1.1, reach: 6.5, splat: 0.31 },
+  rifle: { star: 1.12, ahead: 1.25, petals: 2, sparks: 5, smoke: 0.9, light: 1.5, reach: 8.2, splat: 0.40 },
+  lmg: { star: 1.22, ahead: 1.2, petals: 3, sparks: 7, smoke: 1.0, light: 1.55, reach: 8.3, splat: 0.40 },
+  marksman: { star: 1.30, ahead: 1.5, petals: 2, sparks: 6, smoke: 1.2, light: 1.75, reach: 8.8, splat: 0.48 },
+  sniper: { star: 1.55, ahead: 1.7, petals: 3, sparks: 10, smoke: 1.6, light: 2.1, reach: 9.6, splat: 0.60 },
+  shotgun: { star: 1.72, ahead: 1.1, petals: 4, sparks: 13, smoke: 2.0, light: 2.1, reach: 9.4, splat: 0.23 },
+};
+/** Seen speed of a ball: slow enough for the eye, still quick enough to be fired at somebody. */
+const ballSpeed = (v) => 105 + 0.12 * v;
 
 /** Partial buffer upload without allocating: one range object per attribute, extended while it is still pending. */
 class Range {
@@ -754,6 +881,11 @@ class Range {
 class Batch {
   constructor(scene, max, material, order) {
     this.g = inkQuads(max);
+    if (material.defines.I_DECAL) {
+      for (const name of ['iAim', 'iClip']) this.g.setAttribute(name, new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage));
+      this.aim = this.g.attributes.iAim.array; this.clip = this.g.attributes.iClip.array;
+      this.r4 = new Range(this.g.attributes.iAim); this.r5 = new Range(this.g.attributes.iClip);
+    }
     this.mesh = new THREE.Mesh(this.g, material);
     this.mesh.frustumCulled = false; this.mesh.matrixAutoUpdate = false; this.mesh.renderOrder = order; this.mesh.visible = false;
     this.mesh.userData.noShadow = true;
@@ -762,7 +894,7 @@ class Batch {
     this.r0 = new Range(a.iPos); this.r1 = new Range(a.iDir); this.r2 = new Range(a.iColor); this.r3 = new Range(a.iData);
     scene.add(this.mesh);
   }
-  touch(first, n) { this.r0.touch(first, n); this.r1.touch(first, n); this.r2.touch(first, n); this.r3.touch(first, n); }
+  touch(first, n) { this.r0.touch(first, n); this.r1.touch(first, n); this.r2.touch(first, n); this.r3.touch(first, n); if (this.aim) { this.r4.touch(first, n); this.r5.touch(first, n); } }
   show(n) { this.g.instanceCount = n; this.mesh.visible = n > 0; }
 }
 
@@ -772,36 +904,53 @@ export class FX {
   constructor({ scene, world, renderer = null, audio = null, settings = null }) {
     this.scene = scene; this.world = world; this.renderer = renderer; this.audio = audio; this.settings = settings;
     this.onShake = null;
+    this.figures = null; this.bodyOf = null; this.pieces = null;
     this.stats = { particles: 0, streaks: 0, decals: 0, awake: 0, smokes: 0, drawn: 0 };
 
     const atlas = new THREE.CanvasTexture(drawAtlas());
     atlas.colorSpace = THREE.NoColorSpace;
     atlas.minFilter = THREE.LinearMipmapLinearFilter; atlas.magFilter = THREE.LinearFilter; atlas.anisotropy = 4;
     this.atlas = atlas;
-    const uniforms = { uAtlas: { value: atlas } };
+    const paint = new THREE.CanvasTexture(drawPaint());
+    paint.colorSpace = THREE.NoColorSpace;
+    paint.minFilter = THREE.LinearMipmapLinearFilter; paint.magFilter = THREE.LinearFilter; paint.anisotropy = 4;
+    this.paint = paint;
 
-    const mark = inkMaterial({ mode: 'decal', shape: DECAL_GLSL, side: 'front', uniforms });
+    const uniforms = { uAtlas: { value: atlas }, uPaint: { value: paint } };
+    const ink = (opts) => {
+      const m = inkMaterial({ ...opts, uniforms });
+      if (!m.fragmentShader.includes('float gGlow')) m.fragmentShader = m.fragmentShader.replace('uniform sampler2D uAtlas;', 'float gGlow = 0.0;\nuniform sampler2D uAtlas;');
+      return m;
+    };
+    const mark = ink({ mode: 'decal', shape: DECAL_GLSL, side: 'front', wet: false });
+    mark.vertexShader = swap(mark.vertexShader, 'flat out vec4 vData;', 'flat out vec4 vData;\nin vec4 iAim;\nin vec4 iClip;\nflat out vec4 vAim;\nflat out vec4 vClip;');
+    mark.vertexShader = swap(mark.vertexShader, 'vData = iData;', 'vData = iData; vAim = iAim; vClip = iClip;');
     // The stock decal lift is a constant in depth-buffer units, which grows to decimetres far away. Here the mark is
     // pulled along the line of sight instead: it stays put on the screen and clears hand-drawn, uneven walls.
-    mark.vertexShader = mark.vertexShader.replace('gl_Position.z -= 0.00015 * gl_Position.w;',
+    mark.vertexShader = swap(mark.vertexShader, 'gl_Position.z -= 0.00015 * gl_Position.w;',
       'vec3 toEye = uCamPos - w; float far = length(toEye);\n  gl_Position = projectionMatrix * (viewMatrix * vec4(w + toEye / max(far, 1e-3) * min(0.012 + 0.0025 * far, far * 0.3), 1.0));');
     this.decals = new Batch(scene, DMAX, mark, -2);
-    const cloudy = inkMaterial({ mode: 'billboard', shape: SOFT_GLSL, uniforms });
+    const cloudy = ink({ mode: 'billboard', shape: SOFT_GLSL });
     // Ink normally leaves the normals alone, so the outlines of a wall would shine through thick smoke. Where a flash or
     // a cloud is nearly opaque it writes the empty normal instead: nothing behind it is outlined any more, and the
-    // final pass draws one contour round the whole cloud.
-    cloudy.fragmentShader = cloudy.fragmentShader.replace('oNormal = vec4(0.0);',
-      'oNormal = vec4(0.5, 0.5, 0.5, step(0.84, c.a) * (step(vData.w, 9.99) + step(11.99, vData.w) * step(vData.w, 14.99) + step(35.5, vData.w)));');
+    // final pass draws one contour round the whole cloud. Not at night: there an empty normal means black sky.
+    const day = cloudy.fragmentShader.includes('uniform float uDark;') ? ' * step(uDark, 0.3)' : '';
+    cloudy.fragmentShader = swap(cloudy.fragmentShader, 'oNormal = vec4(0.0);',
+      `oNormal = vec4(0.5, 0.5, 0.5, step(0.84, c.a)${day} * (step(vData.w, 9.99) + step(11.99, vData.w) * step(vData.w, 14.99) + step(35.5, vData.w)));`);
     this.soft = new Batch(scene, DRAWN, cloudy, 1);
-    this.lines = new Batch(scene, TMAX, inkMaterial({ mode: 'streak', shape: STREAK_GLSL, minPx: 1.7 }), 2);
+    this.lines = new Batch(scene, TMAX, ink({ mode: 'streak', shape: STREAK_GLSL, minPx: 1.7 }), 2);
 
     // Particles and streaks: dense arrays, the last one fills a gap. One spare slot swallows what does not fit.
     this.P = new Float32Array((PMAX + 1) * PS); this.pn = 0;
     this.T = new Float32Array((TMAX + 1) * TS); this.tn = 0;
     this.count = new Uint16Array(BUCKETS + 1);
-    this.key = new Uint16Array(PMAX + CLOUDS * LUMPS);
-    this.item = new Uint16Array(PMAX + CLOUDS * LUMPS);
-    this.order = new Uint16Array(PMAX + CLOUDS * LUMPS);
+    this.key = new Uint16Array(PMAX + CLOUDS * LUMPS + BODY);
+    this.item = new Uint16Array(PMAX + CLOUDS * LUMPS + BODY);
+    this.order = new Uint16Array(PMAX + CLOUDS * LUMPS + BODY);
+    this.B = new Float32Array(BODY * BS); this.bodyI = 0; this.bodyN = 0;
+    this.wait = 0;                                // new particles are born this much later: the ball is still on its way
+    this.from = { x: 0, y: 0, z: 0, at: -1, splat: 0.4, speed: 200 };          // the last shot
+    this.inks = new Map();                        // '#rrggbb' -> rgb
 
     this.holeI = this.holeN = this.stainI = this.stainN = this.burnI = this.burnN = 0;
     this.temp = 0; this.tempWas = 0;
@@ -872,7 +1021,7 @@ export class FX {
     const room = mode === M_FLASH || mode === M_JET || mode === M_FIRE ? PMAX : PMAX - 60;
     const o = (this.pn < room ? this.pn++ : PMAX) * PS, p = this.P;
     p[o] = x; p[o + 1] = y; p[o + 2] = z; p[o + 3] = vx; p[o + 4] = vy; p[o + 5] = vz;
-    p[o + AGE] = 0; p[o + LIFE] = life; p[o + S0] = s0; p[o + S1] = s1; p[o + ROT] = rnd() * TAU; p[o + ROTV] = 0;
+    p[o + AGE] = -this.wait; p[o + LIFE] = life; p[o + S0] = s0; p[o + S1] = s1; p[o + ROT] = rnd() * TAU; p[o + ROTV] = 0;
     p[o + CR] = p[o + 13] = p[o + 14] = p[o + CA] = 1; p[o + SEED] = rnd(); p[o + CELLF] = cell + 0.9;
     p[o + DRAG] = 0; p[o + GRAV] = 0; p[o + ASP] = 1; p[o + FLOOR] = -1e9; p[o + MODE] = mode; p[o + FRESH] = 1;
     return o;
@@ -887,8 +1036,8 @@ export class FX {
   }
   _streak(type, x, y, z, vx, vy, vz, life, width) {
     const o = (this.tn < TMAX ? this.tn++ : TMAX) * TS, t = this.T;
-    t[o] = type; t[o + 1] = x; t[o + 2] = y; t[o + 3] = z; t[o + 4] = vx; t[o + 5] = vy; t[o + 6] = vz; t[o + 7] = 0; t[o + 8] = life; t[o + 9] = width;
-    t[o + 10] = 1; t[o + 11] = 0.7; t[o + 12] = 0.2; t[o + 13] = 1; t[o + 14] = rnd(); t[o + 15] = 0; t[o + 16] = 0; t[o + 17] = -1e9; t[o + 18] = 1;
+    t[o] = type; t[o + 1] = x; t[o + 2] = y; t[o + 3] = z; t[o + 4] = vx; t[o + 5] = vy; t[o + 6] = vz; t[o + 7] = -this.wait; t[o + 8] = life; t[o + 9] = width;
+    t[o + 10] = 1; t[o + 11] = 0.7; t[o + 12] = 0.2; t[o + 13] = 1; t[o + 14] = rnd(); t[o + 15] = 0; t[o + 16] = -1e9; t[o + 17] = 1;
     return o;
   }
 
@@ -900,35 +1049,62 @@ export class FX {
 
   // -------------------------------------------------------------------------------------------- guns
 
-  muzzle(pos, dir, size = 1, own = false) {
+  /** One explosion of a few hundredths of a second. The fitted device decides where the fire goes. */
+  muzzle(pos, dir, size = 1, own = false, def = null, device = 'none') {
     const x = pos.x, y = pos.y, z = pos.z, dx = dir.x, dy = dir.y, dz = dir.z;
-    const quiet = size < 0.5, far = own ? 0 : Math.hypot(x - this.cam[0], y - this.cam[1], z - this.cam[2]);
+    const quiet = size < 0.5 || device === 'suppressor', far = own ? 0 : Math.hypot(x - this.cam[0], y - this.cam[1], z - this.cam[2]);
+    const k = (def && BLAST[def.cls]) || (size >= 1.3 ? BLAST.shotgun : size < 0.8 && !quiet ? BLAST.pistol : BLAST.rifle);
+    const f0 = this.from;
+    f0.x = x; f0.y = y; f0.z = z; f0.at = this.now; f0.splat = k.splat; f0.speed = ballSpeed(def ? def.velocity : 700);
+    // A calm picture also wants a calmer flash.
+    const calm = this.settings ? 0.62 + 0.38 * clamp01(this.settings.shake / 0.7) : 1, more = (def && def.flash) || (device === 'brake' ? 1.45 : 1);
     // Somebody else's flash is what gives him away: it is drawn bigger the further off it is, and one drawing longer.
-    const s = (quiet ? 0.16 : own ? 0.27 : 0.44 * clamp(far / 6, 1, 2.6)) * Math.sqrt(size) * rr(0.85, 1.18), hold = own || quiet ? 1 : 1.5;
-    // Any vector across the bore, then a random angle around it.
+    const s = (quiet ? 0.13 : (own ? 0.35 : 0.44 * clamp(far / 6, 1, 2.6)) * k.star) * rr(0.85, 1.18) * (0.55 + 0.45 * calm), hold = own || quiet ? 1 : 1.5;
+    // Across the bore: u to the side, w up.
     const l = Math.hypot(dx, dz) || 1, ux = -dz / l, uz = dx / l, wx = -uz * dy, wy = uz * dx - ux * dz, wz = ux * dy;
     let o;
     if (!quiet) {
-      o = this._spawn(M_FLASH, A.BURST + (rnd() * 4 | 0), x + dx * 0.03, y + dy * 0.03, z + dz * 0.03, 0, 0, 0, 0.031 * hold, s, s * 1.12);
+      const star = device === 'brake' ? 0.8 : device === 'comp' ? 0.85 : 1;
+      o = this._spawn(M_FLASH, A.BURST + (rnd() * 4 | 0), x + dx * 0.03, y + dy * 0.03, z + dz * 0.03, 0, 0, 0, 0.031 * hold, s * star, s * star * 1.15);
       this._tint(o, 1, rr(0.66, 0.80), rr(0.20, 0.34));
-      const n = rnd() < 0.45 ? 2 : 1, a0 = rnd() * TAU;
-      for (let i = 0; i < n; i++) {
-        const a = a0 + i * rr(1.9, 3.4), c = Math.cos(a), e = Math.sin(a), f = rr(0.25, 0.7), q = 1 / Math.hypot(1, f), len = s * rr(0.5, 0.9);
-        o = this._spawn(M_JET, A.TONGUE + (rnd() * 2 | 0), x, y, z, (ux * c + wx * e + dx * f) * q, (wy * e + dy * f) * q, (uz * c + wz * e + dz * f) * q, 0.026 * hold, len, len);
-        this._tint(o, 1, rr(0.55, 0.7), rr(0.16, 0.28)); this.P[o + ASP] = rr(0.34, 0.5);
+      if (device === 'brake') {
+        // Two chambers: flat blades of fire out to both sides, a little backwards, the front pair bigger.
+        for (let i = 0; i < 4; i++) {
+          const e = i & 1 ? 1 : -1, b = i < 2 ? 0 : 0.035, q = (i < 2 ? 1.5 : 1.0) * s * rr(0.85, 1.2);
+          this._jet(A.JET + (rnd() * 3 | 0), x - dx * b, y - dy * b, z - dz * b, ux * e - dx * 0.24, rr(-0.10, 0.12) - dy * 0.24, uz * e - dz * 0.24, 0.036 * hold, q, rr(0.40, 0.55));
+        }
+      } else if (device === 'comp') {
+        // Slots on the top: three tongues that push the muzzle down.
+        for (let i = -1; i < 2; i++) {
+          const q = s * (i ? 0.95 : 1.3) * rr(0.85, 1.15), e = i * 0.62;
+          this._jet(A.JET + (rnd() * 3 | 0), x - dx * 0.02, y - dy * 0.02, z - dz * 0.02, wx + ux * e + dx * 0.2, wy + dy * 0.2, wz + uz * e + dz * 0.2, 0.034 * hold, q, rr(0.42, 0.55));
+        }
+      } else {
+        const n = k.petals + (rnd() < 0.5 ? 1 : 0), a0 = rnd() * TAU;
+        for (let i = 0; i < n; i++) {
+          const a = a0 + (i / n) * TAU + rr(-0.5, 0.5), c = Math.cos(a), e = Math.sin(a), f = rr(0.25, 0.8);
+          this._jet(A.TONGUE + (rnd() * 2 | 0), x, y, z, ux * c + wx * e + dx * f, wy * e + dy * f, uz * c + wz * e + dz * f, 0.028 * hold, s * rr(0.5, 0.9), rr(0.34, 0.5));
+        }
       }
     }
-    const len = s * rr(1.0, 1.6);
-    o = this._spawn(M_JET, A.TONGUE + (rnd() * 2 | 0), x, y, z, dx, dy, dz, 0.03 * hold, len, len * 1.15);
-    this._tint(o, 1, rr(0.62, 0.78), rr(0.2, 0.3), quiet ? 0.7 : 1); this.P[o + ASP] = rr(0.36, 0.56);
-    if (this.renderer) {
-      const k = quiet ? 0.45 : 1;
-      this.renderer.addLight(x + dx * 0.15, y + dy * 0.15, z + dz * 0.15, 2.3 * k, 1.55 * k, 0.72 * k, (quiet ? 2.6 : 5.6) * Math.sqrt(size), 0.055);
+    const len = s * k.ahead * rr(1.0, 1.5) * (device === 'brake' ? 0.62 : 1);
+    o = this._jet(A.TONGUE + (rnd() * 2 | 0), x, y, z, dx, dy, dz, 0.031 * hold, len, rr(0.36, 0.56) * (k === BLAST.shotgun ? 1.35 : 1));
+    if (quiet) this.P[o + CA] = 0.55;
+    // Burning grains: they outrun the flame and die at once.
+    for (let i = quiet ? 0 : this._few(k.sparks * more); i > 0; i--) {
+      const v = rr(7, 26), a = rnd() * TAU, e = rr(0.04, 0.3) * v, side = device === 'brake' && i & 1 ? sgn() * v * 0.7 : 0;
+      o = this._streak(T_SPARK, x, y, z, dx * v + (ux * Math.cos(a) + wx * Math.sin(a)) * e + ux * side, dy * v + wy * Math.sin(a) * e, dz * v + (uz * Math.cos(a) + wz * Math.sin(a)) * e + uz * side, rr(0.035, 0.13), rr(0.006, 0.012));
+      this.T[o + 11] = rr(0.62, 0.86); this.T[o + 12] = rr(0.2, 0.42);
     }
+    if (this.renderer) {
+      const q = (quiet ? 0.10 : k.light * more) * calm * rr(0.88, 1.1);
+      this.renderer.addLight(x + dx * 0.18, y + dy * 0.18, z + dz * 0.18, 2.3 * q, 1.62 * q, 0.80 * q, quiet ? 1.6 : k.reach * Math.pow(more, 0.35), quiet ? 0.035 : 0.062);
+    }
+    size *= k.smoke;
     // Gas is thrown forward and stops almost at once.
-    if (rnd() < 0.55 * this.k + 0.2) {
+    for (let i = quiet ? 1 : this._few(0.5 + 0.7 * k.smoke); i > 0; i--) {
       const v = rr(2.2, 4.2);
-      o = this._dust(x + dx * 0.08, y + dy * 0.08, z + dz * 0.08, dx * v + rr(-0.3, 0.3), dy * v + rr(0.1, 0.5), dz * v + rr(-0.3, 0.3), rr(0.28, 0.5), s * 0.35, s * rr(0.9, 1.4), GAS, own ? 0.30 : 0.5);
+      o = this._dust(x + dx * 0.08, y + dy * 0.08, z + dz * 0.08, dx * v + rr(-0.3, 0.3), dy * v + rr(0.1, 0.5), dz * v + rr(-0.3, 0.3), rr(0.28, 0.5), s * 0.35, (s + 0.1) * rr(0.9, 1.4), GAS, own ? 0.30 : 0.5);
       this.P[o + CELLF] = Math.floor(this.P[o + CELLF]) + 0.5; this.P[o + DRAG] = 8;
     }
     if (this.now - this.lastCurl > 0.16 || this.now < this.lastCurl) {
@@ -949,18 +1125,70 @@ export class FX {
     this.P[o + ROT] = rr(-0.35, 0.35); this.P[o + ROTV] = rr(-0.25, 0.25); this.P[o + ASP] = rr(1.1, 1.5); this.P[o + DRAG] = 0.5;
   }
 
-  tracer(ax, ay, az, bx, by, bz, speed = 700) {
-    const dx = bx - ax, dy = by - ay, dz = bz - az, l = Math.sqrt(dx * dx + dy * dy + dz * dz);
-    if (!(l > 0.8)) return;
-    const o = this._streak(T_TRACER, ax, ay, az, dx / l, dy / l, dz / l, l / speed + 0.085, 0.028), t = this.T;
-    t[o + 10] = 0.96; t[o + 11] = rr(0.46, 0.58); t[o + 12] = 0.14; t[o + 15] = l; t[o + 16] = speed;
+  /** A tongue of fire from (x, y, z) along (dx, dy, dz), any length of vector. */
+  _jet(cell, x, y, z, dx, dy, dz, life, len, wide) {
+    const q = 1 / (Math.sqrt(dx * dx + dy * dy + dz * dz) || 1), o = this._spawn(M_JET, cell, x, y, z, dx * q, dy * q, dz * q, life, len, len * 1.12);
+    this._tint(o, 1, rr(0.58, 0.76), rr(0.17, 0.3)); this.P[o + ASP] = wide;
+    return o;
   }
 
-  impact(x, y, z, nx, ny, nz, mat = 'concrete', big = false) {
-    const m = MATERIALS[mat] || MATERIALS.concrete, k = big ? 1.45 : 1, w = this.world;
+  /** '#rrggbb' -> three numbers, a little deeper than on the screen: it is wet. */
+  _ink(color) {
+    if (!color) return INK;
+    let c = this.inks.get(color);
+    if (!c) {
+      const v = parseInt(String(color).slice(1), 16) || 0, r = (v >> 16 & 255) / 255, g = (v >> 8 & 255) / 255, b = (v & 255) / 255, m = (r + g + b) / 3;
+      c = [clamp01(m + (r - m) * 1.08) * 0.9, clamp01(m + (g - m) * 1.08) * 0.9, clamp01(m + (b - m) * 1.08) * 0.9];
+      this.inks.set(color, c);
+    }
+    return c;
+  }
+  /** Seconds until the ball of the shot that is being worked out right now gets to a point. */
+  _late(x, y, z) {
+    const f = this.from;
+    return f.at === this.now ? Math.min(0.5, Math.hypot(x - f.x, y - f.y, z - f.z) / f.speed) : 0;
+  }
+
+  /** The ball of paint on its way from a to b. speed = that of the weapon, m/s. */
+  tracer(ax, ay, az, bx, by, bz, speed = 700, color = null) {
+    let dx = bx - ax, dy = by - ay, dz = bz - az;
+    const l = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (!(l > 0.5)) return;
+    const v = ballSpeed(speed), life = Math.min(l, 90) / v, c = this._ink(color);
+    dx *= v / l; dy *= v / l; dz *= v / l;
+    let o = this._spawn(M_BALL, A.BALL, ax, ay, az, dx, dy, dz, life, 0.036, 0.036);
+    this._tint(o, c[0], c[1], c[2]); this.P[o + ROT] = 0;
+    o = this._streak(T_SMEAR, ax, ay, az, dx, dy, dz, life, 0.034);
+    const t = this.T;
+    t[o + 10] = c[0]; t[o + 11] = c[1]; t[o + 12] = c[2]; t[o + 13] = 0.85; t[o + 15] = v * 0.0085;
+  }
+
+  /** A ball bursts on a wall: wet paint first, then what the knock takes off the wall. */
+  impact(x, y, z, nx, ny, nz, mat = 'concrete', big = false, color = null) {
+    const m = MATERIALS[mat] || MATERIALS.concrete, w = this.world, f = this.from;
+    let k = big ? 1.45 : 1;
+    const floor = this._floorUnder(x + nx * 0.25, y + ny * 0.05, z + nz * 0.25);
+    if (color) {
+      const c = this._ink(color), shot = f.at === this.now, wide = shot ? f.splat : big ? 0.48 : 0.36;
+      let dx = -nx, dy = -ny, dz = -nz;
+      if (shot) { const l = Math.hypot(x - f.x, y - f.y, z - f.z); if (l > 0.05) { dx = (x - f.x) / l; dy = (y - f.y) / l; dz = (z - f.z) / l; } }
+      this.wait = this._late(x, y, z);
+      this._splat(x, y, z, nx, ny, nz, dx, dy, dz, wide * rr(0.82, 1.2), c, 0, this.wait, floor);
+      // The crown that jumps back off the wall, and drops that go on the way the ball went.
+      let o = this._spawn(M_MARK, A.PAINT + (rnd() * S.ROUNDS | 0), x + nx * 0.05, y + ny * 0.05, z + nz * 0.05, nx * 0.9, ny * 0.9, nz * 0.9, 0.085, wide * 0.3, wide * 0.95);
+      this._tint(o, c[0], c[1], c[2], 0.95);
+      const vn = dx * nx + dy * ny + dz * nz, tx = dx - nx * vn, ty = dy - ny * vn, tz = dz - nz * vn;
+      for (let i = this._few(wide > 0.28 ? 7 : 3); i > 0; i--) {
+        const v = rr(1.2, 5), e = rr(0.4, 1);
+        o = this._streak(T_DROP, x + nx * 0.02, y + ny * 0.02, z + nz * 0.02, (nx * e + tx * 1.3 + rr(-0.6, 0.6)) * v, (ny * e + ty * 1.3 + rr(-0.3, 0.8)) * v, (nz * e + tz * 1.3 + rr(-0.6, 0.6)) * v, rr(0.18, 0.5), rr(0.009, 0.021));
+        const t = this.T, q = rr(0.8, 1.1);
+        t[o + 10] = c[0] * q; t[o + 11] = c[1] * q; t[o + 12] = c[2] * q; t[o + 16] = floor;
+      }
+      k *= 0.72;
+    }
     // The mark.
     const size = m.size * k * rr(0.85, 1.18), cell = m.mark + (rnd() * m.marks | 0);
-    this._mark(0, x, y, z, nx, ny, nz, size, m.mark === A.WOOD ? rr(-0.1, 0.1) + (rnd() < 0.5 ? Math.PI : 0) : rnd() * TAU, m.chip[0], m.chip[1], m.chip[2], 1, cell, 0);
+    this._mark(0, x, y, z, nx, ny, nz, size, m.mark === A.WOOD ? rr(-0.1, 0.1) + (rnd() < 0.5 ? Math.PI : 0) : rnd() * TAU, m.chip[0], m.chip[1], m.chip[2], 1, cell, this.wait);
 
     // Dust: one slow lump that stays, one jet along the normal.
     let n = this._few(2.2 * k);
@@ -969,7 +1197,6 @@ export class FX {
       this._dust(x + nx * 0.03, y + ny * 0.03, z + nz * 0.03, nx * v + rr(-0.5, 0.5), ny * v + rr(-0.1, 0.6), nz * v + rr(-0.5, 0.5),
         rr(0.38, 0.75) * (0.7 + 0.3 * m.puff), s, s * rr(2.6, 4.2), m.dust, 0.92);
     }
-    const floor = this._floorUnder(x + nx * 0.25, y + ny * 0.05, z + nz * 0.25);
     n = m.count ? this._few(m.count * k) : 0;
     for (let i = 0; i < n; i++) {
       const v = rr(1.2, 4.2), o = this._spawn(M_CHIP, m.bits + (rnd() * m.bitN | 0), x + nx * 0.02, y + ny * 0.02, z + nz * 0.02,
@@ -981,13 +1208,13 @@ export class FX {
     if (mat === 'metal') {
       let o = this._spawn(M_MARK, A.PING, x + nx * 0.03, y + ny * 0.03, z + nz * 0.03, 0, 0, 0, 0.11, 0.16 * k, 0.34 * k);
       this._tint(o, 0.55, 0.55, 0.6); this.P[o + ROTV] = 0;
-      n = this._few(9 * k);
+      n = this._few((color ? 3 : 9) * k);
       for (let i = 0; i < n; i++) {
         const v = rr(2.5, 8.5);
         o = this._streak(T_SPARK, x + nx * 0.02, y + ny * 0.02, z + nz * 0.02, nx * v * 0.6 + rr(-3.4, 3.4), ny * v * 0.6 + rr(-1.5, 4), nz * v * 0.6 + rr(-3.4, 3.4), rr(0.14, 0.42), rr(0.010, 0.018));
-        this.T[o + 11] = rr(0.55, 0.8); this.T[o + 12] = rr(0.1, 0.3); this.T[o + 17] = floor;
+        this.T[o + 11] = rr(0.55, 0.8); this.T[o + 12] = rr(0.1, 0.3); this.T[o + 16] = floor;
       }
-      if (this.renderer) this.renderer.addLight(x + nx * 0.1, y + ny * 0.1, z + nz * 0.1, 0.9, 0.62, 0.3, 1.5, 0.05);
+      if (this.renderer && !color) this.renderer.addLight(x + nx * 0.1, y + ny * 0.1, z + nz * 0.1, 0.9, 0.62, 0.3, 1.5, 0.05);
     } else if (w && (mat === 'glass' || mat === 'tile')) {
       const o = this._spawn(M_MARK, A.PING, x + nx * 0.02, y + ny * 0.02, z + nz * 0.02, 0, 0, 0, 0.08, 0.12 * k, 0.24 * k);
       this._tint(o, 0.6, 0.66, 0.7, 0.8);
@@ -996,41 +1223,155 @@ export class FX {
       const o = this._spawn(M_MARK, A.PING, x + nx * 0.04, y + ny * 0.04, z + nz * 0.04, 0, 0, 0, 0.085, 0.13 * k, 0.36 * k);
       this._tint(o, 0.36, 0.34, 0.34, mat === 'dirt' ? 0.55 : 0.85);
     }
+    this.wait = 0;
   }
 
-  // -------------------------------------------------------------------------------------------- ink
+  // -------------------------------------------------------------------------------------------- paint
 
-  /** A figure is hit at (x, y, z) by something flying along d: a burst, drops, stains behind and below. */
-  ink(x, y, z, dx, dy, dz, amount = 1) {
-    const l = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1, w = this.world;
+  /** Somebody is hit at (x, y, z) by a ball flying along d: a burst, a splat on the limb, spray behind and below. */
+  ink(x, y, z, dx, dy, dz, amount = 1, color = null) {
+    const l = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1, w = this.world, c = this._ink(color);
     dx /= l; dy /= l; dz /= l;
-    let o = this._spawn(M_MARK, A.POOL, x + dx * 0.05, y + dy * 0.05, z + dz * 0.05, dx * 1.4, dy * 1.4 + 0.2, dz * 1.4, 0.15, 0.13 * amount + 0.05, 0.34 * amount + 0.1);
-    this._tint(o, INK[0] * 1.35, INK[1] * 1.3, INK[2] * 1.3, 0.95);
-    o = this._dust(x + dx * 0.08, y + dy * 0.08, z + dz * 0.08, dx * 1.6, dy * 1.6 + 0.2, dz * 1.6, 0.26, 0.08, 0.26 * amount + 0.06, MIST, 0.42);
+    const late = this.wait = this._late(x, y, z), few = amount < 0.6;
+    this._stick(x, y, z, dx, dy, dz, few ? rr(0.12, 0.17) : rr(0.20, 0.27) * (0.8 + 0.2 * amount), c, late);
+    let o = this._spawn(M_MARK, A.PAINT + (rnd() * S.ROUNDS | 0), x - dx * 0.05, y - dy * 0.05, z - dz * 0.05, -dx * 0.8, 0.2, -dz * 0.8, 0.13, 0.10 * amount + 0.05, 0.34 * amount + 0.14);
+    this._tint(o, c[0], c[1], c[2], 0.95);
+    o = this._dust(x + dx * 0.08, y + dy * 0.08, z + dz * 0.08, dx * 1.6, dy * 1.6 + 0.2, dz * 1.6, 0.26, 0.08, 0.26 * amount + 0.06, c, 0.36);
 
-    const n = this._few(5 + 9 * amount), floor = this._floorUnder(x, y, z);
+    const n = this._few(4 + 9 * amount), floor = this._floorUnder(x, y, z), t = this.T;
     for (let i = 0; i < n; i++) {
-      const v = rr(3, 9), c = i < 3 ? -0.35 : 1;                  // a few drops come back towards the shooter
-      o = this._streak(T_DROP, x, y, z, (dx * c + rr(-0.42, 0.42)) * v, (dy * c + rr(-0.25, 0.55)) * v, (dz * c + rr(-0.42, 0.42)) * v, rr(0.22, 0.5), rr(0.012, 0.03));
-      const t = this.T;
-      t[o + 10] = INK[0] * rr(0.8, 1.6); t[o + 11] = INK[1]; t[o + 12] = INK[2]; t[o + 17] = floor;
+      const v = rr(2.5, 8), e = i % 3 === 0 ? -0.4 : 1, q = rr(0.75, 1.12);                  // a third comes back towards the shooter
+      o = this._streak(T_DROP, x, y, z, (dx * e + rr(-0.42, 0.42)) * v, (dy * e + rr(-0.25, 0.55)) * v, (dz * e + rr(-0.42, 0.42)) * v, rr(0.22, 0.5), rr(0.010, 0.026));
+      t[o + 10] = c[0] * q; t[o + 11] = c[1] * q; t[o + 12] = c[2] * q; t[o + 16] = floor;
     }
-    // Stains on what is behind: the stronger the hit the more of them, the further the wall the smaller.
-    const rays = amount > 1 ? 4 : amount > 0.6 ? 3 : 1;
-    for (let i = 0; i < rays; i++) {
-      const s = i ? 0.24 : 0.05;
-      let ex = dx + rr(-s, s), ey = dy + rr(-s, s) - (i === 2 ? 0.35 : 0), ez = dz + rr(-s, s);
+    // Spray on what is behind: the stronger the hit the more of it, the further the wall the wider and thinner.
+    for (let i = amount > 1 ? 3 : amount > 0.6 ? 2 : 1; i > 0; i--) {
+      const s = i > 1 ? 0.2 : 0.05;
+      let ex = dx + rr(-s, s), ey = dy + rr(-s, s) - (i === 3 ? 0.3 : 0), ez = dz + rr(-s, s);
       const q = 1 / Math.sqrt(ex * ex + ey * ey + ez * ez); ex *= q; ey *= q; ez *= q;
       if (!w.raycast(x, y, z, ex, ey, ez, 4.2, _hit)) continue;
-      const d = _hit.t, wall = Math.abs(_hit.ny) < 0.5;
-      const size = (i ? rr(0.4, 0.66) : rr(0.85, 1.15)) * (0.55 + 0.45 * Math.min(1.4, amount)) * (1 - d * 0.13);
-      this._mark(1, _hit.x, _hit.y - (wall ? size * 0.14 : 0), _hit.z, _hit.nx, _hit.ny, _hit.nz, size, wall ? rr(-0.06, 0.06) : rnd() * TAU,
-        INK[0] * rr(0.85, 1.25), INK[1], INK[2], 0.96, wall ? A.SPLAT + (rnd() * 3 | 0) : A.POOL, d / 11);
+      const d = _hit.t;
+      this._splat(_hit.x, _hit.y, _hit.z, _hit.nx, _hit.ny, _hit.nz, ex, ey, ez, (i === 1 ? rr(0.42, 0.55) + d * 0.09 : rr(0.24, 0.38)) * (0.6 + 0.4 * Math.min(1.3, amount)), c, i === 1 || d > 1.6 ? 1 : 0, late + d / 14, floor);
     }
     for (let i = amount > 0.6 ? 2 : 1; i > 0; i--) {
-      const k = rr(0.15, 0.9), px = x + dx * k + rr(-0.22, 0.22), pz = z + dz * k + rr(-0.22, 0.22);
-      if (!w.raycast(px, y, pz, 0, -1, 0, 2.6, _hit)) continue;
-      this._mark(1, _hit.x, _hit.y, _hit.z, _hit.nx, _hit.ny, _hit.nz, rr(0.2, 0.46) * (0.6 + 0.4 * amount), rnd() * TAU, INK[0], INK[1], INK[2], 0.95, A.POOL, 0.12 + _hit.t * 0.22);
+      const k = rr(0.1, 0.8), px = x + dx * k + rr(-0.22, 0.22), pz = z + dz * k + rr(-0.22, 0.22);
+      if (w.raycast(px, y, pz, 0, -1, 0, 2.6, _hit)) this._splat(_hit.x, _hit.y, _hit.z, _hit.nx, _hit.ny, _hit.nz, dx * 0.4, -1, dz * 0.4, rr(0.2, 0.42) * (0.6 + 0.4 * amount), c, i & 1, late + 0.12 + _hit.t * 0.22, floor);
+    }
+    this.wait = 0;
+  }
+
+  /** How far the wall goes on from (x, y, z) along one axis, at most `need` metres. `box` = the wall that was hit. */
+  _goesOn(x, y, z, nx, ny, nz, dx, dy, dz, need, box) {
+    if (box < 0) return need;
+    const w = this.world, i = Math.abs(dx) > 0.5 ? 0 : Math.abs(dy) > 0.5 ? 1 : 2, s = dx + dy + dz, o = box * 6 + i, c = i === 0 ? x : i === 1 ? y : z;
+    const gap = s > 0 ? w.box[o + 3] - c : c - w.box[o];
+    if (gap >= need) return need;
+    // It may go on in the next box: look a little past the edge.
+    const e = Math.max(0, gap) + 0.03;
+    return w.raycast(x + nx * 0.03 + dx * e, y + ny * 0.03 + dy * e, z + nz * 0.03 + dz * e, -nx, -ny, -nz, 0.06, _hit) ? need : Math.max(0, gap);
+  }
+
+  /**
+   * Wet paint on a surface. d = where the ball was going, size = width of the stain when hit head-on, thin = 1 for loose
+   * drops, late = seconds until it gets there. Recycles the oldest one.
+   */
+  _splat(x, y, z, nx, ny, nz, dx, dy, dz, size, c, thin, late, floor) {
+    const D = this.decals, i = TEMP + HOLES + this.stainI, o = i * 4, w = this.world, wall = Math.abs(ny) < 0.6;
+    this.stainI = (this.stainI + 1) % STAINS;
+    if (this.stainN < STAINS) this.stainN++;
+    // The same two axes across the surface as in the shader.
+    let ax = nz, ay = 0, az = -nx;
+    if (Math.abs(ny) > 0.9) { ax = ny; ay = -nx; az = 0; }
+    const q = 1 / (Math.sqrt(ax * ax + ay * ay + az * az) || 1); ax *= q; ay *= q; az *= q;
+    const bx = ny * az - nz * ay, by = nz * ax - nx * az, bz = nx * ay - ny * ax;
+    const tu = dx * ax + dy * ay + dz * az, tv = dx * bx + dy * by + dz * bz, graze = Math.min(1, Math.sqrt(tu * tu + tv * tv));
+    const fan = !thin && graze > rr(0.42, 0.66), angle = graze > 0.12 ? Math.atan2(tv, tu) + rr(-0.18, 0.18) : rnd() * TAU;
+    const stretch = 1 + (fan ? 0.55 : 0.35) * graze * graze, W = size * stretch * (fan ? 1.25 : 1), shift = fan ? W * 0.22 : 0;
+    const su = Math.cos(angle) * shift, sv = Math.sin(angle) * shift;
+    // Only thick paint on a wall runs, and not beyond the skirting board.
+    let run = wall && !thin && rnd() < 0.86 ? size * rr(0.7, 2.3) : 0;
+    if (run) run = clamp(y + sv - W * 0.3 - floor, 0, run);
+    const down = W * 0.5 + run, box = w && w.box && w.raycast(x + nx * 0.03, y + ny * 0.03, z + nz * 0.03, -nx, -ny, -nz, 0.08, _hit) ? _hit.box : -1;
+    const L = this._goesOn(x, y, z, nx, ny, nz, -ax, -ay, -az, W, box), R = this._goesOn(x, y, z, nx, ny, nz, ax, ay, az, W, box);
+    const B = this._goesOn(x, y, z, nx, ny, nz, -bx, -by, -bz, down + W * 0.5, box), U = this._goesOn(x, y, z, nx, ny, nz, bx, by, bz, W, box);
+    const cv = sv - run * 0.5, e = 1 / W;
+    D.pos[o] = x + ax * su + bx * cv; D.pos[o + 1] = y + ay * su + by * cv; D.pos[o + 2] = z + az * su + bz * cv; D.pos[o + 3] = W;
+    D.dir[o] = nx; D.dir[o + 1] = ny; D.dir[o + 2] = nz; D.dir[o + 3] = 0;
+    const v = rr(0.9, 1.06);
+    D.col[o] = c[0] * v; D.col[o + 1] = c[1] * v; D.col[o + 2] = c[2] * v; D.col[o + 3] = 0.97;
+    D.dat[o] = sketch.uTime.value + late; D.dat[o + 1] = rnd(); D.dat[o + 2] = 1 + run * e;
+    D.dat[o + 3] = A.PAINT + (thin ? S.MIST + (rnd() * S.MISTS | 0) : fan ? S.FAN + (rnd() * S.FANS | 0) : rnd() * S.ROUNDS | 0) + 0.5;
+    D.aim[o] = angle; D.aim[o + 1] = stretch; D.aim[o + 2] = run * e; D.aim[o + 3] = e;
+    D.clip[o] = (L + su) * e; D.clip[o + 1] = (R - su) * e; D.clip[o + 2] = (B + cv) * e; D.clip[o + 3] = (U - cv) * e;
+    D.touch(i, 1);
+  }
+
+  /** The instanced pieces the figures are drawn with: [mesh, centre and half size of its shape], found once. */
+  _pieces() {
+    const F = this.figures;
+    if (!F || !F.group) return null;
+    if (this.bodyOf !== F) {
+      this.bodyOf = F; this.pieces = [];
+      for (const mesh of F.group.children) {
+        if (!mesh.isInstancedMesh) continue;
+        if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+        const b = mesh.geometry.boundingBox;
+        this.pieces.push({ mesh, cx: (b.min.x + b.max.x) / 2, cy: (b.min.y + b.max.y) / 2, cz: (b.min.z + b.max.z) / 2, hx: (b.max.x - b.min.x) / 2, hy: (b.max.y - b.min.y) / 2, hz: (b.max.z - b.min.z) / 2 });
+      }
+    }
+    return this.pieces;
+  }
+  /**
+   * Paint that stays on the piece of a body it hit, a ball flying along d. It is kept in the frame of that drawn piece,
+   * so it follows the figure through everything it does.
+   */
+  _stick(x, y, z, dx, dy, dz, size, c, late) {
+    const list = this._pieces();
+    if (!list) return;
+    let best = 0.12, which = -1, inst = 0, u = 0, v = 0, w = 0;
+    for (let k = 0; k < list.length; k++) {
+      const q = list[k], m = q.mesh.instanceMatrix.array, n = q.mesh.count;
+      for (let i = 0; i < n; i++) {
+        const o = i * 16, px = x - m[o + 12], py = y - m[o + 13], pz = z - m[o + 14];
+        if (px * px + py * py + pz * pz > 0.2) continue;
+        const sx = m[o] * m[o] + m[o + 1] * m[o + 1] + m[o + 2] * m[o + 2], sy = m[o + 4] * m[o + 4] + m[o + 5] * m[o + 5] + m[o + 6] * m[o + 6], sz = m[o + 8] * m[o + 8] + m[o + 9] * m[o + 9] + m[o + 10] * m[o + 10];
+        const lx = Math.sqrt(sx), ly = Math.sqrt(sy), lz = Math.sqrt(sz);
+        if (!(Math.min(q.hx * lx, q.hy * ly, q.hz * lz) > 0.018)) continue;          // eyes, straps and whatever is not drawn now
+        const a = (px * m[o] + py * m[o + 1] + pz * m[o + 2]) / sx - q.cx, b = (px * m[o + 4] + py * m[o + 5] + pz * m[o + 6]) / sy - q.cy, e = (px * m[o + 8] + py * m[o + 9] + pz * m[o + 10]) / sz - q.cz;
+        const ca = clamp(a, -q.hx, q.hx), cb = clamp(b, -q.hy, q.hy), ce = clamp(e, -q.hz, q.hz), d = Math.hypot((a - ca) * lx, (b - cb) * ly, (e - ce) * lz);
+        if (d < best) { best = d; which = k; inst = i; u = ca + q.cx; v = cb + q.cy; w = ce + q.cz; }
+      }
+    }
+    if (which < 0) return;
+    const m = list[which].mesh.instanceMatrix.array, o = inst * 16, b = this.B, e = this.bodyI * BS;
+    this.bodyI = (this.bodyI + 1) % BODY;
+    b[e] = 1; b[e + 1] = which; b[e + 2] = inst; b[e + 3] = u; b[e + 4] = v; b[e + 5] = w;
+    // It faces where the ball came from, in the turned but not stretched frame of the piece.
+    for (let a = 0; a < 3; a++) { const q = o + a * 4, s = 1 / (Math.hypot(m[q], m[q + 1], m[q + 2]) || 1); b[e + 6 + a] = -(dx * m[q] + dy * m[q + 1] + dz * m[q + 2]) * s; }
+    b[e + 9] = size; b[e + 10] = c[0]; b[e + 11] = c[1]; b[e + 12] = c[2]; b[e + 13] = this.now + late; b[e + 14] = rnd(); b[e + 15] = A.PAINT + (rnd() * S.ROUNDS | 0);
+    b[e + 16] = x; b[e + 17] = y; b[e + 18] = z; b[e + 19] = 0;
+  }
+  /** Where the paint on people is now. A figure that jumped to another place is a new one: it starts clean. */
+  _moveBody() {
+    const list = this._pieces(), b = this.B, c = this.cam;
+    this.bodyN = 0;
+    if (!list) return;
+    for (let i = 0; i < BODY; i++) {
+      const e = i * BS;
+      if (!b[e]) continue;
+      const M = list[b[e + 1]].mesh, m = M.instanceMatrix.array, o = b[e + 2] * 16, u = b[e + 3], v = b[e + 4], w = b[e + 5];
+      b[e + 19] = 0;
+      if (b[e + 2] >= M.count) { b[e] = 0; continue; }
+      const r0 = Math.hypot(m[o], m[o + 1], m[o + 2]), r1 = Math.hypot(m[o + 4], m[o + 5], m[o + 6]), r2 = Math.hypot(m[o + 8], m[o + 9], m[o + 10]);
+      if (r1 < 1e-4 || r0 < 1e-4 || r2 < 1e-4) continue;                  // not drawn right now
+      const p = b[e + 6] / r0, q = b[e + 7] / r1, s = b[e + 8] / r2;
+      const nx = m[o] * p + m[o + 4] * q + m[o + 8] * s, ny = m[o + 1] * p + m[o + 5] * q + m[o + 9] * s, nz = m[o + 2] * p + m[o + 6] * q + m[o + 10] * s;
+      const x = m[o + 12] + m[o] * u + m[o + 4] * v + m[o + 8] * w, y = m[o + 13] + m[o + 1] * u + m[o + 5] * v + m[o + 9] * w, z = m[o + 14] + m[o + 2] * u + m[o + 6] * v + m[o + 10] * w;
+      if (Math.abs(x - b[e + 16]) + Math.abs(y - b[e + 17]) + Math.abs(z - b[e + 18]) > 2.5) { b[e] = 0; continue; }
+      b[e + 16] = x; b[e + 17] = y; b[e + 18] = z;
+      const vx = c[0] - x, vy = c[1] - y, vz = c[2] - z, d = Math.hypot(vx, vy, vz) || 1;
+      b[e + 19] = b[e + 13] <= this.now ? smoothstep(-0.35, 0.1, (nx * vx + ny * vy + nz * vz) / d) : 0;
+      this.bodyN++;
     }
   }
 
@@ -1056,11 +1397,10 @@ export class FX {
     return half;
   }
 
-  /** set: 0 bullet marks, 1 ink stains, 2 scorch marks. The oldest mark of its own set is replaced. */
+  /** set: 0 scuffs, 2 scorch marks. The oldest mark of its own set is replaced. */
   _mark(set, x, y, z, nx, ny, nz, size, rot, r, g, b, a, cell, delay) {
     let i;
     if (set === 0) { i = TEMP + this.holeI; this.holeI = (this.holeI + 1) % HOLES; if (this.holeN < HOLES) this.holeN++; }
-    else if (set === 1) { i = TEMP + HOLES + this.stainI; this.stainI = (this.stainI + 1) % STAINS; if (this.stainN < STAINS) this.stainN++; }
     else { i = TEMP + HOLES + STAINS + this.burnI; this.burnI = (this.burnI + 1) % BURNS; if (this.burnN < BURNS) this.burnN++; }
     this._putMark(i, x, y, z, nx, ny, nz, this._fit(x, y, z, nx, ny, nz, size * 0.45) / 0.45, rot, r, g, b, a, cell, sketch.uTime.value + delay);
     this.decals.touch(i, 1);
@@ -1070,7 +1410,7 @@ export class FX {
     d.pos[o] = x; d.pos[o + 1] = y; d.pos[o + 2] = z; d.pos[o + 3] = size;
     d.dir[o] = nx; d.dir[o + 1] = ny; d.dir[o + 2] = nz; d.dir[o + 3] = rot;
     d.col[o] = r; d.col[o + 1] = g; d.col[o + 2] = b; d.col[o + 3] = a;
-    d.dat[o] = born; d.dat[o + 1] = rnd(); d.dat[o + 2] = 1; d.dat[o + 3] = cell;
+    d.dat[o] = born; d.dat[o + 1] = rnd(); d.dat[o + 2] = 1; d.dat[o + 3] = cell + 0.5;
   }
   _floorUnder(x, y, z) { const f = this.world ? this.world.floorBelow(x, y, z, 6) : -Infinity; return f > -1e8 ? f : -1e9; }
 
@@ -1102,8 +1442,13 @@ export class FX {
   }
 
   /** pos / quat: where the origin of the magazine part of the weapon model is right now, in world space. */
-  dropMag(pos, vel, quat, weaponId) {
-    let info = this.magGeo.get(weaponId);
+  dropMag(pos, vel, quat, weaponId, geometry = null) {
+    const key = geometry || weaponId;          // the geometry tells an extended magazine from a plain one
+    let info = this.magGeo.get(key);
+    if (!info && geometry) {
+      if (!geometry.boundingBox) geometry.computeBoundingBox();
+      info = this._magInfo(geometry); this.magGeo.set(key, info);
+    }
     if (!info) {
       info = this.plainMag;
       try {
@@ -1198,7 +1543,7 @@ export class FX {
     for (let i = this._few(16); i > 0; i--) {
       const v = rr(4, 11), a = rnd() * TAU, e = rr(0.05, 1.2);
       o = this._streak(T_SPARK, x, y + 0.08, z, Math.cos(a) * Math.cos(e) * v, Math.sin(e) * v, Math.sin(a) * Math.cos(e) * v, rr(0.2, 0.55), rr(0.012, 0.02));
-      this.T[o + 11] = 0.86; this.T[o + 12] = 0.4; this.T[o + 17] = y;
+      this.T[o + 11] = 0.86; this.T[o + 12] = 0.4; this.T[o + 16] = y;
     }
     if (this.renderer) this.renderer.addLight(x, y + 0.5, z, 3, 2.9, 2.5, 15, 0.2);
   }
@@ -1237,7 +1582,7 @@ export class FX {
     for (let i = this._few(22); i > 0; i--) {
       const a = rnd() * TAU, e = rr(0.1, 1.3), v = rr(6, 17);
       o = this._streak(T_SPARK, x, y + 0.15, z, Math.cos(a) * Math.cos(e) * v, Math.sin(e) * v, Math.sin(a) * Math.cos(e) * v, rr(0.25, 0.7), rr(0.016, 0.03));
-      this.T[o + 11] = rr(0.45, 0.75); this.T[o + 12] = 0.14; this.T[o + 17] = floor;
+      this.T[o + 11] = rr(0.45, 0.75); this.T[o + 12] = 0.14; this.T[o + 16] = floor;
     }
     o = this._spawn(M_MARK, A.RING, x, y + 0.5, z, 0, 0, 0, 0.2, 0.8, 7.5);
     this._tint(o, 0.45, 0.45, 0.5, 0.8);
@@ -1391,6 +1736,7 @@ export class FX {
     this.holeI = this.holeN = this.stainI = this.stainN = this.burnI = this.burnN = 0;
     this.decals.pos.fill(0); this.decals.touch(0, DMAX);
     this.blobN = 0; this.tempWas = 0;
+    this.B.fill(0); this.bodyI = this.bodyN = 0; this.from.at = -1;
     for (let i = 0; i < 4; i++) this.rings[i * 5 + 3] = -1;
     for (const c of this.clouds) c.on = false;
     this.cloudN = 0;
@@ -1415,6 +1761,7 @@ export class FX {
     this._moveParticles(dt);
     this._moveStreaks(dt);
     this._moveClouds(dt);
+    this._moveBody();
     const st = this.stats;
     st.awake = this._moveCases(this.brass, dt) + this._moveCases(this.hulls, dt) + this._moveMags(dt);
     this._keepMotes(tier === 2 ? 34 : tier === 1 ? 16 : 0);
@@ -1443,7 +1790,9 @@ export class FX {
     for (let i = 0; i < this.pn;) {
       const o = i * PS;
       // A new effect is always shown once as it was born, however long the frame.
-      if (p[o + FRESH]) { p[o + FRESH] = 0; i++; continue; }
+      const fresh = p[o + FRESH] === 1;
+      p[o + FRESH] = 0;
+      if (fresh && p[o + AGE] >= 0) { i++; continue; }
       const age = (p[o + AGE] += dt);
       if (age >= p[o + LIFE]) {
         const last = --this.pn * PS;
@@ -1470,10 +1819,9 @@ export class FX {
   _moveStreaks(dt) {
     const t = this.T;
     for (let i = 0; i < this.tn;) {
-      const o = i * TS;
-      const fresh = t[o + 18] === 1 && t[o] !== T_TRACER;
-      t[o + 18] = 0;
-      if (fresh) { i++; continue; }
+      const o = i * TS, fresh = t[o + 17] === 1;
+      t[o + 17] = 0;
+      if (fresh && t[o + 7] >= 0) { i++; continue; }
       t[o + 7] += dt;
       if (t[o + 7] >= t[o + 8]) {
         const last = --this.tn * TS;
@@ -1481,12 +1829,12 @@ export class FX {
         continue;
       }
       i++;
-      if (t[o] === T_TRACER) continue;
-      t[o + 5] -= G * dt;
+      if (t[o + 7] < 0) continue;
+      if (t[o] !== T_SMEAR) t[o + 5] -= G * dt;
       t[o + 1] += t[o + 4] * dt; t[o + 2] += t[o + 5] * dt; t[o + 3] += t[o + 6] * dt;
-      if (t[o + 2] < t[o + 17]) {
+      if (t[o + 2] < t[o + 16]) {
         if (t[o] === T_DROP) { t[o + 7] = t[o + 8]; continue; }
-        t[o + 2] = t[o + 17] + 0.004; t[o + 5] *= -0.42; t[o + 4] *= 0.6; t[o + 6] *= 0.6;
+        t[o + 2] = t[o + 16] + 0.004; t[o + 5] *= -0.42; t[o + 4] *= 0.6; t[o + 6] *= 0.6;
       }
     }
   }
@@ -1560,6 +1908,17 @@ export class FX {
         key[n] = k; item[n++] = PMAX + i * LUMPS + j; count[k]++;
       }
     }
+    if (this.bodyN) {
+      const b = this.B;
+      for (let i = 0; i < BODY; i++) {
+        const o = i * BS;
+        if (!b[o] || b[o + 19] < 0.02) continue;
+        const d = (b[o + 16] - c[0]) * c[9] + (b[o + 17] - c[1]) * c[10] + (b[o + 18] - c[2]) * c[11];
+        if (d < 0.15) continue;
+        const k = Math.min(BUCKETS - 1, Math.sqrt(d) * 56 | 0);
+        key[n] = k; item[n++] = PMAX + CLOUDS * LUMPS + i; count[k]++;
+      }
+    }
     // Far buckets first.
     let sum = 0;
     for (let k = BUCKETS - 1; k >= 0; k--) { const m = count[k]; count[k] = sum; sum += m; }
@@ -1568,7 +1927,7 @@ export class FX {
     let w = 0;
     for (let i = 0; i < n && w < DRAWN - 1; i++) {
       const id = order[i];
-      w = id < PMAX ? this._putParticle(w, id * PS) : this._putLump(w, id - PMAX);
+      w = id < PMAX ? this._putParticle(w, id * PS) : id < PMAX + CLOUDS * LUMPS ? this._putLump(w, id - PMAX) : this._putBody(w, (id - PMAX - CLOUDS * LUMPS) * BS);
     }
     if (fog > 0.01) {
       w = this._put(w, c[0] + c[9] * 0.2, c[1] + c[10] * 0.2, c[2] + c[11] * 0.2, 1.6, 0, 0.80, 0.80, 0.83, fog, 0, 0.3, 1, A.VEIL);
@@ -1614,6 +1973,9 @@ export class FX {
     } else if (mode === M_FLASH) {
       // Two drawings: the full star, then a smaller one with other spikes.
       if (u > 0.52) { cell = A.BURST + ((Math.floor(cell) - A.BURST + 1) & 3) + 0.9; size *= 0.72; rot += 0.5; g *= 0.86; b *= 0.7; }
+    } else if (mode === M_BALL) {
+      // Never smaller than a few pixels, or nobody would see it cross a yard.
+      size = Math.max(size, d * 0.0072); rot = 0;
     } else if (mode === M_CHIP) {
       a *= clamp01((1 - u) * 5);
     } else if (mode === M_MARK) {
@@ -1641,6 +2003,13 @@ export class FX {
     return this._put(w, x, y, z, size, rot, r, g, b, a, gone, p[o + SEED], asp, cell);
   }
 
+  _putBody(w, o) {
+    const b = this.B, c = this.cam, x = b[o + 16], y = b[o + 17], z = b[o + 18];
+    // Lifted towards the eye by the thickness of the limb, so the round limb does not cut into it.
+    const vx = c[0] - x, vy = c[1] - y, vz = c[2] - z, k = Math.min(0.045, 0.3 * Math.hypot(vx, vy, vz)) / (Math.hypot(vx, vy, vz) || 1), grow = 0.55 + 0.45 * smooth01((this.now - b[o + 13]) / 0.08);
+    return this._put(w, x + vx * k, y + vy * k, z + vz * k, b[o + 9] * grow, b[o + 14] * TAU, b[o + 10], b[o + 11], b[o + 12], 0.97 * b[o + 19], 0, b[o + 14], 1, b[o + 15] + 0.5);
+  }
+
   _putLump(w, k) {
     const q = this.clouds[(k / LUMPS) | 0], j = k % LUMPS, p = q.p, o = j * 5, s = q.o, e = j * 8, c = this.cam;
     const x = p[o], y = p[o + 1], z = p[o + 2], r = p[o + 3];
@@ -1659,22 +2028,15 @@ export class FX {
     for (let i = 0; i < this.tn; i++) {
       const o = i * TS, type = t[o], age = t[o + 7], life = t[o + 8], q = n * 4;
       let a = t[o + 13];
-      if (type === T_TRACER) {
-        const len = t[o + 15], fly = len / t[o + 16], head = age / fly;
-        l.pos[q] = t[o + 1]; l.pos[q + 1] = t[o + 2]; l.pos[q + 2] = t[o + 3];
-        l.dir[q] = t[o + 4]; l.dir[q + 1] = t[o + 5]; l.dir[q + 2] = t[o + 6];
-        l.dat[q] = head; l.dat[q + 2] = len;
-        if (age > fly) a *= 1 - (age - fly) / (life - fly);
-        if (smoky) { const k = Math.min(1, head) * len; a *= 1 - this.smokeBlocks(c[0], c[1], c[2], t[o + 1] + t[o + 4] * k, t[o + 2] + t[o + 5] * k, t[o + 3] + t[o + 6] * k); }
-      } else {
-        const v = Math.sqrt(t[o + 4] * t[o + 4] + t[o + 5] * t[o + 5] + t[o + 6] * t[o + 6]) || 1, k = 1 / v;
-        const len = clamp(v * (type === T_DROP ? 0.016 : 0.022), type === T_DROP ? 0.025 : 0.02, 0.4);
-        l.dir[q] = t[o + 4] * k; l.dir[q + 1] = t[o + 5] * k; l.dir[q + 2] = t[o + 6] * k;
-        l.pos[q] = t[o + 1] - l.dir[q] * len; l.pos[q + 1] = t[o + 2] - l.dir[q + 1] * len; l.pos[q + 2] = t[o + 3] - l.dir[q + 2] * len;
-        l.dat[q] = 0; l.dat[q + 2] = len;
-        a *= clamp01((1 - age / life) * 4);
-        if (smoky) a *= 1 - this.smokeBlocks(c[0], c[1], c[2], t[o + 1], t[o + 2], t[o + 3]);
-      }
+      if (age < 0) continue;
+      const v = Math.sqrt(t[o + 4] * t[o + 4] + t[o + 5] * t[o + 5] + t[o + 6] * t[o + 6]) || 1, k = 1 / v;
+      const len = type === T_SMEAR ? Math.min(t[o + 15], v * age) : clamp(v * (type === T_DROP ? 0.016 : 0.022), type === T_DROP ? 0.025 : 0.02, 0.4);
+      if (len < 0.01) continue;
+      l.dir[q] = t[o + 4] * k; l.dir[q + 1] = t[o + 5] * k; l.dir[q + 2] = t[o + 6] * k;
+      l.pos[q] = t[o + 1] - l.dir[q] * len; l.pos[q + 1] = t[o + 2] - l.dir[q + 1] * len; l.pos[q + 2] = t[o + 3] - l.dir[q + 2] * len;
+      l.dat[q] = 0; l.dat[q + 2] = len;
+      if (type !== T_SMEAR) a *= clamp01((1 - age / life) * 4);
+      if (smoky) a *= 1 - this.smokeBlocks(c[0], c[1], c[2], t[o + 1], t[o + 2], t[o + 3]);
       if (a < 0.02) continue;
       l.pos[q + 3] = t[o + 9];
       if (type === T_DROP) {
@@ -1694,7 +2056,7 @@ export class FX {
     for (const b of [this.decals, this.soft, this.lines]) { this.scene.remove(b.mesh); b.g.dispose(); b.mesh.material.dispose(); }
     for (const s of [this.brass, this.hulls]) { this.scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh.dispose(); }
     for (const m of this.mags) this.scene.remove(m.mesh);
-    this.plainMag.geometry.dispose(); this.atlas.dispose();
+    this.plainMag.geometry.dispose(); this.atlas.dispose(); this.paint.dispose();
   }
 }
 
@@ -1705,4 +2067,3 @@ const DIRTY = [0.80, 0.77, 0.72];
 const SOOT = [0.55, 0.54, 0.53];
 const SMOKE = [0.88, 0.88, 0.905];
 const INK = [0.34, 0.045, 0.06];
-const MIST = [0.58, 0.20, 0.21];

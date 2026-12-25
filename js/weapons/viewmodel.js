@@ -6,6 +6,7 @@
 //   2. The weapon pose = hip / aim / sprint / wall blend + the action pose through a mass spring + layered springs
 //      (look inertia, body motion, breathing) + recoil that turns around the shoulder or the wrist
 //      + the free-aim angle, which is applied last and without any lag.
+//      Recoil is described at FEEL below: shove, rise, knock of the closing action, wander of a long burst.
 //   3. Moving parts are posed, then the hands are solved onto them, so contact is exact by construction.
 //   4. Arms and fingers are swept tubes in ONE dynamic mesh (one draw call).
 // Cancelling: the weapon goes through springs anyway; hands and part channels keep their current offset and velocity
@@ -13,7 +14,7 @@
 //
 // All timelines, poses and curves are original work for GRAFIT.
 //
-// Beyond the contract: setLaser(on), switchMode(), setColor(hex), camera (THREE.Camera for casings and dropped
+// Beyond the contract: getLight(outPos, outDir) -> bool (the fitted torch, view space), setLaser(on), switchMode(), setColor(hex), camera (THREE.Camera for casings and dropped
 // magazines; taken from fx.renderer when present, otherwise from the shared sketch uniforms), dispose().
 // camKick: angles are already multiplied by settings.shake; x, y, z are raw metres (the player camera scales them).
 
@@ -21,8 +22,8 @@ import * as THREE from 'three';
 import {
   clamp, clamp01, lerp, damp, approach, smooth01, smoothstep, minJerk, Spring, Spring3, solveTwoBone, fbm1, noise1, rng, DEG, TAU, PI,
 } from '../core/math.js';
-import { WEAPONS, MELEE, THROWABLES, modsOf, tunedDef } from './defs.js';
-import { buildWeapon, movePart, setBeltRounds, preloadWeapons } from './models.js';
+import { WEAPONS, MELEE, THROWABLES, modsOf, tunedDef, drift } from './defs.js';
+import { buildWeapon, getWeaponModel, movePart, setBeltRounds, preloadWeapons } from './models.js';
 import { sketchMaterial, inkMaterial, sketch } from '../render/materials.js';
 
 const V3 = THREE.Vector3, Q4 = THREE.Quaternion;
@@ -61,8 +62,51 @@ const SHAPES = {
   open: S(0.22, 0.34, 0.22, 0.28, 0.40, 0.26, 0.36, 0.46, 0.30, 0.08, 0.40, 0.55, 0.25),
   over: S(0.85, 0.85, 0.42, 0.90, 0.90, 0.45, 0.95, 0.92, 0.46, 0.02, 0.95, 0.10, 0.45),
   ball: S(0.72, 0.82, 0.52, 0.78, 0.88, 0.54, 0.82, 0.92, 0.55, 0.10, 0.92, 0.35, 0.60),
+  stub: S(0.16, 0.42, 0.34, 1.12, 1.30, 0.66, 1.26, 1.38, 0.70, 0.04, 0.60, 0.40, 0.40),
   pencil: S(0.95, 1.10, 0.60, 1.20, 1.35, 0.72, 1.28, 1.40, 0.75, 0.01, 0.80, 0.20, 0.80),
 };
+
+// ------------------------------------------------------------------------------------------ recoil
+//
+// One shot, in the order in which it is felt (measured on the drawn weapon with T.kicks in test/viewmodel.js):
+//   0-35 ms    the weapon is shoved straight back into the shoulder and the muzzle rises, a little later than the shove
+//   ~60 ms     the slide or bolt runs home and knocks the muzzle forward and down again
+//   50-90 ms   elbows, right shoulder and the support hand follow
+//   to 0.3 s   the return, with one swing past the rest position
+// The angles of rig.def.recoil are the drawn peak of a well held weapon (brace 0.8). A loose hold multiplies the rise by
+// up to 1.55 and the sideways and rolling part by up to 2.3, and slows the return down to 0.7; a braced one takes 0.85,
+// 0.7 and 1.06. In a burst the shooter leans in (up to 30 % less per shot when braced) while the whole weapon climbs to
+// a plateau and then wanders along defs.drift(id, n): the same way in every burst, so it can be learnt.
+//
+// hit / push = attack of rise and shove (Hz), zeta = swing past the rest, back = drawn shove / recoil.back, lift = share
+// of the shove that goes up, body = how much the upper body and the camera take, arms = reaction of the elbows.
+const FEEL = {
+  pistol: { hit: 15, push: 18, zeta: 0.50, back: 1.05, lift: 0.50, body: 0.85, arms: 1.0 },
+  smg: { hit: 16, push: 19, zeta: 0.50, back: 1.25, lift: 0.08, body: 0.75, arms: 1.0 },
+  rifle: { hit: 15, push: 18, zeta: 0.48, back: 1.20, lift: 0.06, body: 0.95, arms: 1.0 },
+  shotgun: { hit: 14.5, push: 18, zeta: 0.46, back: 0.86, lift: 0.10, body: 1.6, arms: 0.8 },
+  marksman: { hit: 14.5, push: 18, zeta: 0.47, back: 1.08, lift: 0.07, body: 1.25, arms: 0.8 },
+  sniper: { hit: 14, push: 18, zeta: 0.45, back: 0.90, lift: 0.08, body: 1.7, arms: 0.8 },
+  lmg: { hit: 16, push: 18, zeta: 0.50, back: 1.35, lift: 0.04, body: 1.2, arms: 1.3 },
+};
+// The handwriting of each weapon: twist (+ rolls the top to the left, share of recoil.roll), snap (speed of the attack),
+// knock (how hard the closing action pitches the muzzle down, share of the rise).
+const HAND = {
+  szpak: [0.45, 1.10, 0.20], dzieciol: [0.75, 0.92, 0.27], kruk: [0.95, 0.95, 0], kos: [-0.55, 1.10, 0.18],
+  jaskolka: [0.35, 1.05, 0.18], wrobel: [-0.40, 1.15, 0.14], kawka: [0.70, 0.86, 0.36],
+  sokol: [0.45, 1.05, 0.22], jastrzab: [-0.85, 0.92, 0.32], orlik: [0.30, 1.0, 0.18], myszolow: [0.65, 0.95, 0.26],
+  puchacz: [0.50, 1.0, 0], bocian: [-0.75, 0.94, 0.30], dudek: [0.95, 1.05, 0],
+  krogulec: [0.40, 1.0, 0.20], orzel: [0.55, 1.0, 0], zuraw: [-0.40, 1.05, 0.30], bielik: [0.60, 0.95, 0.30],
+};
+/** Velocity that makes a resting spring swing out to `peak`. */
+function punch(s, peak) { const z = s.zeta, r = Math.sqrt(1 - z * z); s.v += peak * TAU * s.freq * Math.exp(z / r * Math.acos(z)); }
+/** Peak of a follower that chases a decaying unit step. */
+function peakOf(f0, z0, f1, z1) {
+  const T = new Spring(f0, z0), F = new Spring(f1, z1);
+  T.x = 1; let pk = 0;
+  for (let i = 0; i < 300; i++) { T.step(0.001, 0); F.step(0.001, T.x); pk = Math.max(pk, F.x); }
+  return pk;
+}
 
 // ------------------------------------------------------------------------------------------ poses
 // [x, y, z] metres of the weapon origin (web of the right hand), [pitch, yaw, roll] degrees. +roll = top to the left.
@@ -192,7 +236,9 @@ function buildFrames(rig) {
       [s, -Math.sin(r) * 0.8, -c], [0, Math.cos(r), -Math.sin(r)], 'grip');
     R.grip.grip = 1;
   }
-  // Left hand at rest.
+  // Left hand at rest. T = where its thumb lies: tip, then the direction in which the knuckle bends out (weapon space).
+  let T = null;
+  const gx = -gw;
   const foreNode = P.pump || (style === 'break' ? P.barrels : root);
   if (D.support === 'under') {
     const w = D.foreWidth / 2, g = A.gripL;
@@ -200,22 +246,39 @@ function buildFrames(rig) {
     // Thinner handguards need fingers that close further.
     const tight = 1 + clamp(0.0225 - w, 0, 0.012) * 26;
     L.fore.shape = SHAPES.under.map((v, i) => (i < 9 ? v * tight : v));
+    T = [[-w - 0.0085, g.y + 0.024, g.z - 0.042], [-0.8, 0.5, 0]];
+  } else if (D.support === 'angled') {
+    // The palm lies on the slope and pushes back: the hand of the plain handguard, tipped by the angle of the slope.
+    const g = A.gripL, w = D.foreWidth / 2;
+    L.fore = F(root, [g.x - 0.0215, g.y - 0.001, g.z + 0.016], [0.80, 0.28, -0.53], [-0.56, 0.56, -0.61], 'under');
+    L.fore.shape = SHAPES.under.map((v, i) => (i < 9 ? v * 1.24 : v));
+    T = [[-w - 0.0085, g.y + 0.036, g.z - 0.046], [-0.8, 0.5, 0]];
+  } else if (D.support === 'stubby') {
+    // Two fingers close round the knob, the index finger points along the handguard.
+    const g = A.gripL, w = D.foreWidth / 2;
+    L.fore = F(root, [g.x - 0.0175, g.y - 0.007, g.z + 0.022], [-0.16, 0.12, -0.98], [-0.06, 0.99, 0.13], 'stub');
+    T = [[-w - 0.0085, g.y + 0.032, g.z - 0.040], [-0.8, 0.5, 0]];
   } else if (D.support === 'foregrip') {
     const g = A.gripL;
-    L.fore = F(root, [g.x - 0.0165, g.y, g.z + 0.010], [-0.40, 0.18, -0.92], [0, 1, 0.12], 'post');
+    L.fore = F(root, [g.x - 0.0175, g.y, g.z + 0.019], [-0.24, 0.17, -0.96], [0, 1, 0.12], 'post');
   } else {
-    const g = A.gripL;
-    L.fore = F(root, [g.x - 0.0150, g.y + 0.002, g.z + 0.012], [0.22, -0.42, -0.88], [-0.05, 0.86, -0.42], 'wrap');
+    // High on the frame, heel of the hand in the gap on the left panel, wrist rolled forward.
+    const g = A.gripL, wheel = style === 'cylinder';
+    L.fore = F(root, [g.x - 0.0150, g.y + (wheel ? 0.004 : 0.008), g.z + 0.012], [0.22, wheel ? -0.44 : -0.54, wheel ? -0.87 : -0.81], [-0.05, wheel ? 0.86 : 0.80, wheel ? -0.42 : -0.52], 'wrap');
+    // Pistol: both thumbs point at the target below the slide. Revolver: thumb over thumb, well behind the cylinder.
+    T = wheel ? [[gx - 0.0175, -0.013, -0.064], [-0.8, 0.6, 0.1]] : [[gx - 0.0085, -0.007, -0.090], [-0.8, 0.5, 0.2]];
   }
+  if (T) L.fore.thumb = { p: new V3(...T[0]), pole: new V3(...T[1]), node: foreNode };
   L.fore.grip = 2;
 
   // Magazine: the hand rides on the mesh, wherever the magazine goes.
   if (P.mag) {
-    const bb = P.mag.geometry.boundingBox, r = P.mag.userData.rest, ax = P.mag.userData.axis;
+    const bb = P.mag.geometry.boundingBox, U = P.mag.userData, r = U.rest, ax = U.axis;
+    const bot = r.y + (U.base === undefined ? bb.min.y : U.base);
     const cx = r.x + (bb.min.x + bb.max.x) / 2, w = (bb.max.x - bb.min.x) / 2;
     const up = [-ax.x, -ax.y, -ax.z];
     if (style === 'pistol') {
-      const base = r.y + bb.min.y, z = r.z + (bb.min.y * (ax.z / ax.y)) + (id === 'kos' ? 0.008 : 0.006);
+      const base = bot, z = r.z + ((bot - r.y) * (ax.z / ax.y)) + (id === 'kos' ? 0.008 : 0.006);
       L.mag = F(P.mag, [cx - 0.004, base - 0.004, z + 0.016], [0.42, 0.42, -0.80], [-0.88, 0.10, -0.40], 'pinch');
       L.push = F(P.mag, [cx - 0.004, base - 0.001, z + 0.014], [0.50, 0.12, -0.86], [-0.86, 0.02, -0.50], 'flat');
     } else if (style === 'belt') {
@@ -223,10 +286,12 @@ function buildFrames(rig) {
       L.mag = F(P.mag, [cx - w - 0.003, y, z + 0.014], [-0.10, 0.30, -0.94], [0, 1, 0.3], 'mag');
       L.push = F(P.mag, [cx - 0.01, r.y + bb.min.y - 0.002, z + 0.01], [0.50, 0.15, -0.85], [-0.86, 0, -0.5], 'flat');
     } else {
-      const g = A.magGrip, low = Math.max(g.y, r.y + bb.min.y + 0.035);
-      L.mag = F(P.mag, [cx - w - 0.0025, low, g.z + 0.014], [-0.16, 0.42, -0.88], up, 'mag');
-      const bz = g.z + (r.y + bb.min.y - g.y) * (ax.z / ax.y) * 0.6;
-      L.push = F(P.mag, [cx - 0.003, r.y + bb.min.y - 0.002, bz + 0.012], [0.46, 0.20, -0.86], [-0.88, 0.05, -0.46], 'flat');
+      const g = A.magGrip, low = Math.max(g.y, bot + 0.035);
+      const bz = g.z + (bot - g.y) * (ax.z / ax.y) * 0.6;
+      // Fast magazines are torn out by the loop: two fingers through it from the left, the thumb on the floor plate.
+      L.mag = U.loop ? F(P.mag, [cx - 0.0215, bot - 0.020, bz + 0.016], [0.52, 0.10, -0.85], [-0.42, 0.86, -0.28], 'hook')
+        : F(P.mag, [cx - w - 0.0025, low, g.z + 0.014], [-0.16, 0.42, -0.88], up, 'mag');
+      L.push = F(P.mag, [cx - 0.003, bot - (U.loop ? 0.014 : 0.002), bz + 0.012], [0.46, 0.20, -0.86], [-0.88, 0.05, -0.46], 'flat');
     }
   }
   // Charging handle: the hand on the side where the handle sticks out.
@@ -841,9 +906,13 @@ export class ViewModel {
     this.lookR = new Spring3(4, 0.6); this.lookP = new Spring3(4, 0.6);
     this.moveP = new Spring3(3.4, 0.62); this.moveR = new Spring3(3.4, 0.62);
     this.bodyP = new Spring3(5, 0.42); this.bodyR = new Spring3(5.5, 0.42);
-    this.kickT = new Spring3(3.5, 0.72); this.kickF = new Spring3(12.5, 0.78);        // pitch, yaw, roll: target and follower
-    this.backT = new Spring(4, 0.75); this.backF = new Spring(13, 0.78);
+    this.kickT = new Spring3(3.5, 0.5); this.kickF = new Spring3(15, 0.85);        // pitch, yaw, roll: target and follower
+    this.backT = new Spring(4, 0.5); this.backF = new Spring(18, 0.85);
+    this.roam = new Spring3(2.6, 0.7); this.roamP = 0; this.roamY = 0; this.roamR = 0;   // where a long burst has taken the weapon
+    this.run = 0; this.leanIn = 0; this.brace = 0.7;
+    this.jolt = new Spring(5.2, 0.42); this.slip = new Spring(8, 0.6);                    // elbows and support hand answer late
     this.camR = new Spring3(3, 0.8); this.camP = new Spring3(3.4, 0.62);
+    this.camS = new Spring3(8, 0.5); this.camB = new Spring(2.5, 0.6);                    // the sharp rap and the long push
     this.trig = new Spring(22, 0.9);
     this.pose = new Float32Array(6); this.goal = new Float32Array(6); this.tmp6 = new Float32Array(6);
     this.chan = new Float32Array(NCH); this.chOff = new Float32Array(NCH); this.chPrev = new Float32Array(NCH); this.chT = 1;
@@ -852,7 +921,7 @@ export class ViewModel {
     this.yawR = 0; this.pitR = 0; this.ax = 0; this.az = 0; this.pvx = 0; this.pvz = 0;
     this.t = 0; this.phase = 0; this.phaseErr = 0; this.stepAmp = 1; this.gait = 0; this.breathPh = 0; this.exert = 0;
     this.act = null; this.actT = 0; this.actDur = 1; this.evI = 0; this.actName = ''; this.empty = false;
-    this.shells = 0; this.tubeK = 1; this.hol = 0; this.holFrom = 0; this.holTo = 0; this.holT = 0; this.holDur = 0; this.drawDur = 0.4;
+    this.slew = 0; this.shells = 0; this.tubeK = 1; this.hol = 0; this.holFrom = 0; this.holTo = 0; this.holT = 0; this.holDur = 0; this.drawDur = 0.4;
     this.cycT = 9; this.cycDur = 0.08; this.cycN = 0; this.ejectDue = false; this.closeDue = false; this.open = 0; this.openTo = 0;
     this.lastShot = 9; this.shotGap = 0.1; this.drumT = 1; this.beltT = 1; this.beltN = 10; this.hammer = 1; this.hammerTo = 1;
     this.magOn = true; this.roundsOn = true; this.objOn = false; this.fall = { on: false, p: new V3(), v: new V3(), q: new Q4(), w: 0, obj: false };
@@ -884,7 +953,7 @@ export class ViewModel {
 
   _rig(id, at) {
     if (!WEAPONS[id]) throw new Error('viewmodel: unknown weapon ' + id);
-    const a = at || {}, def = a.muzzle ? tunedDef(id, a) : WEAPONS[id];
+    const a = { grip: 'none', mag: 'std', ...at }, def = a.muzzle ? tunedDef(id, a) : WEAPONS[id];
     const key = id + '|' + (a.sight || '') + '|' + (a.suppressor ? 1 : 0) + (a.laser ? 1 : 0) + (a.light ? 1 : 0) + (a.muzzle ? '|' + a.muzzle + '|' + a.grip + '|' + a.mag : '');
     let rig = this.rigs.get(key);
     if (rig) return rig;
@@ -916,11 +985,11 @@ export class ViewModel {
     rig.heft = clamp((m - 0.8) / 6.6, 0, 1);
     rig.actF = clamp(6.6 * Math.pow(m, -0.26), 3.9, 7);
     rig.pivot = rig.long ? A.stock.clone() : new V3(0, -0.055, 0.075);
-    // Scale of the recoil target so that the drawn peak equals the figure in defs.
-    const T = new Spring(def.recoil.rec * 0.56, 0.72), F = new Spring(12.5, 0.78);
-    T.x = 1; let pk = 0;
-    for (let i = 0; i < 300; i++) { T.step(0.001, 0); F.step(0.001, T.x); pk = Math.max(pk, F.x); }
-    rig.kick = 1 / pk; rig.recF = def.recoil.rec * 0.56;
+    // Scale of the recoil targets so that the drawn peaks equal the figures in defs (times FEEL.back).
+    const fe = rig.feel = FEEL[def.cls], hw = HAND[id];
+    rig.twist = hw[0]; rig.knock = hw[2]; rig.side = drift(id, 0) > 0 ? 1 : -1;
+    rig.hitF = fe.hit * hw[1]; rig.pushF = fe.push * hw[1]; rig.recF = def.recoil.rec * 0.56;
+    rig.kick = 1 / peakOf(rig.recF, fe.zeta, rig.hitF, 0.85); rig.shove = fe.back / peakOf(rig.recF * 1.12, fe.zeta, rig.pushF, 0.85);
     rig.shot = 60 / def.rpm;
     rig.auto = !def.cycle && !P.cylinder && !P.barrels;
     rig.holds = !!HOLDS_OPEN[id];
@@ -930,8 +999,9 @@ export class ViewModel {
     // Things carried by the left hand.
     if (P.mag) {
       const u = P.mag.userData, pistol = def.reload.style === 'pistol';
-      rig.mag = carrier(rig, P.mag, rig.root, u.rest, u.axis, u.travel, new V3(-0.075, -0.360, -0.150), euler(pistol ? 18 : 8, 18, -14), new V3(pistol ? -0.030 : -0.050, -0.045, 0.012));
-      rig.magBottom = P.mag.geometry.boundingBox.min.y;
+      // A longer magazine is carried lower, so that it comes up from below the picture like the plain one.
+      const more = Math.max(0, getWeaponModel(id).parts.mag.geometry.boundingBox.min.y - P.mag.geometry.boundingBox.min.y);
+      rig.mag = carrier(rig, P.mag, rig.root, u.rest, u.axis, u.travel, new V3(-0.075, -0.360 - more * 0.55, -0.150), euler(pistol ? 18 : 8, 18, -14), new V3(pistol ? -0.030 : -0.050, -0.045, 0.012));
     }
     if (def.reload.style === 'tube') rig.obj = carrier(rig, P.shell, rig.root, new V3(A.port.x, A.port.y + 0.012, A.port.z - 0.052), new V3(0, -0.42, 0.91).normalize(), 0.085, new V3(-0.110, -0.315, -0.200), euler(20, -20, 0), new V3(-0.03, -0.03, 0));
     if (def.reload.style === 'break') { const u = P.rounds.userData; rig.obj = carrier(rig, P.shell, P.barrels, u.rest, u.axis, u.travel + 0.008, new V3(-0.100, -0.400, -0.120), euler(20, -20, 0), new V3(-0.03, 0.05, 0.02)); }
@@ -951,7 +1021,9 @@ export class ViewModel {
     const f = rig.freq;
     this.lookR.tune(f, 0.58); this.lookP.tune(f * 0.95, 0.62); this.moveP.tune(f * 0.82, 0.6); this.moveR.tune(f * 0.82, 0.58);
     this.bodyP.tune(clamp(f * 1.25, 3.6, 7), 0.42); this.bodyR.tune(clamp(f * 1.3, 3.8, 7.4), 0.40);
-    this.kickT.tune(rig.recF, 0.72); this.backT.freq = rig.recF * 1.08;
+    this.kickT.tune(rig.recF, rig.feel.zeta); this.backT.zeta = rig.feel.zeta;
+    this.kickF.tune(rig.hitF, 0.85); this.backF.freq = rig.pushF;
+    this.run = 0; this.roamP = this.roamY = this.roamR = 0;
     for (let i = 0; i < 6; i++) this.act6[i].freq = rig.actF;
     this.cycT = 9; this.ejectDue = this.closeDue = false; this.open = this.openTo = 0; this.lastShot = 9; this.drumT = 1; this.beltT = 1;
     this.magOn = true; this.roundsOn = true; this.objOn = false; this.fall.on = false; this.knifeOn = false; this.nadeOn = false;
@@ -991,20 +1063,32 @@ export class ViewModel {
     if (!rig) return;
     const r = rig.def.recoil, p = this.p0, last = !!(shot && shot.last);
     if (this.act && (this.act.soft || this.actName === 'check' || this.actName === 'finish')) this._play('settle', 0.25);
-    const hip = 1 - this.adsAmount;
-    const k = DEG * rig.kick * (1 - 0.15 * p.crouch) * (1 + 0.18 * hip) * rng.range(0.88, 1.12);
-    // Rapid fire stacks up only so far: the shoulder starts to push back.
-    const room = clamp01(1.5 - Math.abs(this.kickT.a.x) / (r.pitch * DEG * rig.kick * 2.6 + 1e-6));
-    this.kickT.a.x += r.pitch * k * room;
-    this.kickT.b.x = clamp(this.kickT.b.x + r.yaw * k * (rng.range(-1, 1) * 0.9 - 0.12), -r.yaw * DEG * 3.2, r.yaw * DEG * 3.2);
-    this.kickT.c.x = clamp(this.kickT.c.x + r.roll * k * (rng.range(-1, 1) * 0.75 + 0.25), -r.roll * DEG * 2.4, r.roll * DEG * 2.4);
-    this.backT.x = Math.min(this.backT.x + r.back * rig.kick * rng.range(0.9, 1.1), r.back * 2.2);
-    // The body takes a softer and later share.
-    const c = 0.30 * DEG / 0.424 * TAU * 3;
-    const soft = r.pitch > 3 ? 0.62 : 1;
-    this.camR.kick(r.pitch * c * soft * rng.range(0.85, 1.1), r.yaw * c * rng.range(-0.7, 0.7), r.roll * c * rng.range(-0.8, 0.8));
-    this.camP.kick(0, -r.back * 1.2, r.back * 7);
-    this.bodyR.kick(0, 0, r.roll * DEG * rng.range(-3, 3));
+    const F = rig.feel, b = this.brace, loose = 1 - b;
+    this.run = this.lastShot < Math.max(0.24, rig.shot * 2.2) ? this.run + 1 : 0;
+    const n = this.run, long = rig.shot < 0.2 ? clamp01(n / 5) : 0;
+    // The first round surprises the shooter; from the second one on the body leans into the weapon.
+    // Machine pistols have so little time between two rounds that the hand never lets go of the first kick.
+    const v = DEG * (n === 0 ? 1.12 : (1 - (0.05 + 0.27 * b) * Math.min(1, n / 4)) * (rig.shot < 0.065 && !rig.long ? 0.66 : 1)) * rng.range(0.92, 1.08);
+    this.leanIn += (1 - this.leanIn) * (rig.shot < 0.2 ? 0.24 : 0.12);
+    const up = r.pitch * v * lerp(1.55, 0.85, b), wide = v * lerp(2.3, 0.7, b);
+    this.kickT.a.x = Math.min(this.kickT.a.x + up * rig.kick, r.pitch * DEG * rig.kick * 2.1);
+    this.kickT.b.x = clamp(this.kickT.b.x - r.yaw * wide * rig.kick * (rig.side * 0.5 + rng.range(-0.5, 0.5)), -r.yaw * DEG * 3.2, r.yaw * DEG * 3.2);
+    this.kickT.c.x = clamp(this.kickT.c.x + r.roll * wide * rig.kick * (rig.twist + rng.range(-0.28, 0.28)), -r.roll * DEG * 3.4, r.roll * DEG * 3.4);
+    const shove = r.back * v / DEG * lerp(0.92, 1.08, b);
+    this.backT.x = Math.min(this.backT.x + shove * rig.shove, r.back * rig.shove * 2);
+    if (long > 0) {
+      // Climb to a plateau, then wander: aimed and still about 0.4 degrees, from the hip 1.5, on the run 2.5 and more.
+      const q = drift(rig.id, n), far = Math.pow(loose, 1.35), rp = r.pitch < 1.5 ? r.pitch : 1.5 + (r.pitch - 1.5) * 0.35;
+      this.roamP = rp * DEG * (0.10 + 2.0 * far) * (1 - Math.exp(-n / 3.2)) * (1 + 0.35 * clamp01((n - 5) / 4) * drift(rig.id, n * 0.7 + 9));
+      this.roamY = -(r.yaw * 0.6 + rp * 0.5) * DEG * (0.12 + 3.2 * far) * q * long;
+      this.roamR = -Math.min(r.roll, 1.4) * DEG * (0.10 + 1.7 * far) * q * long;
+    }
+    // The chest takes a softer share: a short rap, then a push that a heavy cartridge makes long.
+    const B = F.body, c = v / DEG;
+    punch(this.camS.a, soft(r.pitch * 0.13 * B * c, 0.9) * DEG); punch(this.camS.b, -r.yaw * 0.16 * B * DEG * (rig.side * 0.5 + rng.range(-0.5, 0.5)));
+    punch(this.camS.c, r.roll * 0.20 * B * DEG * (rig.twist + rng.range(-0.3, 0.3)));
+    punch(this.camR.a, soft(r.pitch * 0.20 * B * c, 1.7) * DEG); punch(this.camR.c, r.roll * 0.16 * B * DEG * rig.twist);
+    punch(this.camP.c, shove * 0.42 * B); punch(this.camP.b, -shove * 0.10 * B); punch(this.camB, shove * 0.30 * B);
     this.shotGap = this.lastShot; this.lastShot = 0; this.trig.v += 9;
     this.fidget = Math.max(this.fidget, 2.5);
     if (rig.auto) {
@@ -1049,7 +1133,7 @@ export class ViewModel {
   shellLoaded() {
     if (this.actName !== 'tubeShell' && this.actName !== 'tubeLast') return;
     const want = 0.72 * this.actDur;
-    if (Math.abs(this.actT - want) < 0.12) this.actT += clamp(want - this.actT, -0.012, 0.012);
+    if (Math.abs(this.actT - want) < 0.12) this.slew = clamp(want - this.actT, -0.012, 0.012);
   }
   cancelReload() {
     const rig = this.rig;
@@ -1118,6 +1202,17 @@ export class ViewModel {
     outDir.set(0, 0, -1).applyQuaternion(this.wquat);
   }
 
+  /** Lens of the fitted torch and its beam in view space, exactly as drawn in the last update. False without a torch. */
+  getLight(outPos, outDir) {
+    const rig = this.rig, a = rig ? rig.anchors.light : null;
+    if (!a) { this.getShot(outPos, outDir); return false; }
+    outPos.copy(a); outDir.set(0, 0, -1);
+    const on = rig.parts.barrels;                      // clamped to barrels that break open
+    if (on) { outPos.sub(on.userData.rest).applyQuaternion(on.quaternion).add(on.position); outDir.applyQuaternion(on.quaternion); }
+    outPos.applyQuaternion(this.wquat).add(this.wpos); outDir.applyQuaternion(this.wquat);
+    return true;
+  }
+
   dispose() {
     this.group.removeFromParent();
     this.arms.geometry.dispose(); this.dot.geometry.dispose(); this.dot.material.dispose();
@@ -1171,7 +1266,9 @@ export class ViewModel {
     switch (k) {
       case 's': this._sound(a, b); break;
       case 'hit': this._hit(a); break;
-      case 'drop': this._dropMag(a, b); break;
+      case 'drop': this._dropMag(a, b);
+        // The next magazine takes the place of the thrown one within the same frame, or the hand would follow it into the vest.
+        if (a) this.actT = Math.max(this.actT, 0.2346 * this.actDur); break;
       case 'swap': this.magOn = true; this.fall.on = false; this.roundsGone = false; this.roundsOn = true; if (P.belt) { this.beltN = 0; } break;
       case 'shut': this._shut(); this.hammer = this.hammerTo = 1; break;
       case 'free': this.openTo = 0; this.open = 0; this.hammer = this.hammerTo = 1; break;
@@ -1231,7 +1328,7 @@ export class ViewModel {
     _wv.x -= side; _wv.y += up; _wv.applyQuaternion(this.wquat);
     if (this.fx && this.fx.dropMag) {
       this._world(_p, _q); this._worldVel(_wv);
-      this.fx.dropMag(_p, _wv, _q, rig.id);
+      this.fx.dropMag(_p, _wv, _q, rig.id, M.geometry);   // the geometry says which size it is
       this.magOn = false;
     } else { const f = this.fall; f.on = true; f.obj = false; f.p.copy(_p); f.q.copy(_q); f.v.copy(_wv); f.w = rng.range(-3, 3); }
   }
@@ -1271,7 +1368,8 @@ export class ViewModel {
     }
     if (this.act) {
       if (this.act.soft && (P_busy(p) || this.adsAmount > 0.25 && this.actName !== 'mode' || p.sprint > 0.3)) this._play('settle', 0.25);
-      this.actT += dt;
+      const s = this.slew * (1 - Math.exp(-14 * dt));    // spread out: at full speed the hand covers 5 mm in a millisecond
+      this.slew -= s; this.actT += dt + s;
       this._events();
       if (this.act && this.actT >= this.actDur) this._finish();
     }
@@ -1393,14 +1491,26 @@ export class ViewModel {
     }
     this.loosen = damp(this.loosen, 0, 5, dt);
 
-    // --- recoil: hard follower chasing a slower, slightly springy return
+    // --- recoil: hard follower chasing a slower, springy return; under it the slow wander of a burst
+    const want = p.brace === undefined ? clamp01(0.34 + 0.46 * e + 0.2 * crouch - 0.3 * clamp01(speed / 3.5) - (ground ? 0 : 0.4)) : p.brace;
+    this.brace = damp(this.brace, want * (1 - 0.6 * this.loosen), 16, dt);
+    const back = lerp(0.70, 1.06, this.brace) * rig.recF, hot = this.run > 0 && this.lastShot < rig.shot * 1.5 + 0.05;
+    this.kickT.a.freq = this.kickT.b.freq = this.kickT.c.freq = back; this.backT.freq = back * 1.12;
     this.kickT.step(dt); this.backT.step(dt, 0);
     this.kickF.step(dt, this.kickT.x, this.kickT.y, this.kickT.z); this.backF.step(dt, this.backT.x);
+    const rf = hot ? 3.2 : 1.5 + 0.9 * this.brace, R3 = this.roam;
+    R3.a.freq = R3.b.freq = R3.c.freq = rf;
+    R3.step(dt, hot ? this.roamP : 0, hot ? this.roamY : 0, hot ? this.roamR : 0);
+    if (this.lastShot > 0.22) this.leanIn = damp(this.leanIn, 0, 3.4, dt);
+    // Leaning in: the weapon is driven forward against the kick; held loosely it pushes the arms back instead.
+    const li = this.leanIn * this.brace;
+    B[2] += -0.011 * li + 0.012 * this.leanIn * (1 - this.brace); B[1] -= 0.004 * li * hip; B[3] -= 0.5 * DEG * li * hip;
+    this.jolt.step(dt, this.backF.x * rig.feel.arms); this.slip.step(dt, this.backF.x);
     const S = rig.pivot;
     _q.setFromEuler(_e.set(B[3], B[4], B[5]));
-    _q2.setFromEuler(_e.set(this.kickF.x, this.kickF.y, this.kickF.z));
+    _q2.setFromEuler(_e.set(this.kickF.x + R3.x, this.kickF.y + R3.y, this.kickF.z + R3.z));
     _p.copy(S).applyQuaternion(_q2); _p2.copy(S).sub(_p); _p2.z += this.backF.x;
-    if (!rig.long) { _p2.y += this.backF.x * 0.55; }
+    _p2.y += this.backF.x * rig.feel.lift;
     _p2.applyQuaternion(_q);
     this.wpos.set(B[0], B[1], B[2]).add(_p2);
     this.wquat.copy(_q).multiply(_q2);
@@ -1429,7 +1539,9 @@ export class ViewModel {
     if (this.closeDue && this.cycT >= this.cycDur) {
       // The mass of the bolt or slide runs into its stop and tips the muzzle down again.
       this.closeDue = false;
-      const r = def.recoil; this.kickF.kick(-r.pitch * DEG * 5.5, rng.range(-1, 1) * r.yaw * DEG * 3, rng.range(-1, 1) * r.roll * DEG * 4); this.backF.kick(-r.back * 5);
+      const r = def.recoil, k = rig.knock * rng.range(0.9, 1.1);
+      punch(this.kickF.a, -r.pitch * DEG * k); punch(this.kickF.c, -r.roll * DEG * k * 0.7 * rig.twist); punch(this.backF, -r.back * rig.feel.back * k * 1.2);
+      punch(this.camS.a, -r.pitch * DEG * k * 0.10 * rig.feel.body);
     }
     if (this.openTo > this.open) { if (this.cycT > this.cycDur * 0.34) this.open = 1; } else if (this.open > this.openTo) this.open = Math.max(this.openTo, this.open - dt / 0.038);
     const act = Math.max(cyc, this.open);
@@ -1626,7 +1738,11 @@ export class ViewModel {
       const f = this.fidgetT < 0.9 ? Math.sin(this.fidgetT / 0.9 * PI) : 0;
       const a = f * f * (h.s > 0 ? 0.10 : 0.34) + this.loosen * 0.25;
       open = Math.max(open, a);
-      if (h.s < 0) { _p.x += f * f * 0.004 * this.fidgetA; _p.z += f * f * 0.010 * this.fidgetB; _p.y -= f * f * 0.004; }
+      if (h.s < 0) {
+        _p.x += f * f * 0.004 * this.fidgetA; _p.z += f * f * 0.010 * this.fidgetB; _p.y -= f * f * 0.004;
+        // The support hand has its own mass: the handguard slides a few millimetres through it before it comes along.
+        if (this.rig.long) _p.addScaledVector(_p2.set(0, 0, -1).applyQuaternion(this.wquat), clamp((this.backF.x - this.slip.x) * 0.45, -0.007, 0.010) * hold);
+      }
     }
     h.hold = hold;
 
@@ -1666,7 +1782,9 @@ export class ViewModel {
     // Shoulder, protracted when the target is far (the shoulder itself is behind the lens).
     this._h2v(h, WRIST[0], WRIST[1], WRIST[2], h.wr, 0);
     const W = h.wr, S = h.sh;
-    let sx = SHOULDER_X * s, sy = SHOULDER_Y, sz = SHOULDER_Z;
+    // Recoil arrives in the arms last: the shoulder behind the stock gives way, the elbows swing down, out and back.
+    const jo = this.jolt.x;
+    let sx = SHOULDER_X * s, sy = SHOULDER_Y + jo * 0.15, sz = SHOULDER_Z + jo * (s > 0 ? 0.65 : 0.25);
     let dx = W[0] - sx, dy = W[1] - sy, dz = W[2] - sz, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     const want = REACH * 0.965;
     if (d > want) { const k = (d - want) / d; sx += dx * k; sy += dy * k; sz += dz * k; }
@@ -1680,7 +1798,8 @@ export class ViewModel {
     fy *= d;
     const px = 0.62 * s + fx * d * 0.85, py = -0.78 + fy * (fy > 0 ? 0.22 : 0.85), pz = 0.12 + fz * d * 0.85, k = 1 - Math.exp(-16 * dt);
     const P = h.pole; P.x += (px - P.x) * k; P.y += (py - P.y) * k; P.z += (pz - P.z) * k;
-    solveTwoBone(sx, sy, sz, W[0], W[1], W[2], UPPER, FORE, P.x, P.y, P.z, _ik);
+    const jk = clamp(jo * 11, -0.45, 0.45);
+    solveTwoBone(sx, sy, sz, W[0], W[1], W[2], UPPER, FORE, P.x + s * jk * 0.8, P.y - jk * 0.35, P.z + jk, _ik);
     h.el[0] = _ik[0]; h.el[1] = _ik[1]; h.el[2] = _ik[2];
     _j[0] = sx; _j[1] = sy; _j[2] = sz; _j[3] = _ik[0]; _j[4] = _ik[1]; _j[5] = _ik[2]; _j[6] = W[0]; _j[7] = W[1]; _j[8] = W[2];
     A.sweep(t0, _j, 0, 0.3, 1);
@@ -1711,18 +1830,21 @@ export class ViewModel {
     this._h2v(h, x, y, z, _j, 3);
     ca = Math.cos(ab * 0.35); x -= Math.sin(op + fl) * ca * tl[1]; y += Math.sin(ab * 0.35) * tl[1]; z -= Math.cos(op + fl) * ca * tl[1];
     this._h2v(h, x, y, z, _j, 6);
-    if (s > 0 && h.hold > 0.01) this._rightThumb(h, rig, tl);
+    if (h.hold > 0.01) { if (s > 0) this._rightThumb(h, rig, tl); else if (rig.frames.L.fore.thumb) this._leftThumb(h, rig.frames.L.fore.thumb, tl); }
     A.sweep(t0 + 5, _j, ux, uy, uz);
   }
 
   /** Index finger of the shooting hand: straight along the frame when running, on the trigger otherwise. */
   _indexFinger(h, rig, l) {
     const tr = rig.anchors.trigger, w = h.hold;
-    const safe = clamp01(smooth01(this.p0.sprint) + (this.act && !this.act.soft && this.actName !== 'cycle' && this.actName !== 'settle' ? 1 : 0));
-    this.safe = damp(this.safe, safe, 12, this.dt);
-    const k = this.safe, gw = rig.dims.gripWidth / 2;
+    // It lies on the trigger only while aiming or shooting; a pull brings it there at once.
+    const busy = this.act && !this.act.soft && this.actName !== 'cycle' && this.actName !== 'settle';
+    const safe = busy || this.p0.sprint > 0.3 || (this.lastShot > 0.9 && this.p0.ads < 0.35) ? 1 : 0;
+    this.safe = damp(this.safe, safe, safe ? 7 : this.lastShot < 0.1 ? 60 : 14, this.dt);
+    const k = this.safe, gw = rig.dims.gripWidth / 2, wheel = rig.parts.drum ? 1 : 0;
     // On the trigger the tip crosses to the left side; along the frame it lies above the guard on the right.
-    _p.set(lerp(-0.004, gw + 0.004, k), tr.y + lerp(0.001, 0.021, k), tr.z + lerp(-0.0085 + this.press * 0.005, -0.030, k));
+    // Beside a revolver it stops short of the gap in front of the cylinder, where hot gas comes out.
+    _p.set(lerp(-0.004, gw + 0.004 - wheel * 0.003, k), tr.y + lerp(0.001, 0.021 - wheel * 0.010, k), tr.z + lerp(-0.0085 + this.press * 0.005, -0.030 + wheel * 0.018, k));
     _p.applyQuaternion(this.wquat).add(this.wpos);
     // Bend outwards (to the right of the weapon), then curl in.
     _p2.set(0.75, 0.10, -0.60).applyQuaternion(this.wquat);
@@ -1737,10 +1859,22 @@ export class ViewModel {
   _rightThumb(h, rig, l) {
     const w = h.hold, t = this.chan[CH.thumb], gw = rig.dims.gripWidth / 2, B = rig.anchors.boltRelease;
     const wrap = rig.dims.support === 'wrap' ? 1 : 0;
-    _p.set(-gw - 0.006, lerp(-0.006, 0.004, wrap), lerp(-0.030, -0.042, wrap));
+    // Pistols: straight forward along the frame, above the other thumb. Revolver: curled down under it.
+    if (rig.parts.drum) _p.set(-gw - 0.0055, -0.017, -0.035); else _p.set(-gw - 0.0065, lerp(-0.006, 0.010, wrap), lerp(-0.030, -0.052, wrap));
     if (t > 0) { const k = Math.min(1, t); _p2.set(-gw - 0.004, lerp(0.004, 0.012, wrap), -0.046); if (t > 1) { _p3.set(Math.min(B.x, -gw) - 0.005, B.y + 0.002, Math.max(B.z, -0.066)); _p2.lerp(_p3, t - 1); } _p.lerp(_p2, k); }
     _p.applyQuaternion(this.wquat).add(this.wpos);
     _p2.set(-0.45, 0.85, 0.30).applyQuaternion(this.wquat);
+    solveTwoBone(_j[0], _j[1], _j[2], _p.x, _p.y, _p.z, l[0], l[1], _p2.x, _p2.y, _p2.z, _ik);
+    for (let i = 0; i < 6; i++) _j[3 + i] += (_ik[i] - _j[3 + i]) * w;
+  }
+
+  /** Left thumb on its place beside the handguard or the frame. */
+  _leftThumb(h, th, l) {
+    const w = h.hold;
+    _p.copy(th.p);
+    for (let n = th.node; n !== this.rig.root; n = n.parent) _p.sub(n.userData.rest).applyQuaternion(n.quaternion).add(n.position);
+    _p.applyQuaternion(this.wquat).add(this.wpos);
+    _p2.copy(th.pole).applyQuaternion(this.wquat);
     solveTwoBone(_j[0], _j[1], _j[2], _p.x, _p.y, _p.z, l[0], l[1], _p2.x, _p2.y, _p2.z, _ik);
     for (let i = 0; i < 6; i++) _j[3 + i] += (_ik[i] - _j[3 + i]) * w;
   }
@@ -1752,9 +1886,11 @@ export class ViewModel {
     // The chest turns a little towards the work of the hands.
     const A = this.act6, w = this.act && !this.act.soft ? 1 : 0.5;
     this.camR.step(dt, clamp(-Math.abs(A[1].x) * 0.10 - A[3].x * 0.018, -0.02, 0.02) * w, clamp(A[4].x * 0.03, -0.015, 0.015) * w, clamp(A[5].x * 0.028, -0.02, 0.02) * w);
-    this.camP.step(dt, 0, 0, 0);
-    k.pitch = soft(this.camR.x, 3 * DEG) * sh; k.yaw = soft(this.camR.y, 1.6 * DEG) * sh; k.roll = soft(this.camR.z, 2.2 * DEG) * sh;
-    k.x = soft(this.camP.x, 0.03); k.y = soft(this.camP.y, 0.05); k.z = soft(this.camP.z, 0.05);
+    // In a burst the head goes down to the stock and forward, and stays there until the shooting stops.
+    const li = this.leanIn * this.brace;
+    this.camP.step(dt, 0, -0.004 * li, -0.014 * li); this.camS.step(dt); this.camB.step(dt, 0);
+    k.pitch = soft(this.camR.x + this.camS.x + this.roam.x * 0.16, 3 * DEG) * sh; k.yaw = soft(this.camR.y + this.camS.y + this.roam.y * 0.16, 1.6 * DEG) * sh; k.roll = soft(this.camR.z + this.camS.z + this.roam.z * 0.2, 2.4 * DEG) * sh;
+    k.x = soft(this.camP.x, 0.03); k.y = soft(this.camP.y, 0.05); k.z = soft(this.camP.z + this.camB.x, 0.06);
     void p;
   }
 

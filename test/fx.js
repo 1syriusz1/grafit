@@ -123,14 +123,14 @@ const T = window.T = {
   atlas() { const a = fx.atlas.image; out.width = out.height = Math.min(innerWidth, innerHeight); cx.drawImage(a, 0, 0, out.width, out.height); return errors.slice(0, 3); },
   clear() { fx.clear(); nades.clear(); return T; },
   /** Fires one round from o along d, the way the game does it. */
-  gun(o, d, { size = 1, own = false, speed = 880, kind = 'rifle', big = false, body = false } = {}) {
+  gun(o, d, { size = 1, own = false, speed = 880, kind = 'rifle', big = false, body = false, color = '#c8402f', def = null, device = 'none' } = {}) {
     const l = Math.hypot(d.x, d.y, d.z); d.x /= l; d.y /= l; d.z /= l;
-    fx.muzzle(o, d, size, own);
+    fx.muzzle(o, d, size, own, def, device);
     if (!own) fx.shell(V(o.x - d.x * 0.4, o.y, o.z - d.z * 0.4), V(-d.z * 2 + Math.random() * 0.8 - 0.4, 1.6, d.x * 2 + Math.random() * 0.8 - 0.4), kind);
     const h = world.raycast(o.x, o.y, o.z, d.x, d.y, d.z, 60, hit, 'bullets');
-    if (h) fx.impact(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.mat, big);
-    fx.tracer(o.x, o.y, o.z, hit.x, hit.y, hit.z, speed);
-    if (body) fx.ink(o.x + d.x * 3, o.y, o.z + d.z * 3, d.x, d.y, d.z, 1);
+    if (h) fx.impact(hit.x, hit.y, hit.z, hit.nx, hit.ny, hit.nz, hit.mat, big, color);
+    fx.tracer(o.x, o.y, o.z, hit.x, hit.y, hit.z, speed, color);
+    if (body) fx.ink(o.x + d.x * 3, o.y, o.z + d.z * 3, d.x, d.y, d.z, 1, color);
     guns++;
     return h;
   },
@@ -173,3 +173,86 @@ const T = window.T = {
 };
 T.pose(0, 1.6, 2);
 T.ready = R.warmup().then(() => { T.step(2); T.isReady = true; });
+
+// ------------------------------------------------------------------ still pictures: fx.html?scene=paint (also for a headless browser)
+const COLOURS = ['#c8402f', '#2f6fb0', '#3f8f4a', '#d8a020'];
+const DEF = (cls, velocity = 700, flash = 1) => ({ cls, velocity, flash });
+const SCENES = {
+  /** Splats of every class, straight on and at a flat angle, two seconds after the hit. */
+  paint() {
+    T.pose(-2.2, 1.45, -5.4, 0, -0.02);
+    ['pistol', 'smg', 'rifle', 'marksman', 'sniper'].forEach((cls, i) => { T.gun(V(-4.4 + i * 1.1, 1.6, -5), V(0, 0.06, -1), { def: DEF(cls), color: COLOURS[i % 4] }); T.sim(1); });
+    for (let i = 0; i < 9; i++) { T.gun(V(-2, 1.4, -5), V((Math.random() - 0.5) * 0.3, -0.12 + (Math.random() - 0.5) * 0.3, -1), { def: DEF('shotgun'), color: COLOURS[0] }); }
+    T.gun(V(-9, 1.3, -7.4), V(1, 0, -0.13), { def: DEF('rifle'), color: COLOURS[1] }); T.gun(V(3, 2.4, -7.2), V(-1, -0.35, -0.2), { def: DEF('rifle'), color: COLOURS[2] });
+    T.sim(130); T.shot();
+  },
+  /** One splat: the ball arrives, it bursts, it runs. */
+  drip() { T.pose(0.2, 1.4, -6.6, 0, -0.05); T.gun(V(1.4, 1.4, -4), V(-0.35, 0.05, -1), { def: DEF('marksman'), color: COLOURS[0] }); T.strip([0, 0.02, 0.04, 0.08, 0.15, 0.4, 1, 2.5], { cols: 4 }); },
+  /** The ball crossing the yard, 120 pictures a second. */
+  flight() {
+    T.pose(-2.4, 1.62, 2, -0.12, -0.03); T.gun(V(-2.15, 1.42, 1.1), V(0.16, 0.02, -1), { def: DEF('rifle'), color: COLOURS[1], own: true });
+    T.gun(V(5, 1.5, -3), V(-1, 0, -0.45), { def: DEF('pistol', 370), color: COLOURS[0] });
+    T.strip([0, 0.0167, 0.025, 0.033, 0.05, 0.0667], { cols: 2, dt: 1 / 120, crop: [0.25, 0.3, 0.8, 0.65] });
+  },
+  /** The ball itself, seen from the side, one picture per 1/120 s. */
+  ball() { T.pose(0, 1.5, 2, 0, 0); fx.tracer(-3, 1.6, -1, 4, 1.4, -1, 370, COLOURS[0]); fx.tracer(3, 1.2, 0, -4, 1.3, -2, 880, COLOURS[1]); T.strip([0, 0.0084, 0.0168, 0.0252, 0.0336, 0.042], { cols: 2, dt: 1 / 120, crop: [0.2, 0.35, 0.8, 0.65] }); },
+  /** The same blasts with no other light: how far they reach, what paint and smoke look like in the dark. */
+  night() {
+    R.setEnvironment({ ...map, dark: 1, ambient: 0.1, sun: { dir: map.sun.dir, strength: 0 }, lamps: [] }, world);
+    const cw = innerWidth / 3, ch = cw * 0.5, buf = document.createElement('canvas'), b = buf.getContext('2d'); buf.width = innerWidth; buf.height = ch * 3; look.exposure = 1;
+    T.pose(9, 1.5, 9, 0, 0);
+    for (const [x, y] of [[8, 1.6], [9.2, 1.5], [10.2, 1.3]]) T.gun(V(9, 1.4, 6), V((x - 9) * 0.25, (y - 1.4) * 0.25, 1), { def: DEF('rifle'), color: COLOURS[0] });
+    T.sim(140);
+    [['pistol', 'none'], ['rifle', 'none'], ['rifle', 'brake'], ['shotgun', 'none'], ['rifle', 'suppressor'], ['none', 'none']].forEach(([cls, dev], i) => {
+      T.pose(9, 1.5, 4, Math.PI, 0); T.step(20);
+      if (cls !== 'none') { fx.muzzle(V(9.4, 1.35, 5), V(0, 0, 1), dev === 'suppressor' ? 0.35 : 1, false, DEF(cls, 700, dev === 'brake' ? 1.45 : 1), dev); fx.tracer(9.4, 1.35, 5, 8.6, 1.5, 10, 700, COLOURS[1]); T.sim(2, 1 / 120); }
+      R.render(1 / 120, look);
+      b.drawImage(canvas, 0, canvas.height * 0.08, canvas.width, canvas.width * 0.5, (i % 3) * cw, Math.floor(i / 3) * ch, cw, ch); b.fillStyle = '#f66'; b.fillText(cls + ' ' + dev, (i % 3) * cw + 6, Math.floor(i / 3) * ch + 14);
+    });
+    out.width = buf.width; out.height = buf.height; cx.drawImage(buf, 0, 0);
+  },
+  /** Paint on people and the spray behind them; the figures turn away while it stays where it hit. */
+  async people() {
+    const { StickmanSystem } = await import('../js/chars/stickman.js'), men = new StickmanSystem(R.scene, { max: 4, world }), who = [];
+    fx.figures = men;
+    for (let i = 0; i < 2; i++) { const s = men.create({ color: COLOURS[i + 1], name: 'x' }); Object.assign(s.state, { x: -0.6 + i * 1.3, y: 0, z: -6.9, yaw: Math.PI + (i ? 0.5 : -0.3), weapon: 'sokol', visible: true, mods: { sight: 'iron', muzzle: 'none', grip: 'none', mag: 'std', laser: false, light: false } }); who.push(s); }
+    T.pose(-0.1, 1.35, -4.5, 0, -0.1);
+    for (let i = 0; i < 60; i++) men.update(1 / 60, 0, 1.4, -4);
+    T.hits = 0;
+    who.forEach((s, i) => {
+      for (const [y, dx] of [[1.62, 0], [1.3, 0.02], [1.2, -0.05], [1.05, 0.03], [0.75, 0.09], [0.45, -0.1], [1.25, 0.16], [1.1, -0.18]]) {
+        const o = V(s.state.x + dx, y, -4), d = V(0, 0, -1), h = {};
+        fx.muzzle(o, d, 0.35, false);
+        if (s.raycast(o.x, o.y, o.z, 0, 0, -1, 9, h)) { T.hits++; fx.ink(o.x, o.y, o.z - h.t, 0, 0, -1, y > 1.5 ? 1.3 : 0.9, COLOURS[i ? 0 : 3]); }
+      }
+    });
+    T.sim(120);
+    const shoot = () => { R.render(1 / 60, look); const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height; c.getContext('2d').drawImage(canvas, 0, 0); return c; };
+    const a = shoot();
+    for (const s of who) s.state.yaw += 0.8;
+    for (let i = 0; i < 60; i++) { men.update(1 / 60, 0, 1.4, -4); T.sim(1); }
+    const b = shoot();
+    out.width = innerWidth; out.height = innerHeight;
+    cx.drawImage(a, a.width * 0.25, 0, a.width * 0.5, a.height, 0, 0, out.width / 2, out.height); cx.drawImage(b, b.width * 0.25, 0, b.width * 0.5, b.height, out.width / 2, 0, out.width / 2, out.height);
+  },
+  /** Muzzle blasts: rows = devices, columns = classes. */
+  blast() {
+    const cw = innerWidth / 5, ch = Math.round(cw * 0.62), buf = document.createElement('canvas'), b = buf.getContext('2d'); buf.width = cw * 5; buf.height = ch * 4;
+    ['none', 'brake', 'comp', 'suppressor'].forEach((dev, j) => ['pistol', 'rifle', 'lmg', 'sniper', 'shotgun'].forEach((cls, i) => {
+      T.clear(); T.pose(0, 1.5, 3, 0, 0); T.sim(1);
+      fx.muzzle(V(-0.25, 1.5, 1.4), V(0.72, 0.02, -0.7), dev === 'suppressor' ? 0.35 : 1, false, DEF(cls, 700, dev === 'brake' ? 1.45 : 1), dev);
+      T.sim(1, 1 / 120); R.render(1 / 120, look);
+      b.drawImage(canvas, canvas.width * 0.2, canvas.height * 0.18, canvas.width * 0.6, canvas.height * 0.66, i * cw, j * ch, cw, ch); b.fillStyle = '#000'; b.fillText(cls + ' ' + dev, i * cw + 6, j * ch + 14);
+    }));
+    out.width = buf.width; out.height = buf.height; cx.drawImage(buf, 0, 0);
+  },
+  /** All six normals, edges and corners: nothing may hang in the air or flicker. */
+  sides() {
+    T.pose(-8.0, 2.75, 2.7, 0.55, -0.42);
+    for (const [o, d] of [[V(-9, 1.9, 4), V(0, -0.05, -1)], [V(-6, 1.7, 0.8), V(-1, 0, 0)], [V(-9, 4, 0.8), V(0, -1, 0)], [V(-8.45, 4, 1.35), V(0, -1, 0)], [V(-8.5, 2.1, 4), V(0, 0, -1)], [V(-6, 1.3, 1.3), V(-1, 0, 0)]]) T.gun(o, d, { def: DEF('marksman'), color: COLOURS[Math.random() * 4 | 0] });
+    T.sim(100); T.shot();
+  },
+};
+T.scenes = SCENES;
+const scene = new URLSearchParams(location.search).get('scene');
+if (scene && Object.hasOwn(SCENES, scene)) T.ready.then(async () => { T.size(innerWidth, innerHeight); await SCENES[scene](); document.title = 'gotowe ' + JSON.stringify(T.info()); });

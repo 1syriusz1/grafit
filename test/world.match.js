@@ -7,12 +7,12 @@ import * as materials from '../js/render/materials.js';
 import { DEFAULTS } from '../js/core/settings.js';
 import { Game, makePlayers, MODES, MAPS } from '../js/game/game.js';
 import { Player } from '../js/game/player.js';
-import { World } from '../js/world/world.js';
+import { World, LightField } from '../js/world/world.js';
 import { FX } from '../js/fx/fx.js';
 import { Projectiles } from '../js/fx/projectiles.js';
 import { StickmanSystem } from '../js/chars/stickman.js';
 import { Actor } from '../js/game/actor.js';
-import { WEAPONS, WEAPON_IDS, damageAt } from '../js/weapons/defs.js';
+import { WEAPONS, WEAPON_IDS, damageAt, defaultMods, modChoices } from '../js/weapons/defs.js';
 import { STATE_NAMES } from '../js/ai/bots.js';
 
 const noop = () => {};
@@ -45,6 +45,11 @@ let shared = null;
 const rig = () => (shared = shared || makeGame());
 const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
 
+/** Turns the lights out (1) or on again (0) on the loaded map, whatever its author says. */
+export function setDark(g, dark) {
+  g.dark = g.env.dark = dark; g.env.light = new LightField(g.world, g.map, dark); g.env.flashes.fill(-1e9);
+}
+
 /** Plays one match and measures it. weapons: ids handed out in seat order. passive: seat 0 is an idle local player. */
 export async function match(o = {}) {
   const { mode = 'duel', map = 'podworko', players = mode === 'duel' ? 2 : 8, skill = 0.5, rounds = 0, minutes = 12, dt = 1 / 60, weapons = null, passive = false, sight = 'dot', skills = null, throwable = null, drive = null, watch = null, humans = 1, humanSkill = 0.8 } = o;
@@ -59,11 +64,15 @@ export async function match(o = {}) {
   const crew = mode === 'waves' && !passive && !drive ? humans : 0;
   for (let i = 0; i < crew; i++) { list[i].team = 0; list[i].skill = humanSkill; }
   s.calls.length = 0; s.net.sent.length = 0;
+  if (g.mapId === 'range') g.mapId = '';
+  g.loadMap(map);
+  const own = MAPS.find((m) => m.id === map).dark, dark = o.dark ?? (g.map.dark ?? own ?? 0);
+  if (g.dark !== +dark) setDark(g, +dark);
   g.start({ mode, map, players: list, target: rounds || undefined, wave: o.wave }, { auth: true, localId: passive || drive ? 0 : -1 });
   if (crew) { g.stop(); const real = g._beginRound; g._beginRound = function () { for (let i = 0; i < crew; i++) g.byId.get(i).human = true; delete g._beginRound; real.call(g); }; g.start({ mode, map, players: list, target: rounds || undefined, wave: o.wave }, { auth: true, localId: -1 }); }
   if (weapons) for (const a of g.actors) if (list[a.id].only2) { const sp = a.spawn.bind(a); a.spawn = (...q) => { sp(...q); a.slots[1].ammo = a.slots[1].reserve = 0; a.equipSlot(2); }; a.slots[1].ammo = a.slots[1].reserve = 0; a.equipSlot(2); }
 
-  const st = { rounds: [], draws: 0, shots: 0, hitShots: 0, kills: 0, heads: 0, by: {}, dist: [], falls: 0, selfs: 0, nades: 0, stuck: [], wall: 0, look: 0, states: {}, nan: 0, inWall: 0, thinkMs: 0, ms: 0, frames: 0, end: null, ttk: [], wins: {}, blind: 0, unseen: 0, tex: 0 };
+  const st = { rounds: [], draws: 0, shots: 0, hitShots: 0, kills: 0, heads: 0, by: {}, dist: [], falls: 0, selfs: 0, nades: 0, stuck: [], wall: 0, look: 0, states: {}, nan: 0, inWall: 0, thinkMs: 0, ms: 0, frames: 0, end: null, ttk: [], wins: {}, blind: 0, unseen: 0, tex: 0, torch: 0 };
   const wrap = (k, f) => { const real = Game.prototype[k]; g[k] = function (...a) { f(...a); return real.apply(g, a); }; };
   let roundT = 0; const first = new Map();
   wrap('onShot', () => { st.shots++; });
@@ -102,7 +111,7 @@ export async function match(o = {}) {
       t.t += dt;
       if (Math.hypot(c.mx, c.mz) < 0.3 || br.state === 1 || br.state === 3) { t.t = 0; t.x = b.x; t.z = b.z; t.y = b.y; }
       else if (t.t >= 1) { const m = Math.hypot(b.x - t.x, b.z - t.z) + Math.abs(b.y - t.y); if (m < 0.35) { st.stuck.push([r1(b.x), r1(b.y), r1(b.z), br.stateName, r1(b.crouch || a.crouch)]); } t.t = 0; t.x = b.x; t.z = b.z; t.y = b.y; }
-      st.look += dt;
+      st.look += dt; if (a.weapon.light) st.torch += dt;
       if (!br.target) {
         const cp = Math.cos(a.pitch);
         g.world.raycast(br.ex, br.ey, br.ez, -Math.sin(a.yaw) * cp, Math.sin(a.pitch), -Math.cos(a.yaw) * cp, 1.1, out, 'sight');
@@ -117,7 +126,7 @@ export async function match(o = {}) {
   return {
     mode, map, players, skill, ended: g.phase === 'matchEnd', end: st.end, simS: r1(g.time), wallS: r1((performance.now() - t0) / 1000), msPerFrame: r2(st.ms / st.frames),
     rounds: S(st.rounds), draws: st.draws, wins: st.wins, kills: st.kills, headPct: Math.round(100 * st.heads / Math.max(1, st.kills)), acc: Math.round(100 * st.hitShots / Math.max(1, st.shots)), shots: st.shots,
-    dist: S(st.dist), ttkMs: Math.round(1000 * st.ttk.reduce((x, y) => x + y, 0) / Math.max(1, st.ttk.length)), by: st.by, selfs: st.selfs, nades: st.nades, falls: st.falls, stuckPerMin: r2(st.stuck.length / (live / 60)), stuck: st.stuck.slice(0, 400), wave: g.wave, wallPct: r1(100 * st.wall / live), nan: st.nan,
+    dist: S(st.dist), ttkMs: Math.round(1000 * st.ttk.reduce((x, y) => x + y, 0) / Math.max(1, st.ttk.length)), by: st.by, selfs: st.selfs, nades: st.nades, falls: st.falls, stuckPerMin: r2(st.stuck.length / (live / 60)), stuck: st.stuck.slice(0, 400), wave: g.wave, wallPct: r1(100 * st.wall / live), nan: st.nan, dark: g.dark, torchPct: Math.round(100 * st.torch / live),
     states: Object.fromEntries(Object.entries(st.states).map(([k, v]) => [k, Math.round(100 * v / live)])), stats: g.actors.map((a) => [a.name, a.loadout.primary, a.stats.kills, a.stats.deaths, Math.round(a.stats.dmg)]),
   };
 }
@@ -169,11 +178,12 @@ export async function range({ weapon = 'sokol', skill = 0.5, dist = 10, how = 's
   return { weapon, skill, dist, how, med: r2(out[n >> 1]), mean: r2(mean(out)), p10: r2(out[Math.floor(n * 0.1)]), p90: r2(out[Math.floor(n * 0.9)]), first: r2(mean(first)), acc: Math.round(100 * hits / Math.max(1, shots)) };
 }
 /** Share of fights weapon `a` wins against `b` when two equal bots meet in the open. */
-export async function versus({ a = 'sokol', b = 'jaskolka', skill = 0.6, dist = 10, n = 40, limit = 25 } = {}) {
+export async function versus({ a = 'sokol', b = 'jaskolka', skill = 0.6, dist = 10, n = 40, limit = 25, mods = null } = {}) {
   const s = field(dist), g = s.game; let won = 0, done = 0;
   for (let k = 0; k < n; k++) {
     g.start({ mode: 'duel', map: 'range', target: 99, players: [a, b].map((w, i) => ({ id: i, name: 'P' + i, color: '#000', team: i, kind: 'bot', skill, loadout: kit(w, w === 'orzel' || w === 'krogulec' ? 'scope' : 'dot') })) }, { auth: true, localId: -1 });
-    [a, b].forEach((w, i) => { const q = g.actors[i]; q.throwable.count = 0; if (WEAPONS[w].slot === 2) only2(q); });
+    // mods: [parts of a, parts of b]; the sides change every fight.
+    [a, b].forEach((w, i) => { const q = g.actors[i]; if (mods) { q.loadout.mods = { [w]: { ...defaultMods(w), light: false, ...mods[i] } }; const p = q.body; q.spawn(p.x, p.y, p.z, q.yaw); q.frozen = true; } q.throwable.count = 0; if (WEAPONS[w].slot === 2) only2(q); });
     g.phaseT = 1.3;
     // Nobody sees the other before "go": both have to notice, turn and shoot.
     while (g.phase !== 'roundEnd' && g.phase !== 'matchEnd' && g.time < limit) { if (g.phase === 'countdown') for (const q of g.actors) q.brain.reset(); g.update(1 / 60, false); }
@@ -182,6 +192,17 @@ export async function versus({ a = 'sokol', b = 'jaskolka', skill = 0.6, dist = 
   }
   g.stop();
   return { a, b, dist, won: Math.round(100 * won / Math.max(1, done)), done };
+}
+/** Every part of one weapon against the bare weapon: share of fights won per distance. Around 50 is what we want. */
+export async function modLeague({ id = 'sokol', dists = [5, 14, 28], n = 60, skill = 0.7, only = null } = {}) {
+  const c = modChoices(id), rows = [];
+  for (const k of ['muzzle', 'grip', 'mag']) for (const v of c[k].slice(1)) {
+    if (only && !only.includes(v)) continue;
+    let line = (id + ' ' + v).padEnd(22), won = 0;
+    for (const dist of dists) { const r = await versus({ a: id, b: id, dist, n, skill, mods: [{ [k]: v }, {}] }); line += String(r.won).padStart(5); won += r.won; window.SIM.log.at = line; }
+    rows.push(line + '  = ' + Math.round(won / dists.length));
+  }
+  return rows.join('\n');
 }
 /** Every weapon against every other one: mean share of fights won per distance. */
 export async function league({ ids = WEAPON_IDS, dists = [4, 10, 20, 35], n = 10, skill = 0.6 } = {}) {
@@ -210,7 +231,7 @@ export async function batch(list) {
   const o = [];
   for (const c of list) {
     const r = await match(c);
-    o.push([c.mode, c.map, c.players || '', c.skill ?? '', c.passive ? 'PASSIVE' : '', r.ended ? '' : 'NOT ENDED', 't', r.simS, 'rds', Object.values(r.rounds).join('/'), 'dr', r.draws, 'k', r.kills, 'hd%', r.headPct, 'acc', r.acc, 'ttk', r.ttkMs, 'dist', r.dist.med, 'stk/m', r.stuckPerMin, 'wall%', r.wallPct, r.nan ? 'NAN ' + r.nan : '', 'nades', r.nades, JSON.stringify(Object.fromEntries(Object.entries(r.by).filter(([k]) => !WEAPONS[k]))), 'self', r.selfs, 'fall', r.falls, 'ms', r.msPerFrame, c.mode === 'waves' ? 'wave ' + r.wave : '', JSON.stringify(r.states), JSON.stringify(r.end)].join(' '));
+    o.push([c.mode, c.map, c.players || '', c.skill ?? '', c.passive ? 'PASSIVE' : '', r.ended ? '' : 'NOT ENDED', 't', r.simS, 'rds', Object.values(r.rounds).join('/'), 'dr', r.draws, 'k', r.kills, 'hd%', r.headPct, 'acc', r.acc, 'ttk', r.ttkMs, 'dist', r.dist.med, 'stk/m', r.stuckPerMin, 'wall%', r.wallPct, r.nan ? 'NAN ' + r.nan : '', 'nades', r.nades, JSON.stringify(Object.fromEntries(Object.entries(r.by).filter(([k]) => !WEAPONS[k]))), 'self', r.selfs, 'fall', r.falls, 'ms', r.msPerFrame, c.mode === 'waves' ? 'wave ' + r.wave : '', r.dark ? `dark, torch ${r.torchPct}%` : '', JSON.stringify(r.states), JSON.stringify(r.end)].join(' '));
   }
   return o.join('\n');
 }
@@ -280,6 +301,33 @@ export async function rules() {
   check('ciało gracza: głowa, tors, noga, obok', at(1.64) === 'head' && at(1.2) === 'torso' && at(0.5, 0.11) === 'leg' && at(1.2, 0.5) === '-', [at(1.64), at(1.2), at(0.5, 0.11), at(1.2, 0.5)].join(' '));
   const o3 = new THREE.Vector3(me.body.x, 1.2, z0), d3 = new THREE.Vector3(0, 0, dz); G._shoot(G.actors[1], 'sokol', false, o3, d3, 0, 1, true); check('kula bota trafia gracza', me.hp < 100, me.hp);
   G.stop(); void save;
+
+  // Darkness: a bot sees what is lit, near, or flashes at it, and nothing else.
+  {
+    const night = (dist, prep, secs = 2.5) => {
+      const F = field(dist), H = F.game; setDark(H, 1); H.env.light = { at: () => 0, tick() {} };                 // not even stars
+      H.start({ mode: 'duel', map: 'range', target: 9, players: [0, 1].map((i) => ({ id: i, name: 'N' + i, color: '#000', team: i, kind: 'bot', skill: 0.7, loadout: { ...kit('sokol'), mods: { sokol: { ...defaultMods('sokol'), light: true } } } })) }, { auth: true, localId: -1 });
+      const [a, b] = H.actors; b.brain = dummy(b, 'still'); a.throwable.count = 0; H.phaseT = 0.1; for (let i = 0; i < 12; i++) H.update(1 / 60, false);
+      const br = a.brain; br._torchCare = noop; br._move = noop; br.hear = noop; br._pickPatrol = noop; a.setTorch(false); b.setTorch(false);
+      const to = Math.atan2(a.body.x - b.body.x, a.body.z - b.body.z); br.yaw = to; br.yawS.set(to); br.outYaw = a.yaw = a.cmd.yaw = to; br._look = () => { br.lookYaw = to; br.lookPitch = 0; };
+      br._trigger = noop; if (prep) prep(H, a, b, to);
+      let seen = -1; for (let t = 0; t < secs && seen < 0; t += 1 / 60) { H.update(1 / 60, false); if (br.target) seen = t; }
+      const m = br.mems.find((q) => q.actor === b), out = { seen, knows: !!m && H.time - m.t < secs + 0.3, off: m ? Math.hypot(m.x - b.body.x, m.z - b.body.z) : 99 };
+      H.stop(); setDark(H, 0); return out;
+    };
+    check('po ciemku bez latarki nie widać z 12 m', night(12).seen < 0);
+    check('po ciemku widać z dwóch metrów', night(2.2).seen >= 0);
+    const lit = night(12, (H, a) => a.setTorch(true)); check('własna latarka odsłania cel z 12 m', lit.seen >= 0, lit.seen.toFixed(2) + ' s');
+    check('latarka nie sięga na 30 m', night(30, (H, a) => a.setTorch(true)).seen < 0);
+    check('cudza latarka świecąca w oczy zdradza z 25 m', night(25, (H, a, b, to) => { b.yaw = b.cmd.yaw = to + Math.PI; b.setTorch(true); }).seen >= 0);
+    const fl = night(18, (H, a, b) => H._flashSeen(b, b.body.x, 1.4, b.body.z, 1), 1); check('błysk strzału zdradza miejsce strzelca', fl.knows && fl.off < 3, fl.off.toFixed(2) + ' m');
+    check('tłumik nie zdradza błyskiem', !night(18, (H, a, b) => H._flashSeen(b, b.body.x, 1.4, b.body.z, 0.08), 1).knows);
+  }
+  // Steps: what a bot four metres away behind its back hears.
+  {
+    const heard = (loud, dist) => { const H = field(dist).game; H.start({ mode: 'duel', map: 'range', target: 9, players: seat(2) }, { auth: true, localId: -1 }); let n = 0; const [a, b] = H.actors; b.brain = dummy(b, 'still'); H.phaseT = 0; H.update(1 / 60, false); const br = a.brain; H.onStep(b, loud); for (const m of br.mems) if (m.actor === b && H.time - m.t < 0.1) n++; H.stop(); return n > 0; };
+    check('skradanie słychać dopiero z metra, bieg z daleka', !heard(0.1, 4) && heard(0.1, 1.4) && heard(1, 18) && !heard(0.66, 18) && heard(0.66, 11));
+  }
 
   // Spawns: hidden from each other, apart, on the floor.
   for (const m of MAPS) {
@@ -372,4 +420,4 @@ export async function walk(map, { routes = 60, climbs = 1500, hz = 120 } = {}) {
   return st;
 }
 
-window.SIM = { log: {}, job, rules, walk, batch, stuckMap, match, range, versus, league, field, makeGame, rig, breathe, WEAPONS, WEAPON_IDS, MODES, MAPS, STATE_NAMES, damageAt, THREE };
+window.SIM = { log: {}, job, setDark, modLeague, rules, walk, batch, stuckMap, match, range, versus, league, field, makeGame, rig, breathe, WEAPONS, WEAPON_IDS, MODES, MAPS, STATE_NAMES, damageAt, THREE };

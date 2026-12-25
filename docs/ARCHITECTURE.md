@@ -40,6 +40,9 @@ export class World {
   canStand(x,y,z, radius, height);     // is the volume free
   floorBelow(x,y,z, maxDrop);          // y or -Infinity
 }
+export class LightField {                // how light a place is for whoever has to see there (bots)
+  constructor(world, map, dark); at(x,y,z) /* 0 black .. 0.6+ an ordinary room */; tick(lampTime) /* once per frame */
+}
 export class NavGrid {
   constructor(world, bounds, cell=0.5);  // multi-storey: several layers per cell, links if |dy|<=0.45
   build();                               // < 400 ms for the largest map
@@ -50,15 +53,26 @@ export class NavGrid {
 }
 ```
 
+## js/world/lamps.js
+`lampLevel(index, flicker, time, calm = 0) -> 0..1` is the only place that knows how a dying lamp behaves. Pure: index = place in
+`MapData.lamps`, time = lamp clock of the match. flicker 0 steady, up to 0.5 wavers without going out (candle, embers), above that a
+tube with steady spells, stutter, blinks and seconds of dark. Renderer, bots (`LightField.tick`) and the buzz of the tubes
+(`audio.setLampClock`) all read it. The clock is `game.time + game.lampOff`; the host sends `{ t:'lamps', v }` every two seconds.
+calm (from a low 'shake' setting) rounds off the quick blinks in the picture only.
+
 ## js/world/maps.js + js/world/mapbuilder.js
 ```js
-export const MAPS = [{ id, name, desc, size:'duel'|'medium', maxPlayers, build(b) }];
+// dark 0..1 = how much daylight is missing; worn = how much walls age; raw = the map brings its own faded colours
+export const MAPS = [{ id, name, desc, size:'duel'|'medium', maxPlayers, dark, worn, raw, build(b) }];   // the first one is preselected
 export function buildMap(id, world, materials) -> MapData
 // MapData: { id, group:THREE.Group, bounds:{min:[],max:[]}, spawns:{ a:[S], b:[S], ffa:[S] },  S={x,y,z,yaw}
 //   duel:[[S,S,S,S], ...] (sets of 4 mutually hidden, equally fair spawns), pois:[{x,y,z}],
-//   sun:{dir:[x,y,z], strength}, ambient, indoor:[{min,max}] (volumes), lamps:[{x,y,z,color,radius,intensity}], name }
+//   sun:{dir:[x,y,z], strength}, ambient, indoor:[{min,max}] (volumes), lamps:[{x,y,z,color,radius,intensity,flicker,kind}],
+//   dark, wet:[{min,max}], shards:[{min,max}] (puddles and broken glass, for footsteps), name }
 ```
-Four maps: two small duel arenas (about 18x18 to 26x26 m) made for 1v1 / 1v1v1 / 1v1v1v1, and two medium
+Six maps: szpital (map-szpital.js, dark, with islands of light), podworko, strych, kamienica, blokowisko (map-blokowisko.js, exports the
+WEAR helpers) and drukarnia. `b.model(id, x, z, deg, { core })` places a sculpted prop of props3d.js; with `core` the solids always come
+from an ordinary prop, so they agree between players even if the file did not load. The size guidelines are: two small duel arenas (about 18x18 to 26x26 m) made for 1v1 / 1v1v1 / 1v1v1v1, and two medium
 ones (about 45x45 m) for teams, FFA and co-op waves. Every map: many corners to lean around, crouch-height
 cover, at least one height change (stairs with 0.18-0.2 m risers), readable landmarks, no dead ends without
 a second way out, doorways >= 1.1 m wide and >= 2.1 m high, every spawn on the floor and not inside a box.
@@ -74,13 +88,14 @@ export class SketchRenderer {
   gl /* THREE.WebGLRenderer */; scene; camera /* PerspectiveCamera */; viewRoot /* THREE.Group in view space */
   resize(); setQuality('auto'|'low'|'medium'|'high'); applySettings(settings);
   bakeShadows(bounds, sunDirArray);      // static casters once after a map loads
-  addLight(x,y,z, r,g,b, radius, life);  // short-lived point light (muzzle, explosion). Pool of 4.
-  setFlashlight(on, pos, dir);           // the local player's torch (one spot), others via setSpot(i,...)
+  setEnvironment(map, world);            // after buildMap() and bakeShadows(): sun, darkness, lamp volumes, material codes
+  addLight(x,y,z, r,g,b, radius, life);  // short-lived point light (muzzle, explosion). Pool of 5, radius * (1 + 0.5 * dark)
+  setSpot(i, on, pos, dir, range = 26, cosOuter = 0.885, intensity = 1);   // 0 = own torch, 1..3 = the most relevant others
   render(dt, fx);                        // fx below; world, then viewRoot over a cleared depth buffer
   stats: { fps, frameMs, scale, calls, tris };
   warmup(): Promise;                     // compile everything before the first frame
 }
-// fx: { time, exposure(0..2), flash(0..1 whiteout), hurt(0..1), dead(0..1), suppress(0..1), aim(0..1),
+// fx: { time, lamps (lamp clock), exposure(0..2), flash(0..1 whiteout), hurt(0..1), dead(0..1), suppress(0..1), aim(0..1),
 //       scope(0..1), camYawVel, camPitchVel, lens(0..1), grain(0..1), indoor(0..1) }
 // materials.js
 export const sketch;                     // shared uniforms
@@ -97,6 +112,11 @@ Transparent materials write `oNormal = vec4(0.0)` so blending leaves the normals
 Shadows: static sun map baked once; a small dynamic map for objects with `layers` bit 2 on 'high' only.
 Geometry fed to sketch materials: `position`, `normal`, `color` (vec3, display-space 0..1), `aId`.
 InstancedMesh may use `instanceColor`; per-instance id comes from an InstancedBufferAttribute `aInstId`.
+Steady lamps are baked into one light volume. Lamps with flicker > 0 go into a second one: four strengths per cell plus whose they are;
+`uFlick[row]` holds the light of each right now, so nothing is rebaked and any number (up to 32) costs two fetches.
+The fourth byte of the static vertex colour is a code written by setEnvironment(): material, or GLOW + row for the glass of a lamp.
+Map code leaves it at 255. inkMaterial takes `glow` and `wet`; a shape may set the GLSL global `gGlow`.
+Never sample a sampler2DShadow in a vertex shader: Direct3D cannot compile it and the browser's whole GPU process dies.
 Dynamic resolution: hold `settings.targetFps` between scale 0.5 and 1.0 (DPR capped) without pumping.
 
 ## js/chars/stickman.js + js/chars/ragdoll.js
@@ -105,13 +125,18 @@ export class StickmanSystem {
   constructor(scene, { max = 16, world, materials });
   create({ color, name }) -> Stickman;  remove(s);
   update(dt, camX, camY, camZ);         // poses everyone, fills one InstancedMesh per primitive
+  loadSculpted();                       // Promise, once before the first create(); missing files keep the plain shapes
 }
+export function preloadVariant(id, mods);   // builds a weapon with its parts now instead of when it is first seen
 Stickman.state = { x,y,z,yaw,pitch, vx,vy,vz, crouch, lean, grounded, ads, sprint, weapon /*id*/,
-  sight, suppressor, action:'none'|'reload'|'cycle'|'draw'|'melee'|'throw', actionT:0..1, light:false, visible:true }
+  sight, suppressor, mods /* from modsOf */, brace /* 0..1, -1 = estimate */, action:'none'|'reload'|'cycle'|'draw'|'melee'|'throw', actionT:0..1, light:false, visible:true }
 Stickman.fire(); .land(speed); .hit(dx,dy,dz, part, force); .die(dx,dy,dz, force, part); .respawn(); .alive
 Stickman.muzzle(outPos, outDir); .head(outPos)
 Stickman.raycast(ox,oy,oz,dx,dy,dz,maxDist,out)  // out {t, part:'head'|'torso'|'arm'|'leg'}; uses the DRAWN pose
 ```
+The player's colour is only on the scarf and two armbands; the outfit follows from name + colour, so every client draws the same person.
+js/weapons/sculpt.js: `loadParts(ids, patience) -> Promise` (never rejects), `partGeometry(id) -> BufferGeometry | null`; files in
+assets/parts/<id>.bin, format in the file header.
 Stick figure = ball head, thin limbs (capsules, about 3-4 cm radius), small hands and feet. The motion must look
 like a real person: gait phase driven by distance travelled, feet planted with two-bone IK and never sliding,
 pelvis bob/sway/list, counter-rotating shoulders, lean into acceleration, turn-in-place steps, proper strafe
@@ -126,6 +151,8 @@ export function buildWeapon(id, { sight, suppressor, laser, light }, material) -
 //   shell, sight, lens, suppressor, ... only those that exist }, anchors:{ name: THREE.Vector3 } }
 export function thirdPersonGeometry(id, { sight, suppressor }) -> BufferGeometry   // merged, < 900 tris
 ```
+`weaponHold(id, mods) -> { gripR, gripL, support, muzzle, magGrip, laser, light }` says where the hands and fittings of a modified weapon
+are. thirdPersonGeometry takes the whole set of mods; `userData.parts[name] = { start, count }` are the vertex runs of each part.
 Weapon space: origin where the web of the right hand sits on the grip, barrel along -Z, up +Y, right +X, real
 metres. Anchors: muzzle, eject, gripR, gripL (support hand), magWell, magGrip (palm on the magazine), bolt
 (charging handle / slide rear / bolt knob), boltRelease, port (tube loading), coverGrip, cylinder, stock
@@ -145,6 +172,7 @@ export class ViewModel {
   //      stamina, dead, ammo, reloading }
   update(dt, p);
   getShot(outPos, outDir);    // real muzzle position and bore direction in VIEW space (camera looks -Z)
+  getLight(outPos, outDir);   // the torch in VIEW space; false when none is fitted
   camKick: { pitch, yaw, roll, x, y, z }   // what recoil and handling do to the chest camera, read every frame
   adsAmount; visible
 }
@@ -162,7 +190,9 @@ export class AudioEngine {
   constructor(settings); unlock(); setVolume(v); setListener(x,y,z, fx,fy,fz); setIndoor(0..1);
   occlusion = null /* fn(x,y,z)->0..1 set by the game */
   gunshot(def, x,y,z, { own, suppressed });  dry(); foley(name, vol=1, pos=null);
-  footstep(mat, x,y,z, loudness, own); land(mat, x,y,z, v); impact(mat, x,y,z); ricochet(x,y,z); whizz(x,y,z);
+  setWorld(world, nav, map);  // propagation through walls and openings; reads map.wet, map.shards and the tubes in map.lamps
+  setLampClock(time); setWeapon(def); route = null /* fn(x,y,z) -> {x,y,z,gain,muffle,len?} overrides the built-in way */
+  footstep(mat, x,y,z, loudness, own, { reach, gait /* 0 sneak 1 crouch 2 walk 3 run */ }); land(mat, x,y,z, v); impact(mat, x,y,z); ricochet(x,y,z); whizz(x,y,z);
   bodyHit(x,y,z, head); bodyFall(x,y,z); shell(mat, x,y,z, kind); explosion(x,y,z); flashbang(x,y,z); smoke(x,y,z);
   ring(intensity); heartbeat(level); breathing(level); hitmark(kill); ui(name); jingle(name); ambience(mapId); update(dt);
 }
@@ -175,8 +205,10 @@ export class AudioEngine {
 ```js
 export class FX {
   constructor({ scene, world, renderer, audio, settings });
-  muzzle(pos, dir, size, own); tracer(ax,ay,az, bx,by,bz, speed); impact(x,y,z, nx,ny,nz, mat, big); ink(x,y,z, dx,dy,dz, amount);
-  shell(pos, vel, kind /* 'pistol'|'rifle'|'shotgun' */); dropMag(pos, vel, quat, weaponId); puff(x,y,z, size, life);
+  // color = '#rrggbb' of the shooter. Impacts and ink of a frame with a muzzle() appear when the ball arrives.
+  muzzle(pos, dir, size, own, def, device); tracer(ax,ay,az, bx,by,bz, speed, color); figures /* StickmanSystem, for paint on bodies */
+  impact(x,y,z, nx,ny,nz, mat, big, color); ink(x,y,z, dx,dy,dz, amount, color);
+  shell(pos, vel, kind /* 'pistol'|'rifle'|'shotgun' */); dropMag(pos, vel, quat, weaponId, geometry); puff(x,y,z, size, life);
   explosion(x,y,z); smokeCloud(x,y,z, radius, life); smokeBlocks(ax,ay,az, bx,by,bz) -> 0..1; clear(); update(dt, camera);
 }
 export class Projectiles {
@@ -199,6 +231,8 @@ grenades, never snaps instantly (aim is a spring with human error). 10 bots must
 ## js/game/actor.js (lead)
 Actor = body + weapon state machine + health. `actor.cmd = { mx, mz, yaw, pitch, jump, crouch, sprint, walk, lean,
 fire, ads, reload, slot, melee, throwing, mode }`. The same class runs the local player, bots and network puppets.
+`stepLoudness(speed, crouch)` is the one law for how loud a step is; `setTorch(on)`, `torch`, `beam`, `spray` and `brace()` (0 loose .. 1 stiff).
+defs.js: `drift(id, n)`, `modBits` / `modsFromBits` (parts in one byte), `modsOf(loadout, id)`, `tunedDef(id, mods)`.
 
 ## js/ui/ui.js + index.html + css/style.css
 ```js
@@ -217,4 +251,5 @@ Modes: `duel` (main mode: 2, 3 or 4 players, everyone for themselves, rounds wit
 `ffa`, `teams` (rounds), `waves` (co-op against bots). Empty seats can be filled with bots.
 
 ## js/net/net.js (lead)
-PeerJS data channels, star topology, host is the referee. Works from static hosting.
+PeerJS data channels, star topology, host is the referee. Works from static hosting. State packets: format 2, 25 bytes per player (REC);
+lobby VERSION 3, so an old cached page is asked to refresh before joining.

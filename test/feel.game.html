@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pl">
+<meta charset="utf-8">
+<title>GRAFIT: gra na żywo do zdjęć</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#333}iframe{border:0;width:100vw;height:100vh;display:block}canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}</style>
+<iframe id="game" src="/index.html"></iframe>
+<canvas id="shot"></canvas>
+<script type="module">
+// feel.game.html?scene=wall&map=podworko   one picture (or strip) from the real game; for headless browsers too.
+const q = new URLSearchParams(location.search), frame = document.getElementById('game'), out = document.getElementById('shot'), cx = out.getContext('2d');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let G = null;
+while (!(G = frame.contentWindow.GRAFIT)) await wait(100);
+const mod = await frame.contentWindow.eval("import('/test/feel.js')");
+await mod.start(q.get('map') || 'podworko'); mod.hold();
+G.renderer.setQuality(q.get('quality') || 'medium'); G.renderer.fixedScale = 1; G.renderer.resize();
+G.fx.figures = G.stickmen;
+const src = G.renderer.gl.domElement;
+out.width = innerWidth; out.height = innerHeight;
+const cell = (i, cols, rows, text = '') => { const w = out.width / cols, h = out.height / rows, x = (i % cols) * w, y = Math.floor(i / cols) * h; cx.drawImage(src, x, y, w, h); cx.fillStyle = '#c22'; cx.fillText(text, x + 6, y + 12); };
+const S = {
+  /** A burst into the nearest wall, then the wall. */
+  wall() { mod.arm('sokol', 'dot'); mod.place(-8, 0, -5, -Math.PI / 2); mod.keys('Mouse2', 'Mouse0'); mod.tick(1 / 120, 200); mod.keys('Mouse2'); mod.tick(1 / 120, 150); mod.tick(1 / 120, 1, true); cell(0, 1, 1); },
+  /** The first hundredths of a second of a shot, from the hip and aimed. */
+  shot() {
+    [['sokol', ['KeyX']], ['puchacz', ['Mouse2']]].forEach(([id, held], j) => {
+      mod.arm(id); mod.place(-8, 0, -5, -Math.PI / 2); mod.keys(...held); mod.tick(1 / 120, 150); G.input.hits.add('Mouse0');
+      for (let i = 0; i < 4; i++) { mod.tick(1 / 120, 1, true); cell(j * 4 + i, 4, 2, id + ' ' + i * 8 + ' ms'); }
+    });
+  },
+  /** The opponent is hit a few times and stands there with the paint on him. */
+  foe() {
+    mod.arm('sokol', 'dot'); const foe = mod.face(3.2); foe.hp = 1e9; mod.keys('Mouse2'); mod.tick(1 / 120, 120);
+    for (let i = 0; i < 5; i++) { foe.hp = 1e9; foe.protect = 0; mod.keys('Mouse2'); G.player.aimPitch = [0.03, -0.12, -0.2, -0.3, 0.0][i]; G.input.hits.add('Mouse0'); mod.tick(1 / 120, 40); }
+    mod.tick(1 / 120, 60); mod.tick(1 / 120, 1, true); cell(0, 1, 1);
+  },
+};
+document.title = 'pracuje';
+try { S[q.get('scene') || 'wall'](); document.title = 'gotowe'; } catch (e) { document.title = 'blad'; console.error(String(e.stack || e)); }
+</script>
+</html>

@@ -8,8 +8,9 @@
 
 import * as THREE from 'three';
 import { clamp, clamp01, lerp, damp, dampAngle, wrapAngle, smooth01, smoothstep, minJerk, noise1, solveTwoBone, rayCapsule, rng, PI, TAU, DEG } from '../core/math.js';
-import { WEAPONS } from '../weapons/defs.js';
-import { getWeaponModel, thirdPersonGeometry } from '../weapons/models.js';
+import { WEAPONS, tunedDef } from '../weapons/defs.js';
+import { buildWeapon, getWeaponModel, thirdPersonGeometry } from '../weapons/models.js';
+import { loadParts, partGeometry } from '../weapons/sculpt.js';
 import * as MATERIALS from '../render/materials.js';
 import {
   Ragdoll, DropBody, JOINTS, PEL, SP1, SP2, NEK, HED, SHL, SHR, ELL, ELR, HAL, HAR, HIL, HIR, KNL, KNR, ANL, ANR, HEL, HER, TOL, TOR,
@@ -17,9 +18,10 @@ import {
 
 // ------------------------------------------------------------------------------------------ proportions
 const SEG1 = 0.17, SEG2 = 0.18, SEG3 = 0.17, NECK = 0.2;      // spine from the pelvis up, neck base to head centre
-const CLAV_X = 0.165, CLAV_Y = -0.045;
+const CLAV_X = 0.176, CLAV_Y = -0.05;
 const CLAV = Math.hypot(CLAV_X, CLAV_Y);
-const UPPER = 0.3, FORE = 0.28, ARM = UPPER + FORE;
+const UPPER = 0.3, FORE = 0.3, ARM = UPPER + FORE;             // the forearm is counted to the middle of the palm
+const WRIST = 0.043;                                           // palm centre to the wrist
 const HIP_X = 0.088, HIP_Y = -0.02;
 const THIGH = 0.44, SHIN = 0.43, LEG = THIGH + SHIN, LMAX = LEG * 0.985;
 const ANK_H = 0.078, SOLE = 0.03, HEEL_U = -0.05, TOE_U = 0.15;
@@ -27,16 +29,17 @@ const ANK_W = ANK_H - SOLE;                                   // ankle above the
 const TOE_R = Math.hypot(TOE_U, ANK_W), TOE_A = Math.atan2(ANK_W, -TOE_U);
 const HEEL_R = Math.hypot(HEEL_U, ANK_W), HEEL_A = Math.atan2(ANK_W, -HEEL_U);
 const PELVIS_STAND = 0.914, PELVIS_CROUCH = 0.44;
-const HEAD_R = 0.13;
 const FAR = 35;                                               // metres; beyond it figures update at half rate
 
 // ------------------------------------------------------------------------------------------ springs
 // Exact closed-form steps; the coefficients depend only on dt, so all figures share one table per frame.
 const SWX = 0, SWZ = 1, TLF = 2, TLS = 3, LAND = 4, RB = 5, RP = 6, RY = 7, CHP = 8, CHR = 9, CHY = 10, HDP = 11, HDR = 12,
-  STX = 13, STZ = 14, BKL = 15, BKR = 16, ARL = 17, ARR = 18, CRO = 19, LAGY = 20, LAGP = 21, PEEK = 22, WDY = 23, NS = 24;
+  STX = 13, STZ = 14, BKL = 15, BKR = 16, ARL = 17, ARR = 18, CRO = 19, LAGY = 20, LAGP = 21, PEEK = 22, WDY = 23,
+  SHB = 24, INX = 25, INY = 26, CLG = 27, NS = 28;            // shoulder pushed back, inertia of the gun, chest behind the eyes
 const TUNE = [
   1.8, 0.8, 1.8, 0.8, 2.5, 0.9, 2.5, 0.9, 1.6, 0.8, 8, 0.55, 5.5, 0.6, 6, 0.6, 3.5, 0.5, 3.5, 0.5, 3.5, 0.5, 4, 0.45, 4, 0.45,
-  1.7, 0.8, 1.7, 0.8, 3, 0.7, 3, 0.7, 3.5, 0.5, 3.5, 0.5, 5, 0.95, 4.5, 0.7, 4.5, 0.7, 8, 0.9, 4.5, 0.5,
+  1.7, 0.8, 1.7, 0.8, 3, 0.7, 3, 0.7, 3.5, 0.5, 3.5, 0.5, 5, 0.95, 4.5, 0.7, 4.5, 0.7, 3.4, 0.86, 4.5, 0.5,
+  6.5, 0.5, 2.9, 0.55, 3.3, 0.5, 2.4, 0.8,
 ];
 class SpringTable {
   constructor() { this.dt = -1; this.k = new Float64Array(NS * 4); }
@@ -117,14 +120,40 @@ const PRESENT = {
   pump: [[0, 0.0, 0, 0.02, 0.05, -0.05, 0, 0.2, 0.7, 1]],
   bolt: [[0, 0.0, 0, 0.03, 0.05, -0.12, 0, 0.2, 0.75, 1]],
 };
+// How each class is held, from the way people are taught to stand behind it. Angles in radians, lengths in metres.
+//   blade   how far the chest is turned to the right of the target, ready / aiming (0 = square on)
+//   lean    trunk forward; knee: how much the hips sink; wide, lead, trail: the feet around the body
+//   pocket  where the butt sits in the chest frame when aiming: between the collarbone and the shoulder muscle
+//   eR, eL  where the elbows point (chest frame) when aiming; back: how far the support hand comes back along the gun
+const HOLDS = {
+  pistol: { blade: [0.05, 0.0], lean: [0.09, 0.15], knee: [0.01, 0.03], wide: 0.15, lead: 0.06, trail: 0.1, pocket: [0, 0, 0], eR: [0.5, -1, 0.05], eL: [-0.5, -1, 0.05], back: 0 },
+  smg: { blade: [0.12, 0.14], lean: [0.1, 0.17], knee: [0.015, 0.035], wide: 0.15, lead: 0.12, trail: 0.15, pocket: [0.08, -0.012, -0.06], eR: [0.42, -1, 0.1], eL: [-0.32, -1, 0.05], back: 0 },
+  rifle: { blade: [0.17, 0.2], lean: [0.1, 0.18], knee: [0.015, 0.035], wide: 0.15, lead: 0.14, trail: 0.17, pocket: [0.08, -0.014, -0.06], eR: [0.42, -1, 0.1], eL: [-0.32, -1, 0.05], back: 0 },
+  shotgun: { blade: [0.26, 0.32], lean: [0.13, 0.24], knee: [0.02, 0.045], wide: 0.155, lead: 0.17, trail: 0.19, pocket: [0.082, -0.016, -0.06], eR: [0.75, -0.8, 0.15], eL: [-0.4, -1, 0.0], back: 0 },
+  marksman: { blade: [0.26, 0.36], lean: [0.08, 0.12], knee: [0.01, 0.02], wide: 0.145, lead: 0.15, trail: 0.16, pocket: [0.084, -0.016, -0.058], eR: [0.55, -0.9, 0.15], eL: [-0.1, -1, 0.1], back: 0.05 },
+  sniper: { blade: [0.34, 0.6], lean: [0.07, 0.05], knee: [0.01, 0.008], wide: 0.14, lead: 0.17, trail: 0.15, pocket: [0.092, -0.03, -0.058], eR: [0.85, -0.65, 0.15], eL: [0.22, -1, 0.2], back: 0.085 },
+  lmg: { blade: [0.22, 0.24], lean: [0.16, 0.28], knee: [0.03, 0.06], wide: 0.17, lead: 0.19, trail: 0.21, pocket: [0.082, -0.02, -0.06], eR: [0.5, -1, 0.1], eL: [-0.3, -1, 0.05], back: 0.03 },
+};
+// Hands on the gun. y: from the wrist to the knuckles, n: where the palm looks, both in the weapon frame; the thumb
+// runs between two points given as [along y, toward the index finger, along n] from the middle of the palm.
+const unit = (a) => { const l = Math.hypot(a[0], a[1], a[2]); return [a[0] / l, a[1] / l, a[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function grasp(left, y, n, thumb, thick) {
+  y = unit(y); const k = y[0] * n[0] + y[1] * n[1] + y[2] * n[2];
+  n = unit([n[0] - y[0] * k, n[1] - y[1] * k, n[2] - y[2] * k]);
+  return { y, n, g: left ? cross(n, y) : cross(y, n), thumb, thick };
+}
+
 const SEAT = { mag: 0.73, bullpup: 0.75, pistol: 0.7, break: 0.86, cylinder: 0.9, belt: 0.84, boltmag: 0.52, tube: 2, pump: 0.8, bolt: 0.8 };
 
 const WD = new Map();
-/** Everything the rig has to know about one weapon, derived from its model once. */
-function weaponData(id) {
-  let d = WD.get(id);
+const keyOf = (id, at) => id + '|' + (at.sight || '') + '|' + (at.muzzle || (at.suppressor ? 'suppressor' : 'none')) + '|' + (at.grip || 'none') + '|' + (at.mag || 'std');
+/** Everything the rig has to know about one weapon with its fitted parts, derived from its model once. */
+function weaponData(id, at) {
+  const key = keyOf(id, at);
+  let d = WD.get(key);
   if (d) return d;
-  const def = WEAPONS[id], m = getWeaponModel(id), A = m.anchors, style = def.reload.style;
+  const def = WEAPONS[id], m = getWeaponModel(id), fitted = buildWeapon(id, at), A = { ...m.anchors, ...fitted.anchors }, style = def.reload.style;
   const v = (a) => [a.x, a.y, a.z];
   const partOf = (names) => {
     for (const n of names) {
@@ -135,24 +164,33 @@ function weaponData(id) {
     return null;
   };
   const partA = partOf(GROUPS[style][0]), partB = partOf(GROUPS[style][1]);
-  const long = def.cls !== 'pistol';
-  const lh = m.dims.support === 'under' ? add(v(A.gripL), -0.006, -0.026, 0) : v(A.gripL);
-  const grip = add(v(A.gripR), 0.004, 0.004, 0), stock = v(A.stock), bolt = v(A.bolt);
-  const mg = add(v(A.magGrip), -0.008, -0.01, 0), out = along(mg, partA, 1), port = A.port ? v(A.port) : mg;
-  const reach = long ? stock[2] - lh[2] : 0.4;
+  const long = def.cls !== 'pistol', dims = fitted.dims || m.dims, half = (dims.gripWidth || 0.03) * 0.5, rk = Math.min(dims.gripRake || 0.3, 0.6), sr = Math.sin(rk), cr = Math.cos(rk);
+  // A fore-grip that is really there has moved the anchor; the hand then closes round it like round a second grip.
+  const moved = A.gripL.distanceToSquared(m.anchors.gripL) > 1e-6, post = dims.support === 'foregrip' || (moved && (at.grip === 'vertical' || at.grip === 'stubby')), slant = moved && at.grip === 'angled';
+  const kind = dims.support === 'wrap' ? 'wrap' : post ? 'post' : 'under';
+  const lh = kind === 'under' ? add(v(A.gripL), 0, slant ? -0.016 : -0.013, 0) : kind === 'post' ? add(v(A.gripL), -(dims.foreWidth || 0.027) * 0.5 - 0.012, 0, 0) : add(v(A.gripL), -0.012, 0, 0);
+  const grip = add(v(A.gripR), half + 0.012, 0.004, 0.004), stock = v(A.stock), bolt = v(A.bolt);
+  const mg = add(v(A.magGrip), -0.024, -0.012, 0), out = along(mg, partA, 1), port = A.port ? v(A.port) : mg;
+  const reach = long ? stock[2] - lh[2] : 0.4, hold = HOLDS[def.cls] || HOLDS.rifle;
+  const RG = grasp(false, [-0.16, -sr, -cr], [-1, 0, 0.1], [0.0, 0.043, 0.004, 0.036, 0.036, half * 2 + 0.022], 1);
+  const LG = kind === 'wrap'
+    ? grasp(true, [0.24, -0.44, -0.86], [1, 0, 0.2], style === 'cylinder' ? [-0.012, 0.04, 0.006, 0.022, 0.05, 0.026] : [-0.012, 0.036, 0.004, 0.05, 0.056, 0.006], 1.35)
+    : kind === 'post' ? grasp(true, [0.12, -0.1, -1], [1, 0, 0], [0, 0.04, 0.004, 0.03, 0.036, 0.045], 0.95)
+      : grasp(true, slant ? [0.62, 0.22, -0.76] : [0.84, 0.0, -0.54], [0, 1, 0], [-0.032, 0.026, 0.0, -0.038, 0.046, 0.052], clamp((dims.foreWidth || 0.044) / 0.034, 1, 1.6));
   d = {
     id, def, style, long, partA, partB, lh, grip, stock, bolt, mg, reach, sightY: A.sight.y, lowY: Math.min(A.gripR.y - 0.05, m.dims.box.min.y * 0.7),
-    muzzle: v(A.muzzle), rear: m.dims.box.max.z,
-    blade: long ? -clamp(0.22 + (reach - 0.4) * 1.5, 0.22, 0.62) : -0.1,
+    muzzle: v(A.muzzle), rear: m.dims.box.max.z, hold, LG, RG, back: kind === 'under' ? hold.back : 0,
+    // Which way this weapon likes to wander on full auto: always the same for one model.
+    pull: (id.charCodeAt(0) * 7 + id.length * 3 + id.charCodeAt(2)) % 2 ? 1 : -1,
     reload: { L: null, R: null, A: null, B: null }, cycle: { L: null, R: null, A: null, B: null }, scene: PRESENT[style], shell: null,
   };
   const R = d.reload, C = d.cycle;
-  const hold = add(bolt, bolt[0] > 0.01 ? 0.012 : -0.014, 0.012, 0.01);
+  const knob = add(bolt, bolt[0] > 0.01 ? 0.012 : -0.014, 0.012, 0.01);
   if (style === 'mag' || style === 'bullpup') {
     const back = style === 'bullpup' ? 0.02 : 0;
     const rock = partA.rock ? 1 : 0;
     R.L = track([0, WPN, lh], [0.05, WPN, lh], [0.18 + back, WPN, mg], [0.22 + back, WPN, mg], [0.31 + back, WPN, out], [0.44 + back, PLV, POUCH], [0.5 + back, PLV, POUCH],
-      [0.64, WPN, out], [0.73, WPN, mg], [0.76, WPN, mg], [0.86, WPN, hold], [0.89, WPN, add(hold, 0, 0, 0.035)], [1, WPN, lh]);
+      [0.64, WPN, out], [0.73, WPN, mg], [0.76, WPN, mg], [0.86, WPN, knob], [0.89, WPN, add(knob, 0, 0, 0.035)], [1, WPN, lh]);
     R.A = motion([0, 0, 0, ON], [0.22 + back, 0, 0, ON], [0.25 + back, 0.05, rock, ON], [0.31 + back, 1, rock, HAND], [0.46 + back, 1, 0, GONE], [0.49 + back, 1, rock, HAND],
       [0.64, 1, rock, ON], [0.7, rock ? 0.1 : 0.35, rock, ON], [0.73, 0, 0, ON], [1, 0, 0, ON]);
     R.B = motion([0, 0, 0, ON], [0.86, 0, 0, ON], [0.895, 0.9, 0, ON], [0.92, 0, 0, ON], [1, 0, 0, ON]);
@@ -202,7 +240,7 @@ function weaponData(id) {
     set.R = track([0, WPN, grip], [t(0) + 1e-4, WPN, grip], [t(0.14), WPN, kn], [t(0.25), WPN, up], [t(0.47), WPN, rear], [t(0.53), WPN, rear], [t(0.73), WPN, up], [t(0.82), WPN, kn], [Math.max(t(1), t(0.83)) + 1e-3, WPN, grip]);
     set.B = motion([0, 0, 0, ON], [t(0.14), 0, 0, ON], [t(0.25), 0, 1, ON], [t(0.47), 1, 1, ON], [t(0.53), 1, 1, ON], [t(0.73), 0, 1, ON], [t(0.82), 0, 0, ON], [1.01, 0, 0, ON]);
   }
-  WD.set(id, d);
+  WD.set(key, d);
   return d;
 }
 
@@ -215,11 +253,11 @@ const PULL = track([0, WPN, GRIP0], [0.08, WPN, GRIP0], [0.21, CHE, [0.0, -0.12,
 // ------------------------------------------------------------------------------------------ weapon meshes
 const GEO = new Map();
 /** Third-person geometry split into body, moving group A and moving group B, sharing one vertex buffer. */
-function weaponGeometry(id, sight, suppressor) {
-  const key = id + '|' + sight + '|' + suppressor;
+function weaponGeometry(id, at) {
+  const key = keyOf(id, at);
   let e = GEO.get(key);
   if (e) return e;
-  const g = thirdPersonGeometry(id, { sight, suppressor });
+  const g = thirdPersonGeometry(id, at);
   const ids = g.attributes.aId.array, pos = g.attributes.position.array, src = g.index.array, def = WEAPONS[id];
   // Each part is one run of equal ids; parts are recognised by their extent.
   const runs = [], runOf = new Uint8Array(ids.length);
@@ -231,11 +269,13 @@ function weaponGeometry(id, sight, suppressor) {
   }
   const [ga, gb] = def ? GROUPS[def.reload.style] : [[], []];
   if (def) {
-    const m = getWeaponModel(id);
-    for (const n in m.parts) {
-      const p = m.parts[n], gr = ga.includes(n) ? 1 : gb.includes(n) ? 2 : 0;
-      if (p.data.hidden || n === 'trigger') continue;
-      const b = p.geometry.boundingBox, q = p.pivot;
+    const m = getWeaponModel(id), rig = buildWeapon(id, at).parts, q = new THREE.Vector3();
+    for (const n in rig) {
+      const p = rig[n], gr = ga.includes(n) ? 1 : gb.includes(n) ? 2 : 0;
+      if (p.userData.hidden || n === 'trigger' || !p.geometry) continue;
+      if (!p.geometry.boundingBox) p.geometry.computeBoundingBox();
+      const b = p.geometry.boundingBox;
+      q.set(0, 0, 0); for (let o = p; o && o.parent; o = o.parent) q.add(o.position);
       let best = null, bd = 0.09;
       for (const r of runs) {
         if (r.name) continue;
@@ -267,9 +307,144 @@ function weaponGeometry(id, sight, suppressor) {
   return e;
 }
 
+// ------------------------------------------------------------------------------------------ body shapes
+/** Collects vertices for one instanced shape. `tone` multiplies the colour of the instance, `id` separates outlines. */
+class Mold {
+  constructor() { this.p = []; this.n = []; this.c = []; this.a = []; this.k = []; this.i = []; }
+  get size() { return this.p.length / 3; }
+  vert(x, y, z, nx, ny, nz, tone, id, cap = 0, round = 0) { this.p.push(x, y, z); this.n.push(nx, ny, nz); this.c.push(tone, tone, tone); this.a.push(id); this.k.push(cap, round); return this.size - 1; }
+  /** Skin over rings [y, half width, z min, z max] with rising y; `sq` below 1 squares the rings off. */
+  loft(rows, seg, tone, id, { sq = 1, ends = true } = {}) {
+    const base = this.size, R = rows.length, at = (i, j) => base + i * seg + (j % seg), pw = (v) => Math.sign(v) * Math.abs(v) ** sq;
+    for (const [y, w, z0, z1] of rows) for (let j = 0; j < seg; j++) {
+      const a = (j / seg) * TAU;
+      this.vert(pw(Math.sin(a)) * w, y, (z0 + z1) / 2 + pw(Math.cos(a)) * (z1 - z0) / 2, 0, 0, 0, tone, id);
+    }
+    const first = this.i.length;
+    for (let i = 0; i < R - 1; i++) for (let j = 0; j < seg; j++) this.i.push(at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i + 1, j));
+    this._smooth(base, first);
+    if (ends) for (const top of [0, 1]) {
+      const i = top ? R - 1 : 0, y = rows[i][0], c = this.vert(0, y, (rows[i][2] + rows[i][3]) / 2, 0, top ? 1 : -1, 0, tone, id), b = this.size;
+      for (let j = 0; j < seg; j++) { const o = at(i, j) * 3; this.vert(this.p[o], this.p[o + 1], this.p[o + 2], 0, top ? 1 : -1, 0, tone, id); }
+      for (let j = 0; j < seg; j++) if (top) this.i.push(c, b + j, b + ((j + 1) % seg)); else this.i.push(c, b + ((j + 1) % seg), b + j);
+    }
+    return this;
+  }
+  _smooth(base, first) {
+    const p = this.p, n = this.n, t = this.i;
+    for (let k = first; k < t.length; k += 3) {
+      const a = t[k] * 3, b = t[k + 1] * 3, c = t[k + 2] * 3, ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2], vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+      const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+      for (const o of [a, b, c]) { n[o] += x; n[o + 1] += y; n[o + 2] += z; }
+    }
+    for (let o = base * 3; o < n.length; o += 3) { const l = Math.hypot(n[o], n[o + 1], n[o + 2]) || 1; n[o] /= l; n[o + 1] /= l; n[o + 2] /= l; }
+  }
+  /** Box with its centre at (x,y,z), turned about X by `tilt`. */
+  box(x, y, z, sx, sy, sz, tone, id, tilt = 0) {
+    const c = Math.cos(tilt), s = Math.sin(tilt);
+    for (let f = 0; f < 6; f++) {
+      const ax = f >> 1, sg = f & 1 ? -1 : 1, u = (ax + 1) % 3, w = (ax + 2) % 3, b = this.size, N = [0, 0, 0];
+      N[ax] = sg;
+      for (const [p, q] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+        const P = [0, 0, 0]; P[ax] = sg; P[u] = p * sg; P[w] = q;
+        const px = P[0] * sx / 2, py = P[1] * sy / 2, pz = P[2] * sz / 2;
+        this.vert(x + px, y + py * c - pz * s, z + py * s + pz * c, N[0], N[1] * c - N[2] * s, N[1] * s + N[2] * c, tone, id);
+      }
+      this.i.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return this;
+  }
+  done() {
+    const g = new THREE.BufferGeometry(), F = THREE.Float32BufferAttribute;
+    g.setAttribute('position', new F(this.p, 3)); g.setAttribute('normal', new F(this.n, 3)); g.setAttribute('color', new F(this.c, 3)); g.setAttribute('aId', new F(this.a, 1)); g.setAttribute('aCap', new F(this.k, 2));
+    g.setIndex(this.i);
+    return g;
+  }
+}
+
+/** Limb that gets thinner toward its far end, with the swell of a muscle under the cloth; round caps like limbGeometry. */
+function taperGeometry() {
+  const m = new Mold(), seg = 9, rows = [], end = 0.7;
+  for (const lat of [-90, -58, -28, 0]) rows.push([-0.5, lat * DEG, 1]);
+  rows.push([-0.28, 0, 1.07], [0.06, 0, 0.93]);
+  for (const lat of [0, 30, 60, 90]) rows.push([0.5, lat * DEG, end]);
+  for (const [y, lat, r] of rows) for (let j = 0; j < seg; j++) {
+    const a = (j / seg) * TAU, x = Math.sin(a) * Math.cos(lat), z = Math.cos(a) * Math.cos(lat), s = Math.sin(lat);
+    m.vert(x * r, y, z * r, x, s, z, 1, 0, s * r, 1);
+  }
+  for (let i = 0; i < rows.length - 1; i++) for (let j = 0; j < seg; j++) {
+    const a = i * seg + j, b = i * seg + ((j + 1) % seg);
+    if (i !== 0) m.i.push(a, b, b + seg);
+    if (i !== rows.length - 2) m.i.push(a, b + seg, a + seg);
+  }
+  return m.done();
+}
+
+/** Every garment and body part that is not a plain limb, in metres, front toward -Z. */
+function bodyShapes() {
+  // Upper half of a jacket; origin at the neck base, Y along the spine.
+  const chest = new Mold()
+    .loft([[-0.235, 0.1, -0.064, 0.062], [-0.17, 0.11, -0.071, 0.066], [-0.115, 0.126, -0.074, 0.069], [-0.066, 0.134, -0.065, 0.064], [-0.03, 0.108, -0.05, 0.055], [-0.004, 0.066, -0.04, 0.048], [0.012, 0.052, -0.037, 0.045]], 14, 1, 0)
+    .loft([[0.002, 0.057, -0.045, 0.05], [0.04, 0.052, -0.045, 0.049]], 12, 0.82, 1)
+    .box(0, -0.13, -0.071, 0.011, 0.19, 0.008, 0.6, 1);
+  // Lower half; origin at the pelvis, 0.35 long up to the lower ribs, with a gathered hem.
+  const belly = new Mold()
+    .loft([[-0.06, 0.107, -0.075, 0.078], [0.0, 0.103, -0.071, 0.073], [0.08, 0.094, -0.064, 0.064], [0.18, 0.094, -0.062, 0.061], [0.28, 0.1, -0.065, 0.063], [0.36, 0.099, -0.063, 0.061]], 14, 1, 0)
+    .loft([[-0.092, 0.101, -0.071, 0.074], [-0.078, 0.11, -0.078, 0.081], [-0.052, 0.11, -0.078, 0.081], [-0.042, 0.106, -0.074, 0.077]], 14, 0.78, 1)
+    .box(0, 0.15, -0.0655, 0.011, 0.36, 0.008, 0.6, 1);
+  // Cap with a turned-up edge; origin at the middle of the head. Knitted hats have a sculpted shape, this one stands in for it.
+  const cap = () => new Mold()
+    .loft([[0.036, 0.107, -0.115, 0.113], [0.07, 0.104, -0.11, 0.112], [0.1, 0.09, -0.092, 0.1], [0.125, 0.064, -0.06, 0.076], [0.14, 0.03, -0.022, 0.044], [0.143, 0.01, 0, 0.022]], 14, 1, 0)
+    .loft([[0.022, 0.108, -0.116, 0.113], [0.03, 0.112, -0.12, 0.118], [0.056, 0.111, -0.119, 0.117], [0.062, 0.106, -0.114, 0.113]], 14, 0.8, 1);
+  // Hood pulled up: a bag around the back of the head with a thick edge in front of the ears; the face looks out.
+  const hood = new Mold(), rows = [[-0.15, 0.092, -0.02, 0.1], [-0.11, 0.104, -0.045, 0.112], [-0.05, 0.119, -0.052, 0.13], [0.01, 0.124, -0.066, 0.137], [0.06, 0.119, -0.092, 0.134], [0.1, 0.1, -0.098, 0.12], [0.128, 0.066, -0.074, 0.094], [0.145, 0.026, -0.024, 0.055]];
+  hood.loft(rows, 16, 1, 0);
+  // Closed hand around a bar along X: Y from the wrist to the knuckles, Z the back of the hand, origin at the palm.
+  const hand = new Mold().loft([[-0.046, 0.024, -0.002, 0.026], [-0.02, 0.034, -0.004, 0.028], [0.02, 0.041, -0.004, 0.027], [0.042, 0.04, -0.004, 0.024]], 8, 1, 0, { sq: 0.7 });
+  for (let i = 0; i < 4; i++) {
+    const x = (i - 1.5) * 0.0205, l = i === 0 || i === 3 ? 0.9 : 1, t = i & 1 ? 0.92 : 1.06, k = i & 1;
+    hand.box(x, 0.052 * l, -0.004, 0.0185, 0.022, 0.044, t, k + 1).box(x, 0.034 * l, -0.03, 0.0185, 0.044, 0.02, t, k + 1);
+  }
+  // Boot: Y forward from under the ankle, Z up, origin on the line heel - toe.
+  const shoe = new Mold()
+    .loft([[-0.078, 0.024, -0.02, 0.022], [-0.062, 0.034, -0.02, 0.05], [-0.024, 0.0365, -0.02, 0.066], [0.018, 0.036, -0.02, 0.056], [0.05, 0.038, -0.02, 0.034], [0.1, 0.043, -0.02, 0.02], [0.148, 0.039, -0.02, 0.008], [0.176, 0.022, -0.02, -0.004]], 10, 1, 0, { sq: 0.75 })
+    .loft([[-0.084, 0.026, -0.031, -0.014], [-0.066, 0.038, -0.031, -0.014], [0.03, 0.038, -0.031, -0.014], [0.1, 0.0465, -0.031, -0.014], [0.152, 0.042, -0.031, -0.014], [0.183, 0.022, -0.029, -0.014]], 10, 1.75, 1, { sq: 0.6 });
+  const box = new Mold().box(0, 0, 0, 1, 1, 1, 1, 0);
+  return { chest: chest.done(), vest: chest.done(), belly: belly.done(), cap: cap().done(), hat: cap().done(), hood: hood.done(), hand: hand.done(), shoe: shoe.done(), box: box.done() };
+}
+
+// ------------------------------------------------------------------------------------------ outfits
+// Worn, washed-out clothes: [jacket, trousers, cap, shoes]. The player's colour is only on the scarf and the armbands.
+const CLOTH = [
+  [[0.36, 0.38, 0.31], [0.25, 0.25, 0.28], [0.24, 0.24, 0.25], [0.24, 0.23, 0.22]],
+  [[0.42, 0.42, 0.44], [0.28, 0.31, 0.37], [0.3, 0.31, 0.33], [0.3, 0.29, 0.28]],
+  [[0.41, 0.36, 0.31], [0.31, 0.31, 0.27], [0.27, 0.25, 0.23], [0.23, 0.21, 0.2]],
+  [[0.29, 0.32, 0.38], [0.36, 0.34, 0.3], [0.33, 0.31, 0.28], [0.22, 0.22, 0.24]],
+  [[0.47, 0.44, 0.38], [0.26, 0.27, 0.27], [0.35, 0.33, 0.28], [0.26, 0.24, 0.22]],
+];
+const VEST = [0.235, 0.24, 0.22];
+// Things sewn or strapped on: frame (0 chest, 1 lower jacket, 2 head), centre, size, tone against the jacket or the vest.
+const JACKET = [[0, -0.062, -0.125, -0.071, 0.052, 0.058, 0.012, 0.86], [0, 0.062, -0.125, -0.071, 0.052, 0.058, 0.012, 0.86], [1, -0.064, 0.045, -0.063, 0.056, 0.062, 0.014, 0.86], [1, 0.064, 0.045, -0.063, 0.056, 0.062, 0.014, 0.86]];
+const HOODIE = [[1, 0, 0.075, -0.063, 0.135, 0.085, 0.014, 0.88], [0, -0.024, -0.075, -0.07, 0.005, 0.075, 0.007, 1.6], [0, 0.024, -0.082, -0.071, 0.005, 0.088, 0.007, 1.6]];
+const VESTED = [[1, -0.068, 0.17, -0.078, 0.056, 0.095, 0.036, 1.12], [1, 0, 0.17, -0.083, 0.056, 0.095, 0.036, 1.12], [1, 0.068, 0.17, -0.078, 0.056, 0.095, 0.036, 1.12], [0, -0.078, -0.075, -0.068, 0.034, 0.07, 0.028, 0.8]];
+const STRAP = VESTED[3];                                       // the sculpted vest has its own pockets instead
+const VISOR = [2, 0, 0.04, -0.142, 0.13, 0.012, 0.07, 0.85];
+const HAT_CAP = 0, HAT_HOOD = 1, HAT_PEAK = 2;
+/** What somebody wears follows from the name alone, so everybody in a match sees the same person. */
+function outfitFor(name, color) {
+  let h = 2166136261;
+  for (const c of name + color) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+  h ^= h >>> 13; h = Math.imul(h, 0x5bd1e995) >>> 0; h ^= h >>> 15;
+  const kind = h % 3, cloth = CLOTH[(h >>> 4) % CLOTH.length], hat = kind === 1 ? ((h >>> 9) % 3 ? HAT_HOOD : HAT_CAP) : (h >>> 9) & 1 ? HAT_CAP : HAT_PEAK;
+  const kit = [...(kind === 0 ? JACKET : kind === 1 ? HOODIE : VESTED)];
+  if (hat === HAT_PEAK) kit.push(VISOR);
+  return { kind, cloth, hat, vest: kind === 2, slack: kind === 1 && hat !== HAT_HOOD, kit, trait: ((h >>> 16) & 1023) / 1023, ready: (h >>> 12) % 3 === 0 ? 1 : 0 };
+}
+
 // ------------------------------------------------------------------------------------------ drawing slots
-const L_SPINE1 = 0, L_SPINE2 = 1, L_SPINE3 = 2, L_NECK = 3, L_CLAV = 4, L_UPPER = 6, L_FORE = 8, L_HIP = 10, L_THIGH = 12, L_SHIN = 14, L_FOOT = 16,
-  L_HAND = 18, L_SCARF = 20, L_BAND = 24, L_EYE = 26, L_LAMP = 28, L_PROP = 29, LIMBS = 30;
+// Plain round limbs, tapered limbs, and how many of every other shape one figure has.
+const L_BACK = 0, L_NECK = 2, L_CLAV = 3, L_HIP = 5, L_KNEE = 7, L_ELBOW = 9, L_THUMB = 11, L_SCARF = 13, L_BAND = 14, L_EYE = 16, L_LAMP = 18, L_PROP = 19, LIMBS = 20;
+const T_UPPER = 0, T_FORE = 2, T_THIGH = 4, T_SHIN = 6, TAPERS = 8, K_CLOTH = 5, KITS = 9, IDS = 14;
 const GRAPHITE = [0.17, 0.17, 0.195];
 
 /** Capsule instance from a to b. */
@@ -285,6 +460,27 @@ function bone(m, o, ax, ay, az, bx, by, bz, r, rx, ry, rz) {
   m[o + 4] = dx * l; m[o + 5] = dy * l; m[o + 6] = dz * l; m[o + 7] = 0;
   m[o + 8] = y * dz - z * dy; m[o + 9] = z * dx - x * dz; m[o + 10] = x * dy - y * dx; m[o + 11] = 0;
   m[o + 12] = (ax + bx) * 0.5; m[o + 13] = (ay + by) * 0.5; m[o + 14] = (az + bz) * 0.5; m[o + 15] = 1;
+}
+
+/** Flat strip of cloth from a to b, its width along the reference (rx,ry,rz). */
+function ribbon(m, o, ax, ay, az, bx, by, bz, w, t, rx, ry, rz) {
+  let dx = bx - ax, dy = by - ay, dz = bz - az;
+  const l = Math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-6; dx /= l; dy /= l; dz /= l;
+  let k = rx * dx + ry * dy + rz * dz, x = rx - dx * k, y = ry - dy * k, z = rz - dz * k;
+  k = Math.sqrt(x * x + y * y + z * z); if (k < 0.05) { x = dy; y = -dx; z = 0; k = Math.sqrt(x * x + y * y) + 1e-6; }
+  x /= k; y /= k; z /= k;
+  const s = l * 1.08;
+  m[o] = x * w; m[o + 1] = y * w; m[o + 2] = z * w; m[o + 3] = 0; m[o + 4] = dx * s; m[o + 5] = dy * s; m[o + 6] = dz * s; m[o + 7] = 0;
+  m[o + 8] = (y * dz - z * dy) * t; m[o + 9] = (z * dx - x * dz) * t; m[o + 10] = (x * dy - y * dx) * t; m[o + 11] = 0;
+  m[o + 12] = (ax + bx) * 0.5; m[o + 13] = (ay + by) * 0.5; m[o + 14] = (az + bz) * 0.5; m[o + 15] = 1;
+}
+
+/** Instance from a frame (columns X, Y, Z), a scale for each axis and an origin. */
+function place(m, o, f, k, sx, sy, sz, x, y, z) {
+  m[o] = f[k] * sx; m[o + 1] = f[k + 1] * sx; m[o + 2] = f[k + 2] * sx; m[o + 3] = 0;
+  m[o + 4] = f[k + 3] * sy; m[o + 5] = f[k + 4] * sy; m[o + 6] = f[k + 5] * sy; m[o + 7] = 0;
+  m[o + 8] = f[k + 6] * sz; m[o + 9] = f[k + 7] * sz; m[o + 10] = f[k + 8] * sz; m[o + 11] = 0;
+  m[o + 12] = x; m[o + 13] = y; m[o + 14] = z; m[o + 15] = 1;
 }
 
 // Shared scratch.
@@ -312,8 +508,9 @@ export class Stickman {
     this.sys = sys; this.slot = slot; this.name = opts.name || ''; this.alive = true;
     this.state = {
       x: 0, y: 0, z: 0, yaw: 0, pitch: 0, vx: 0, vy: 0, vz: 0, crouch: 0, lean: 0, grounded: true, ads: 0, sprint: 0, weapon: 'sokol', sight: 'iron',
-      suppressor: false, action: 'none', actionT: 0, throwable: 'frag', light: false, visible: true,
+      suppressor: false, mods: null, action: 'none', actionT: 0, throwable: 'frag', light: false, visible: true, brace: -1,
     };
+    this.outfit = opts.outfit; this.B = new Float64Array(9); this.hf = new Float64Array(18); this.hg = new Float64Array(6); this.hn = new Float64Array(2); this.waist = 0.35; this.pace = 0;      // lower jacket; hands: X, Y knuckles, Z back; index side
     this.P = new Float64Array(JOINTS * 3);
     this.Q = new Float64Array(JOINTS * 3); this.qdt = 1 / 60;
     this.sx = new Float64Array(NS); this.sv = new Float64Array(NS);
@@ -325,9 +522,9 @@ export class Stickman {
     this.joint = new Float64Array(36);                                       // knees and elbows, see _calm
     this.scarf = new Float64Array(12); this.scarfV = new Float64Array(12);
     this.ragdoll = new Ragdoll(); this.drop = new DropBody();
-    this.wd = null; this.geo = null; this.geoKey = ''; this.lastAct = 'none'; this.lastActT = 0; this.actRate = 0;
+    this.wd = null; this.geo = null; this.def = null; this.lastAct = 'none'; this.lastActT = 0; this.actRate = 0;
     this.side = 1; this.lastHit = -1; this.lastHitT = 0; this.seed = slot * 7.31 + 1.7;
-    this.ink = 1; this.near = false; this.settled = false; this.fresh = true; this.stale = true; this.drawn = false; this.skip = 0; this.pend = 0; this.steps = 0; this.handErrL = 0; this.handErrR = 0;
+    this.ink = 1; this.far01 = 0; this.plain = false; this.near = false; this.settled = false; this.fresh = true; this.stale = true; this.drawn = false; this.skip = 0; this.pend = 0; this.steps = 0; this.handErrL = 0; this.handErrR = 0;
     const g = opts.group, mat = sys.weaponMaterial;
     this.mesh = new THREE.Mesh(undefined, mat); this.meshA = new THREE.Mesh(undefined, mat); this.meshB = new THREE.Mesh(undefined, mat); this.prop = new THREE.Mesh(undefined, mat);
     for (const m of [this.mesh, this.meshA, this.meshB, this.prop]) { m.matrixAutoUpdate = false; m.visible = false; m.frustumCulled = false; m.layers.enable(2); g.add(m); }
@@ -335,14 +532,20 @@ export class Stickman {
   }
 
   // ------------------------------------------------------------------ public actions
+  /**
+   * One shot. The blow goes into the butt, the shoulder gives, the chest rocks back and turns, the hips and knees take
+   * the rest and the head follows last. A body that is badly braced lets everything travel further.
+   */
   fire() {
     if (!this.wd || !this.alive) return;
-    const r = this.wd.def.recoil, v = this.sv, soft = this.state.suppressor ? 0.85 : 1, y = this.state.yaw;
-    v[RB] += r.back * 112 * soft; v[RP] += r.pitch * DEG * 58 * soft;
+    const r = this.def.recoil, v = this.sv, y = this.state.yaw, L = (1.5 - 0.8 * this.braceW) * (this.state.suppressor ? 0.9 : 1), k = r.back * L;
+    v[RB] = Math.min(v[RB] + k * 140, 5.6); v[RP] = Math.min(v[RP] + r.pitch * DEG * 74 * L, 9);
     this.side = -this.side;
-    v[RY] += r.yaw * DEG * 40 * (this.side * 0.6 + noise1(this.time * 9, 2));
-    v[CHP] += r.back * 62 * soft; v[CHY] -= r.back * 46 * soft; v[HDP] += r.back * 34;
-    v[STX] += Math.sin(y) * r.back * 7; v[STZ] += Math.cos(y) * r.back * 7;
+    v[RY] -= r.yaw * DEG * 46 * L * (this.wd.pull * 0.55 + this.side * 0.4 + noise1(this.time * 9, 2) * 0.5);
+    v[SHB] = Math.min(v[SHB] + k * 72, 2.6);
+    v[CHP] += k * 84; v[CHY] -= k * (this.wd.long ? 62 : 14); v[CHR] -= k * 16; v[HDP] += k * 46; v[HDR] -= k * (this.wd.long ? 16 : 0);
+    v[STX] += Math.sin(y) * k * 11; v[STZ] += Math.cos(y) * k * 11; v[LAND] += k * 3.4;
+    this.heat = Math.min(1, this.heat + 0.13 + r.pitch * 0.03);
     this.alert = 1.1; this.shotT = 0;
   }
 
@@ -459,6 +662,7 @@ export class Stickman {
     this.vx = s.vx; this.vz = s.vz; this.ax = this.az = 0; this.yOff = 0; this.slope = 0; this.climb = 0; this.edge = false; this.ex = this.ey = this.ez = 0; this.es = 0; this.ec = 1;
     this.pYaw = s.yaw; this.restYaw = s.yaw; this.turnT = 0; this.idleT = 1; this.back = false; this.running = false; this.runW = 0; this.moveW = 0; this.boost = 0;
     this.moving = false; this.phase = 0; this.air = false; this.airT = 0; this.drop0 = 0; this.dropV = 0; this.calmed = false; this.alert = 0; this.hotW = 0; this.shotT = 9;
+    this.braceW = 0.5; this.heat = 0; this.looseY = this.looseP = 0; this.exert = 0; this.br = this.seed; this.bob0 = 0; this.snk = 0; this.busyW = 0; this.unev = 0;
     this.adsW = s.ads; this.lowW = 0; this.carryW = s.sprint; this.wall = 0; this.wallT = 0; this.wallProbe = this.slot; this.tubeDur = 0; this.bal = 0;
     const cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
     for (let i = 0; i < 2; i++) {
@@ -601,6 +805,16 @@ export class Stickman {
     const yaw = s.yaw, sa = Math.sin(yaw), ca = Math.cos(yaw);
     const accF = -this.ax * sa - this.az * ca, accR = this.ax * ca - this.az * sa;
     this.alert = Math.max(0, this.alert - dt); this.shotT += dt;
+    // How firmly the body holds the gun; on full auto whatever is not held starts to climb and swing.
+    const trait = this.outfit.trait - 0.5, HO = this.wd.hold, tn = this.time;
+    this.braceW = damp(this.braceW, this._braceOf(v), 12, dt);
+    if (this.shotT > 0.09) this.heat *= Math.exp(-3 * dt);
+    const loose = this.heat * (1 - this.braceW), long = this.wd.long;
+    this.looseY = loose * (0.13 * noise1(tn * 3.1, this.seed + 41) + 0.05 * noise1(tn * 8.3, this.seed + 43) + 0.05 * this.wd.pull);
+    this.looseP = loose * (0.085 + 0.08 * noise1(tn * 4.1, this.seed + 47)) * (long ? 1 : 1.3);
+    // Out of breath after a run, for a while.
+    this.exert = damp(this.exert, s.sprint > 0.5 && v > 3 ? 1 : 0, s.sprint > 0.5 ? 0.3 : 0.16, dt);
+    this.br += dt * (1.55 + 2.7 * this.exert);
 
     // ---- floor height: the hips follow the feet, not the collider that already stands on the next step
     if (s.grounded && !this.air) {
@@ -652,6 +866,9 @@ export class Stickman {
     this.moveW = damp(this.moveW, this.moving ? 1 : 0, 9, dt);
     this.adsW = damp(this.adsW, s.ads, 24, dt); this.carryW = damp(this.carryW, s.sprint, 16, dt);
     const run = this.runW, move = this.moveW, ads = this.adsW, carry = smooth01(this.carryW);
+    // Slow without aiming is careful on purpose: soft knees, feet lifted over what may lie there and set down flat.
+    this.snk = damp(this.snk, this.moving && run < 0.4 ? (1 - ads) * smoothstep(0.4, 0.9, v) * (1 - smoothstep(1.85, 2.4, v)) * (1 - clamp01(Math.abs(this.slope) * 4)) : 0, 7, dt);
+    const snk = this.snk * (1 - cr), tac = ads * move * (1 - run) * (1 - cr);
 
     // ---- which way the hips point
     const travel = v > 0.05 ? Math.atan2(-vx, -vz) : yaw;
@@ -676,14 +893,27 @@ export class Stickman {
 
     // ---- gait
     const cf = v > 0.05 ? (-vx * sp - vz * cp) / v : 1;                       // how much of the travel is along the feet
-    const duty = dutyOf(v, run, cr);
-    let hz = strideHz(v, run, cr) * (cf >= 0 ? 1 + 0.4 * (1 - cf) : 1.28 + 0.12 * (1 + cf));
+    const duty = dutyOf(v, run, cr) + 0.035 * snk;
+    // Nobody walks like a clock: the beat drifts, and one leg is always a little quicker than the other.
+    this.unev = noise1(tn * 0.6, this.seed + 3);
+    let hz = strideHz(v, run, cr) * (cf >= 0 ? 1 + 0.4 * (1 - cf) : 1.28 + 0.12 * (1 + cf)) * (1 + (0.05 * this.unev + 0.07 * trait) * (1 - clamp01(Math.abs(this.slope) * 4)) + (this.phase < 0.5 ? 0.022 : -0.022) * Math.sign(trait) + 0.05 * tac + 0.11 * snk);
     this.boost = Math.max(0, this.boost - dt * 3.6);
     // Stairs are taken in short quick steps, two treads at most when walking.
     const up = Math.max(0, this.slope), down = Math.max(0, -this.slope), stairs = clamp01((up + down) / 0.55) * move;
     hz = Math.min(hz * (1 + 0.5 * stairs), 1.72 + 0.7 * stairs) * (1 + this.boost);
-    if (this.moving && !wasMoving && !this.air) this._startGait(vx, vz, duty);
-    if (!this.moving && wasMoving && !this.air) for (let i = 0; i < 2; i++) if (feet[i].mode === SWING) this._rebase(feet[i], 0.19);
+    if (this.moving && !wasMoving && !this.air) {
+      this._startGait(vx, vz, duty);
+      // The weight goes over the standing leg, the knees give and the trunk tips into the first step.
+      const on = feet[0].mode === SWING ? 1 : -1;
+      V[SWX] += cp * on * 0.17; V[SWZ] -= sp * on * 0.17; V[LAND] += 0.24; V[TLF] += 0.45 * cf; V[WDY] -= 0.1; V[CHP] -= 0.16 * cf;
+    }
+    if (!this.moving && wasMoving && !this.air) {
+      for (let i = 0; i < 2; i++) if (feet[i].mode === SWING) this._rebase(feet[i], 0.19);
+      // Stopping: the last step takes the weight in the knees, chest and gun carry on for a moment, then settle.
+      const p = clamp01(this.pace / 4);
+      V[LAND] += 0.2 + 0.55 * p; V[CHP] -= 0.35 + 0.75 * p; V[WDY] -= 0.12 + 0.2 * p; V[HDP] += 0.2 * p;
+    }
+    this.pace = v > this.pace ? v : damp(this.pace, v, 5, dt);
     const dph = this.moving && !this.air ? hz * dt : 0;
     this.phase = frac(this.phase + dph);
 
@@ -691,26 +921,30 @@ export class Stickman {
     const u2 = frac(this.phase * 2), slow = clamp01(v / 1.2);
     const aw = 0.5 * clamp(0.03 + 0.027 * (v - 0.7), 0.02, 0.062) * (1 - 0.3 * ads), ar = 0.5 * lerp(0.082, 0.062, clamp01((v - 3) / 3));
     let bob = lerp(-aw * Math.cos(TAU * (u2 - duty + 0.5)), -ar * Math.cos(TAU * (u2 - duty)), run) * move * slow;
-    bob *= 1 - 0.68 * cr;
+    // Behind the sights and on tiptoe the legs swallow the bob, so that the head and the gun travel level.
+    bob *= (1 - 0.68 * cr) * (1 - 0.42 * ads) * (1 - 0.35 * snk) * (1 + 0.3 * trait);
     const trunkF = this._spring(K, TLF, clamp(Math.atan(accF / 9.81) * 0.42, -0.17, 0.26)), trunkS = this._spring(K, TLS, clamp(Math.atan(accR / 9.81) * 0.34 + Math.atan(v * -this.yawRate / 9.81) * 0.45, -0.2, 0.2));
     const land = clamp(this._spring(K, LAND, 0), -0.05, 0.32 - 0.16 * cr);
     const offX = this._spring(K, SWX, clamp(-this.ax * 0.0032, -0.06, 0.06)), offZ = this._spring(K, SWZ, clamp(-this.az * 0.0032, -0.06, 0.06));
     const stX = this._spring(K, STX, 0), stZ = this._spring(K, STZ, 0);
     const buckL = clamp(this._spring(K, BKL, 0), -0.02, 0.12), buckR = clamp(this._spring(K, BKR, 0), -0.02, 0.12);
     const idle = 1 - move, tm = this.time;
-    const breath = Math.sin(tm * 1.55) * (0.6 + 0.4 * idle), shift = noise1(tm * 0.31, 11) * idle * (1 - ads * 0.6) * (1 - 0.6 * cr);
+    const breath = Math.sin(this.br) * (0.6 + 0.4 * idle) * (1 + 2.2 * this.exert), shift = noise1(tm * 0.31, 11) * idle * (1 - ads * 0.6) * (1 - 0.6 * cr);
 
-    let ph = lerp(PELVIS_STAND, PELVIS_CROUCH, cr) - 0.03 * run - 0.02 * ads * (1 - cr) - 0.02 * move * (1 - run) * (1 - cr) - 0.03 * leanAbs - land - (buckL + buckR) * 0.45 + bob + breath * 0.0018 - Math.abs(shift) * 0.006 - (down * 0.15 + up * 0.05) * move * (1 - 0.6 * cr);
+    let ph = lerp(PELVIS_STAND, PELVIS_CROUCH, cr) - 0.03 * run - (lerp(HO.knee[0], HO.knee[1], Math.max(ads, this.hotW * 0.6)) + 0.012 * this.heat) * (1 - cr) * (1 - run) - 0.02 * move * (1 - run) * (1 - cr) - 0.034 * snk - 0.022 * tac - 0.045 * leanAbs * (1 - cr) - land - (buckL + buckR) * 0.45 + bob + breath * 0.0018 - Math.abs(shift) * 0.006 - (down * 0.15 + up * 0.05) * move * (1 - 0.6 * cr);
     if (this.air) {
       const push = smoothstep(0, 0.05, this.airT) * (1 - smoothstep(0.09, 0.22, this.airT));
       ph += (s.vy > 0.5 || this.airT < 0.12 ? 0.035 * push : 0);
     }
     const sway = lerp(lerp(0.036, 0.02, clamp01((v - 0.7) / 1)), 0.009, run) * (1 + 0.5 * cr) * -Math.cos(TAU * (this.phase - duty * 0.5)) * move * slow;
-    const lat = sway + shift * 0.022;
+    const lat = sway * (1 - 0.35 * tac) + shift * 0.03;
     // Leaning the trunk forward sends the hips back, so the weight stays over the feet.
-    const leanF = lerp(0.12 + 0.05 * ads, 0.56, cr) + (lerp(0.02, lerp(0.09, 0.2, clamp01((v - 3) / 2.6)), run) * Math.max(0, cf) - 0.05 * Math.max(0, -cf)) * move * (1 - cr) + trunkF + land * 0.55 + (up * 0.22 - down * 0.08) * move * (1 - cr) + climb * 0.22;
+    const set = Math.max(ads, this.hotW * 0.7);
+    const leanF = lerp(lerp(HO.lean[0], HO.lean[1], set) + 0.05 * this.heat * (long ? 1 : 0.4) + 0.05 * snk, 0.56, cr) + (lerp(0.02, lerp(0.09, 0.2, clamp01((v - 3) / 2.6)), run) * Math.max(0, cf) - 0.05 * Math.max(0, -cf)) * move * (1 - cr) + trunkF + land * 0.55 + (up * 0.22 - down * 0.08) * move * (1 - cr) + climb * 0.22;
     this.bal = damp(this.bal, Math.sin(leanF - trunkF) * 0.52 * lerp(0.42, 0.12, run * (1 - cr)), 14, dt);
-    const px = s.x + offX + stX + cp * lat + ca * peek * 0.075 + sa * this.bal, pz = s.z + offZ + stZ - sp * lat - sa * peek * 0.075 + ca * this.bal;
+    // Looking round a corner: the hips go out over the near foot, that knee bends, and only then does the trunk tip.
+    const out = peek * 0.12;
+    const px = s.x + offX + stX + cp * lat + ca * out + sa * this.bal, pz = s.z + offZ + stZ - sp * lat - sa * out + ca * this.bal;
 
     // ---- pelvis orientation
     const fw = Math.max(-1, Math.min(1, cf * 1.2));
@@ -776,10 +1010,12 @@ export class Stickman {
     const chestP = this._spring(K, CHP, 0), chestR = this._spring(K, CHR, 0), chestY = this._spring(K, CHY, 0);
     const hP = clamp(chestP, -0.42, 0.42), hR = clamp(chestR, -0.42, 0.42), hY = clamp(chestY, -0.42, 0.42);
     const swing = lerp(0.07, 0.17, clamp01((v - 1.5) / 4)) * Math.cos(TAU * this.phase) * fw * move * clamp01((v - 0.5) / 0.6) * (1 - 0.65 * ads) * (d.long ? 0.8 : 1);
-    const blade = d.blade * (1 - carry) * lerp(0.7, 1, ads);
-    const cYaw = yaw + blade + swing + hY + turn - (peek > 0 ? peek * 0.1 : 0);
+    const blade = -lerp(HO.blade[0], HO.blade[1], ads) * (1 - carry);
+    // Eyes first, then the gun, then the chest, and the hips with the feet last.
+    const lag = this._spring(K, CLG, clamp(-this.yawRate * 0.045, -0.24, 0.24));
+    const cYaw = yaw + blade + swing + hY + turn + lag - this.looseY * 0.45 - (peek > 0 ? peek * 0.1 : 0);
     const aimP = s.pitch, tw = wrapAngle(cYaw - (pYaw + pr)), rollS = hR - trunkS;
-    const base = pYaw + pr, bw = breath * 0.006;
+    const base = pYaw + pr, bw = breath * 0.007;
     euler(F1, base + tw * 0.22, -leanF * 0.62 + aimP * 0.08 + hP * 0.3 - hunch * 0.4, -peek * 0.24 + rollS * 0.35 - list * 0.3);
     P[SP1 * 3] = px + F1[3] * SEG1; P[SP1 * 3 + 1] = py + F1[4] * SEG1; P[SP1 * 3 + 2] = pz + F1[5] * SEG1;
     euler(F1, base + tw * 0.6, -leanF * 1.02 + aimP * 0.2 + hP * 0.7 - hunch + bw, -peek * 0.44 + rollS * 0.75 - list * 0.4);
@@ -792,17 +1028,43 @@ export class Stickman {
 
     // ---- head: looks where the player aims and stays level
     const hdP = clamp(this._spring(K, HDP, 0), -0.5, 0.5), hdR = clamp(this._spring(K, HDR, 0), -0.5, 0.5), H = this.H;
-    const weld = ads * (d.long ? 1 : 0.35);
-    const hYaw = pYaw + clamp(wrapAngle(yaw - pYaw), -1.35, 1.35) + turn * 0.15;
-    euler(F1, cYaw + wrapAngle(yaw - cYaw) * 0.7, cPitch * 0.5 - 0.1 - 0.17 * weld + aimP * 0.16 + hdP * 0.6 - headDown * 0.35, cRoll * 0.42 - 0.13 * weld + hdR * 0.6);
+    // Behind a stock the neck stretches forward and down until the cheek is on it; _weapon finds the last centimetres.
+    const weld = ads * (long ? 1 : 0.12), wary = 0.1 * snk + 0.05 * set * (long ? 1 : 0);
+    const hYaw = pYaw + clamp(wrapAngle(yaw - pYaw), -1.35, 1.35) + turn * 0.15 + noise1(tm * 0.4, this.seed + 9) * 0.05 * idle * (1 - set);
+    euler(F1, cYaw + wrapAngle(yaw - cYaw) * 0.7, cPitch * 0.5 - 0.1 - wary - 0.36 * weld + aimP * 0.16 + hdP * 0.6 - headDown * 0.35, cRoll * 0.42 - 0.12 * weld + hdR * 0.6);
     P[HED * 3] = nx + F1[3] * NECK; P[HED * 3 + 1] = ny + F1[4] * NECK; P[HED * 3 + 2] = nz + F1[5] * NECK;
-    euler(H, hYaw, aimP * 0.92 + hdP - headDown - 0.02, -peek * 0.14 - 0.12 * weld + hdR);
+    euler(H, hYaw, aimP * 0.92 + hdP - headDown - 0.02 - 0.05 * weld, -peek * 0.14 - 0.1 * weld + hdR);
 
     // ---- weapon, then the hands that hold it
-    this._weapon(dt, K, act, at, v, ads, carry, cr, peek, bob, pitchRate, first);
+    const bv = clamp((bob - this.bob0) / dt, -1.5, 1.5); this.bob0 = bob;
+    const inX = this._spring(K, INX, clamp(-accR * 0.0022, -0.035, 0.035)), inY = this._spring(K, INY, clamp(-bv * 0.03, -0.022, 0.022));
+    const push = clamp(this._spring(K, SHB, 0), -0.02, 0.055);
+    this.shB = push - 0.012 * set * (long ? 1 : 1.6); this.shU = long ? 0.032 * ads + push * 0.1 : -0.006 * ads;
+    this._weapon(dt, K, act, at, v, ads, carry, cr, peek, inX, inY, pitchRate, first);
     this._arms(dt, act, at, carry, ads, first);
+    // Lower jacket: between the pelvis and the ribs, turned half way.
+    this._middle();
     this._scarfStep(dt, first);
     this.stale = false;
+  }
+
+  /** Same law as Actor.brace(), for figures whose owner does not tell. */
+  _braceOf(v) {
+    const s = this.state;
+    if (s.brace >= 0) return Math.min(1, s.brace);
+    return clamp01(0.34 + 0.36 * s.ads + 0.2 * s.crouch - 0.3 * clamp01(v / 3.5) - 0.35 * s.sprint + (s.ads > 0.5 && v < 0.3 ? 0.1 : 0) - (s.grounded ? 0 : 0.4) - 0.08 * Math.abs(s.lean));
+  }
+
+  /** Frame of the lower jacket from the hips, the ribs and the way both are turned. */
+  _middle() {
+    const P = this.P, B = this.B, V = this.V, C = this.C, o = SP2 * 3;
+    let yx = P[o] - P[0], yy = P[o + 1] - P[1], yz = P[o + 2] - P[2], k = Math.sqrt(yx * yx + yy * yy + yz * yz) + 1e-9;
+    this.waist = k; yx /= k; yy /= k; yz /= k;
+    let xx = V[0] + C[0], xy = V[1] + C[1], xz = V[2] + C[2]; k = xx * yx + xy * yy + xz * yz; xx -= yx * k; xy -= yy * k; xz -= yz * k;
+    k = Math.sqrt(xx * xx + xy * xy + xz * xz);
+    if (k < 1e-3) return;
+    xx /= k; xy /= k; xz /= k;
+    B[0] = xx; B[1] = xy; B[2] = xz; B[3] = yx; B[4] = yy; B[5] = yz; B[6] = xy * yz - xz * yy; B[7] = xz * yx - xx * yz; B[8] = xx * yy - xy * yx;
   }
 
   _spring(K, i, target) {
@@ -837,7 +1099,7 @@ export class Stickman {
       const h = ph - 0.03 - ANK_H + down * lead;
       lead = Math.min(lead, Math.sqrt(Math.max(0.0025, LMAX * LMAX - h * h)) * 0.93);
     }
-    const width = lerp(lerp(0.062, 0.03, run), 0.115, cr) + (1 - Math.abs(cf)) * 0.05;
+    const snk = this.snk * (1 - cr), width = lerp(lerp(0.062, 0.03, run), 0.115, cr) + (1 - Math.abs(cf)) * 0.05 + 0.022 * this.adsW * (1 - run) + 0.012 * this.unev * (1 - run);
     for (let i = 0; i < 2; i++) {
       const f = feet[i], o = feet[1 - i], side = f.side, phi = frac(this.phase + i * 0.5);
       if (f.mode === PLANTED) {
@@ -865,7 +1127,7 @@ export class Stickman {
             const tau = Math.min(0.5, left > 0 ? left / hz : (1 - f.s) * 0.12);
             const x = s.x + vx * tau + ux * lead + cp * side * width + stX, z = s.z + vz * tau + uz * lead - sp * side * width + stZ;
             const land = cf >= 0 ? -lerp(0.3 * clamp01(v / 1.3), lerp(0.1, -0.06, clamp01((v - 3.5) / 2)), run) * cf : 0.24 * -cf;
-            this._aimFoot(f, x, z, this.pYaw - side * lerp(0.12, 0.05, run) - side * 0.16 * cr, lerp(land * (1 - 0.7 * cr), cf > 0 ? 0.26 : 0.1, clamp01(down * 2.2)), dt);
+            this._aimFoot(f, x, z, this.pYaw - side * lerp(0.12, 0.05, run) - side * 0.16 * cr, lerp(land * (1 - 0.7 * cr) * (1 - 0.8 * snk) + 0.05 * snk, cf > 0 ? 0.26 : 0.1, clamp01(down * 2.2)), dt);
           } else {
             this._stance(f, cr, stX, stZ);
             this._aimFoot(f, T[0], T[1], T[2], 0, dt);
@@ -879,8 +1141,8 @@ export class Stickman {
 
   /** Relaxed fighting stance around the body: writes x, z, yaw into T. */
   _stance(f, cr, stX, stZ) {
-    const s = this.state, y = this.restYaw, sy = Math.sin(y), cy = Math.cos(y), long = this.wd ? this.wd.long : true;
-    const r = f.i ? lerp(0.135, 0.15, cr) : -lerp(0.125, 0.14, cr), u = f.i ? -lerp(long ? 0.16 : 0.1, 0.2, cr) : lerp(long ? 0.14 : 0.09, 0.24, cr);
+    const s = this.state, y = this.restYaw, sy = Math.sin(y), cy = Math.cos(y), h = this.wd ? this.wd.hold : HOLDS.rifle;
+    const r = f.i ? lerp(h.wide, 0.155, cr) : -lerp(h.wide - 0.01, 0.145, cr), u = f.i ? -lerp(h.trail, 0.21, cr) : lerp(h.lead, 0.25, cr);
     T[0] = s.x + stX * 1.5 + cy * r - sy * u; T[1] = s.z + stZ * 1.5 - sy * r - cy * u; T[2] = y + (f.i ? -0.5 : 0.1);
   }
 
@@ -909,7 +1171,7 @@ export class Stickman {
   _stancePitch(f, q, cf, v, run, dt) {
     let want = 0;
     if (cf > 0) {
-      const off = lerp(0.62, 0.42, run), top = lerp(0.62 * clamp01(v / 1.1), lerp(0.78, 0.95, clamp01((v - 3) / 3)), run) * cf, w = smooth01((q - off) / (1 - off));
+      const off = lerp(0.62, 0.42, run), top = lerp(0.62 * clamp01(v / 1.1), lerp(0.78, 0.95, clamp01((v - 3) / 3)), run) * cf * (1 - 0.4 * this.snk), w = smooth01((q - off) / (1 - off));
       want = top * w * w;
     } else want = 0.1 * -cf * (1 - smoothstep(0, 0.2, q)) - 0.16 * -cf * smoothstep(0.72, 1, q);
     f.pitch = damp(f.pitch, want, q < 0.3 ? 34 : 60, dt);
@@ -919,7 +1181,7 @@ export class Stickman {
     const t = f.s, e = smooth01(t), k = e, gait = this.moving && f.quick <= 0;
     // Running on a flight of stairs the whole body sinks or climbs under the swinging foot: the foot goes with it.
     const rise = f.ty - f.floor, dive = clamp01(-rise * 3) * run, ride = clamp01(Math.abs(rise) * 3) * run;
-    const lift = f.quick > 0 && f.quick < 0.12 ? 0.012 : gait ? lerp(lerp(0.045, 0.075, clamp01(v / 1.4)), lerp(0.17, 0.34, clamp01((v - 2.8) / 3)) * (1 - 0.7 * dive) * (1 - 0.4 * ride), run) * (1 - 0.35 * cr) : 0.05;
+    const lift = f.quick > 0 && f.quick < 0.12 ? 0.012 : gait ? lerp(lerp(0.045, 0.075, clamp01(v / 1.4)) + 0.06 * this.snk, lerp(0.17, 0.34, clamp01((v - 2.8) / 3)) * (1 - 0.7 * dive) * (1 - 0.4 * ride), run) * (1 - 0.35 * cr) : 0.05;
     // The foot may be told to land in another direction half way; it turns there at the speed of an ankle.
     f.yaw += clamp(wrapAngle(f.fyaw + wrapAngle(f.tyaw - f.fyaw) * smooth01(t * 1.1) - f.yaw), -15 * dt, 15 * dt);
     // Pitch: the heel leads up and out of the push-off, then the toes come up for the landing.
@@ -1050,23 +1312,28 @@ export class Stickman {
     return act;
   }
 
-  _weapon(dt, K, act, at, v, ads, carry, cr, peek, bob, pitchRate, first) {
-    const s = this.state, d = this.wd, P = this.P, C = this.C, W = this.W, O = this.O, wp = this.wp, H = this.H, long = d.long;
+  _weapon(dt, K, act, at, v, ads, carry, cr, peek, inX, inY, pitchRate, first) {
+    const s = this.state, d = this.wd, P = this.P, C = this.C, W = this.W, O = this.O, wp = this.wp, H = this.H, long = d.long, pk = d.hold.pocket;
     this.hotW = damp(this.hotW, clamp01(this.alert * 2.2), this.alert > 0.5 ? 32 : 9, dt);
-    const hot = this.hotW, busy = act !== 'none';
+    const busy = act !== 'none';
+    this.busyW = damp(this.busyW, act === 'reload' || act === 'cycle' ? 1 : 0, 12, dt);
+    const hot = Math.max(this.hotW, this.busyW);
     // Low ready on the move, half raised when standing, level as soon as a shot has been fired.
     this.lowW = damp(this.lowW, smoothstep(0.5, 2.6, v) * (busy ? 0.3 : 1), 9, dt);
     const low = this.lowW * (1 - hot) * (1 - ads);
     const swayY = Math.sin(TAU * this.phase * 2) * this.moveW, swayX = Math.sin(TAU * this.phase) * this.moveW;
     const c = Math.cos(TAU * this.phase) * this.moveW;
     if (long) {
-      wp[0] = lerp(0.105, 0.12, low); wp[1] = lerp(-0.07, -0.1, low); wp[2] = lerp(-0.045, -0.035, low); wp[3] = lerp(0.1, 0.3, low); wp[4] = lerp(-0.17, -0.5, low); wp[5] = lerp(-0.05, -0.13, low);
-      mix(wp, hot, 0.1, -0.055, -0.045, 0, 0, 0);
-      mix(wp, carry, 0.15 + swayX * 0.02, -0.33 + swayY * 0.014, -0.17 + c * 0.02, 0.98 + c * 0.07, 0.62 + swayY * 0.05, -0.32);
-      mix(wp, ads, 0.085, -0.03, -0.05, 0, 0, 0);
+      // Low ready: the butt stays in the pocket and the muzzle hangs, so that raising it is one short movement.
+      wp[0] = lerp(0.1, 0.11, low); wp[1] = lerp(-0.055, -0.085, low); wp[2] = lerp(-0.064, -0.058, low); wp[3] = lerp(0.12, 0.26, low); wp[4] = lerp(-0.4, -0.62, low); wp[5] = lerp(-0.04, -0.12, low);
+      // Some people prefer high ready: butt low at the ribs, muzzle at the height of the eyes.
+      if (this.outfit.ready) mix(wp, (1 - hot) * (1 - ads), 0.125, -0.25, -0.08, lerp(0.2, 0.26, low), lerp(0.27, 0.34, low), -0.1);
+      mix(wp, hot, pk[0] + 0.012, pk[1] - 0.016, pk[2], 0, 0, 0);
+      mix(wp, carry, 0.15 + swayX * 0.02, -0.33 + swayY * 0.016, -0.17 + c * 0.024, 0.98 + c * 0.09, 0.62 + swayY * 0.06, -0.32);
+      mix(wp, ads, pk[0], pk[1], pk[2], 0, 0, 0);
     } else {
-      wp[0] = lerp(0.04, 0.05, low); wp[1] = lerp(-0.1, -0.24, low); wp[2] = lerp(-0.37, -0.31, low); wp[3] = lerp(0.03, 0.14, low); wp[4] = lerp(-0.12, -0.6, low); wp[5] = 0;
-      mix(wp, hot, 0.03, -0.02, -0.42, 0, 0, 0);
+      wp[0] = lerp(0.02, 0.04, low); wp[1] = lerp(-0.23, -0.27, low); wp[2] = lerp(-0.36, -0.31, low); wp[3] = lerp(0.03, 0.12, low); wp[4] = lerp(-0.5, -0.68, low); wp[5] = 0;
+      mix(wp, Math.max(hot, ads), 0.012, -0.01, -0.45, 0, 0, 0);
       // One-handed run: the pistol arm pumps against the legs.
       const f = c > 0 ? c : 0;
       mix(wp, carry, 0.18 - f * 0.08, -0.3 + f * 0.14 + Math.abs(c) * 0.02, -0.12 - c * 0.2, 0.12 + f * 0.25, -0.35 + c * 0.55, -0.1);
@@ -1081,7 +1348,7 @@ export class Stickman {
       wp[0] += k[0] * w; wp[1] += k[1] * w; wp[2] += k[2] * w; wp[3] += k[3] * w; wp[4] += k[4] * w; wp[5] += k[5] * w;
     } else if (act === 'throw' || act === 'melee') slung = swell(at, 0, 0.13, 0.84, 1);
     else if (act === 'draw') drawn = 1 - minJerk(at / 0.82);
-    if (slung > 0) { if (long) mix(wp, slung, -0.02, -0.26, -0.1, 0.55, -0.95, 0.2); else mix(wp, slung, -0.14, -0.3, -0.24, 0.35, -0.8, 0.3); }
+    if (slung > 0) { if (long) mix(wp, slung, -0.02, -0.26, -0.1, 0.55, -0.95, 0.2); else if (act === 'throw') mix(wp, slung, 0.165, -0.5, 0.0, 0, -1.5, 0.05); else mix(wp, slung, -0.14, -0.3, -0.24, 0.35, -0.8, 0.3); }
     if (drawn > 0) { if (long) mix(wp, drawn, 0.12, -0.34, 0.1, -0.4, -1.15, 0.35); else mix(wp, drawn, 0.2, -0.5, 0.02, 0, -1.35, 0); }
     // Gun against a wall: tip it up instead of poking through.
     const world = this.sys.world;
@@ -1105,27 +1372,42 @@ export class Stickman {
     const armL = this._spring(K, ARL, 0), armR = this._spring(K, ARR, 0), hurt = clamp(armL * 0.5 + armR, -0.3, 0.6);
     this.armL = clamp(armL, -0.3, 0.6); this.armR = clamp(armR, -0.3, 0.6);
     const calm = 1 - 0.6 * ads, t = this.time;
-    const yaw = s.yaw + wp[3] + ry + ly + noise1(t * 0.7, 21) * 0.012 * calm, pitch = clamp(s.pitch * (1 - carry * 0.8 - slung * 0.7) + wp[4], -1.5, 1.5) + rp + lp + noise1(t * 0.8, 22) * 0.012 * calm + Math.sin(t * 1.55 + 0.6) * 0.006 * calm - hurt * 0.35;
-    euler(W, yaw, pitch, wp[5] - peek * 0.17 + swayX * 0.02 * calm + ry * 0.5);
+    const yaw = s.yaw + wp[3] + ly + noise1(t * 0.7, 21) * 0.012 * calm, pitch = clamp(s.pitch * (1 - carry * 0.8 - slung * 0.7) + wp[4], -1.5, 1.5) + lp + noise1(t * 0.8, 22) * 0.012 * calm + Math.sin(this.br + 0.6) * 0.006 * calm * (1 + 2 * this.exert) - hurt * 0.35;
+    const cant = wp[5] - peek * 0.17 + swayX * 0.02 * calm, kick = this.shotT < 1.5 || this.heat > 0.01;
     // Position: long guns hang on the shoulder, everything else is placed by the grip.
-    const N = NEK * 3, sx = wp[0], sy = wp[1] + wy - hurt * 0.1, sz = wp[2] + rb * (long ? 0.55 : 1);
-    let ox = P[N] + C[0] * sx + C[3] * sy + C[6] * sz, oy = P[N + 1] + C[1] * sx + C[4] * sy + C[7] * sz, oz = P[N + 2] + C[2] * sx + C[5] * sy + C[8] * sz;
-    if (long) {
-      const k = (1 - carry) * (1 - slung * 0.6) * (1 - this.climb), st = d.stock;
-      ox -= (W[3] * st[1] + W[6] * st[2]) * k; oy -= (W[4] * st[1] + W[7] * st[2]) * k; oz -= (W[5] * st[1] + W[8] * st[2]) * k;
-      ox += W[6] * rb * 0.45; oy += W[7] * rb * 0.45; oz += W[8] * rb * 0.45;
+    const N = NEK * 3, sx = wp[0] + inX, sy = wp[1] + wy + inY - hurt * 0.1, sz = wp[2] + rb * (long ? 0.7 : 1), st = d.stock;
+    const bx = P[N] + C[0] * sx + C[3] * sy + C[6] * sz, by = P[N + 1] + C[1] * sx + C[4] * sy + C[7] * sz, bz = P[N + 2] + C[2] * sx + C[5] * sy + C[8] * sz;
+    const k = long ? (1 - carry) * (1 - slung * 0.6) * (1 - this.climb) : 0, aim = ads * (1 - drawn) * (scene ? 0 : 1) * (1 - slung);
+    euler(W, yaw, pitch, cant);
+    let up = 0, rt = 0;
+    const h = HED * 3;
+    if (long && aim > 0.002) {
+      // The butt is in the pocket. The gun comes up a little, the eye comes down to the sight line: neck, not gun, does most.
+      const zz = sz - rb * 0.7 - wp[2], ox = bx - C[6] * zz - (W[3] * st[1] + W[6] * st[2]) * k, oy = by - C[7] * zz - (W[4] * st[1] + W[7] * st[2]) * k, oz = bz - C[8] * zz - (W[5] * st[1] + W[8] * st[2]) * k;
+      const dx = P[h] - H[6] * 0.088 + H[0] * 0.03 + H[3] * 0.01 - ox - W[3] * d.sightY, dy = P[h + 1] - H[7] * 0.088 + H[1] * 0.03 + H[4] * 0.01 - oy - W[4] * d.sightY, dz = P[h + 2] - H[8] * 0.088 + H[2] * 0.03 + H[5] * 0.01 - oz - W[5] * d.sightY;
+      const gu = dx * W[3] + dy * W[4] + dz * W[5], gr = dx * W[0] + dy * W[1] + dz * W[2];
+      up = clamp(gu, -0.02, 0.062) * aim; rt = clamp(gr * 0.45, -0.045, 0.02) * aim;
+      const du = clamp(gu - up, -0.09, 0.11) * aim, dr = clamp(gr - rt, -0.08, 0.06) * aim;
+      let hx = P[h] - W[3] * du - W[0] * dr - P[N], hy = P[h + 1] - W[4] * du - W[1] * dr - P[N + 1], hz = P[h + 2] - W[5] * du - W[2] * dr - P[N + 2];
+      const l = NECK / Math.sqrt(hx * hx + hy * hy + hz * hz); hx *= l; hy *= l; hz *= l;
+      P[h] = P[N] + hx; P[h + 1] = P[N + 1] + hy; P[h + 2] = P[N + 2] + hz;
     }
-    const aim = ads * (1 - drawn) * (scene ? 0 : 1) * (1 - slung);
-    if (aim > 0.002) {
-      // Bring the sight line to the eye: lift the gun into the cheek, the head does the rest.
-      const h = HED * 3, ex = P[h] - H[6] * 0.09 + H[0] * 0.018 - H[3] * 0.012, ey = P[h + 1] - H[7] * 0.09 + H[1] * 0.018 - H[4] * 0.012, ez = P[h + 2] - H[8] * 0.09 + H[2] * 0.018 - H[5] * 0.012;
-      if (long) {
-        const dx = ex - ox - W[3] * d.sightY, dy = ey - oy - W[4] * d.sightY, dz = ez - oz - W[5] * d.sightY;
-        const up = clamp(dx * W[3] + dy * W[4] + dz * W[5] - 0.028, -0.04, 0.085) * aim, rt = clamp(dx * W[0] + dy * W[1] + dz * W[2], -0.075, 0.03) * aim;
-        ox += W[3] * up + W[0] * rt; oy += W[4] * up + W[1] * rt - bob * 0.5 * aim; oz += W[5] * up + W[2] * rt;
-      } else {
-        const ext = 0.4 - rb * 1.4, tx = ex - W[3] * (d.sightY + 0.01) - W[6] * ext, ty = ey - W[4] * (d.sightY + 0.01) - W[7] * ext, tz = ez - W[5] * (d.sightY + 0.01) - W[8] * ext;
-        ox += (tx - ox) * aim; oy += (ty + wy - oy) * aim; oz += (tz - oz) * aim;
+    // The muzzle climbs about the shoulder; the arms fight what the body does not hold.
+    if (kick || Math.abs(ry) + Math.abs(rp) > 1e-4) euler(W, yaw + ry + this.looseY, pitch + rp + this.looseP, cant + ry * 0.5 - this.looseY * 0.4);
+    let ox = bx - (W[3] * st[1] + W[6] * st[2]) * k + W[3] * up + W[0] * rt, oy = by - (W[4] * st[1] + W[7] * st[2]) * k + W[4] * up + W[1] * rt, oz = bz - (W[5] * st[1] + W[8] * st[2]) * k + W[5] * up + W[2] * rt;
+    if (long) { ox += W[6] * rb * 0.3 * k; oy += W[7] * rb * 0.3 * k; oz += W[8] * rb * 0.3 * k; } else if (aim > 0.002) {
+      // Pistol: both arms push it out in front of the right eye, and it jumps in the wrists.
+      const ext = 0.565 - rb * 1.6, ex = P[h] - H[6] * 0.088 + H[0] * 0.012 + H[3] * 0.008, ey = P[h + 1] - H[7] * 0.088 + H[1] * 0.012 + H[4] * 0.008, ez = P[h + 2] - H[8] * 0.088 + H[2] * 0.012 + H[5] * 0.008;
+      euler(F2, yaw, pitch, cant);
+      const tx = ex - F2[3] * (d.sightY + 0.004) - F2[6] * ext, ty = ey - F2[4] * (d.sightY + 0.004) - F2[7] * ext, tz = ez - F2[5] * (d.sightY + 0.004) - F2[8] * ext, lift = rp * 0.16;
+      ox += (tx - ox) * aim; oy += (ty + wy + inY + lift - oy) * aim; oz += (tz - oz) * aim;
+      // Never further out than the firing arm reaches with a trace of bend left in the elbow.
+      const gr = d.grip, qx = P[N] + C[0] * CLAV_X + C[3] * CLAV_Y, qy = P[N + 1] + C[1] * CLAV_X + C[4] * CLAV_Y, qz = P[N + 2] + C[2] * CLAV_X + C[5] * CLAV_Y;
+      for (let i = 0; i < 2; i++) {
+        const ax = ox + W[0] * gr[0] + W[3] * gr[1] + W[6] * gr[2] - qx, ay = oy + W[1] * gr[0] + W[4] * gr[1] + W[7] * gr[2] - qy, az = oz + W[2] * gr[0] + W[5] * gr[1] + W[8] * gr[2] - qz;
+        const far = Math.sqrt(ax * ax + ay * ay + az * az) - ARM * 0.985;
+        if (far <= 0) break;
+        ox += W[6] * far * 1.08; oy += W[7] * far * 1.08; oz += W[8] * far * 1.08;
       }
     }
     O[0] = ox; O[1] = oy; O[2] = oz;
@@ -1162,7 +1444,7 @@ export class Stickman {
   }
 
   _arms(dt, act, at, carry, ads, first) {
-    const P = this.P, C = this.C, d = this.wd, long = d.long, lh = d.lh, gr = d.grip;
+    const P = this.P, C = this.C, d = this.wd, long = d.long, lh = d.lh, gr = d.grip, HO = d.hold, back = d.back * ads;
     this.pa = this.pb = 0; this.pa2 = this.pb2 = 0; this.pam = this.pbm = ON; this.partsOn = false; this.propKind = 0; this.shellOn = false;
     let trL = null, trR = null, loose = false;
     if (act === 'reload' || act === 'cycle') {
@@ -1190,7 +1472,7 @@ export class Stickman {
       this._point(CHE, long ? -0.2 : -0.1, long ? -0.38 : -0.27, long ? -0.16 : -0.2);
       T[0] += (x - T[0]) * k; T[1] += (y - T[1]) * k; T[2] += (z - T[2]) * k; loose = true;
     } else {
-      this._point(WPN, lh[0], lh[1], lh[2]);
+      this._point(WPN, lh[0], lh[1], lh[2] + back);
       if (!long && carry > 0.01) {
         const x = T[0], y = T[1], z = T[2], c = -Math.cos(TAU * this.phase) * this.moveW, f = c > 0 ? c : 0;
         this._point(CHE, -0.19 + f * 0.1, -0.3 + f * 0.17 + Math.abs(c) * 0.02, -0.1 - c * 0.23);
@@ -1210,14 +1492,62 @@ export class Stickman {
     lx += C[0] * hl[0] + C[3] * hl[1] + C[6] * hl[2]; ly += C[1] * hl[0] + C[4] * hl[1] + C[7] * hl[2]; lz += C[2] * hl[0] + C[5] * hl[1] + C[8] * hl[2];
     rx += C[0] * hr[0] + C[3] * hr[1] + C[6] * hr[2]; ry += C[1] * hr[0] + C[4] * hr[1] + C[7] * hr[2]; rz += C[2] * hr[0] + C[5] * hr[1] + C[8] * hr[2];
 
-    const pump = long ? 0 : carry;
-    this._arm(0, lx, ly, lz, lerp(-0.55, -0.3, pump), lerp(-0.85, -0.35, pump), lerp(0.12, 0.95, pump), act === 'none' && (long || carry < 0.01) && this.climb === 0 ? lh : null);
+    const pump = long ? 0 : carry, set = Math.max(ads, this.hotW), eR = HO.eR, eL = HO.eL, fight = this.looseY * 1.6;
+    this._arm(0, lx, ly, lz, lerp(lerp(-0.42, eL[0], set) + fight, -0.3, pump), lerp(lerp(-1, eL[1], set), -0.35, pump), lerp(lerp(0.12, eL[2], set), 0.95, pump), (act === 'none' || (act === 'cycle' && d.def.cycle === 'pump')) && (long || carry < 0.01) && this.climb === 0 ? lh : null);
     // How far the hand is from the place on the gun it settled for (sliding along the fore-end is no error).
     this.handErrL = loose || this.climb > 0 ? 0 : Math.hypot(P[HAL * 3] - T[0], P[HAL * 3 + 1] - T[1], P[HAL * 3 + 2] - T[2]);
-    this._arm(1, rx, ry, rz, lerp(lerp(0.62, 0.72, ads), 0.3, pump), lerp(lerp(-0.85, -0.62, ads), -0.35, pump), lerp(0.3, 0.95, pump), null);
+    this._arm(1, rx, ry, rz, lerp(lerp(0.4, eR[0], set) + fight, 0.3, pump), lerp(lerp(-1, eR[1], set), -0.35, pump), lerp(lerp(0.3, eR[2], set), 0.95, pump), null);
     this._calm(dt, SHL, ELL, 2); this._calm(dt, SHR, ELR, 3); this.calmed = true;
     const g = HAR * 3;
     this.handErrR = Math.hypot(P[g] - rx, P[g + 1] - ry, P[g + 2] - rz);
+    this._grips();
+  }
+
+  /** Where a hand is in the weapon frame, into U. */
+  _inGun(j) {
+    const P = this.P, W = this.W, O = this.O, x = P[j] - O[0], y = P[j + 1] - O[1], z = P[j + 2] - O[2];
+    U[0] = x * W[0] + y * W[1] + z * W[2]; U[1] = x * W[3] + y * W[4] + z * W[5]; U[2] = x * W[6] + y * W[7] + z * W[8];
+  }
+  _grips() {
+    const d = this.wd, lh = d.lh, mg = d.mg, gr = d.grip;
+    this._inGun(HAL * 3);
+    // Along a handguard the hand may sit anywhere; round a grip it has one place.
+    const dz = d.LG.g[2] < -0.5 ? Math.max(0, Math.abs(U[2] - lh[2] - 0.1) - 0.16) : U[2] - lh[2];
+    const near = 1 - smoothstep(0.02, 0.1, Math.hypot(U[0] - lh[0], U[1] - lh[1], dz)), mag = 1 - smoothstep(0.05, 0.17, Math.hypot(U[0] - mg[0], U[1] - mg[1], U[2] - mg[2]));
+    this._hand(0, d.LG, near, mag);
+    this._inGun(HAR * 3);
+    this._hand(1, d.RG, 1 - smoothstep(0.02, 0.1, Math.hypot(U[0] - gr[0], U[1] - gr[1], U[2] - gr[2])), 0);
+  }
+
+  /** Turns a hand: as the grip wants it close to the gun, along the forearm with the thumb forward away from it. */
+  _hand(i, hold, near, mag) {
+    const P = this.P, W = this.W, C = this.C, F = this.hf, G = this.hg, e = (ELL + i) * 3, h = (HAL + i) * 3, o = i * 9, sg = i ? -1 : 1;
+    let fx = P[h] - P[e], fy = P[h + 1] - P[e + 1], fz = P[h + 2] - P[e + 2], l = 1 / (Math.sqrt(fx * fx + fy * fy + fz * fz) + 1e-9);
+    fx *= l; fy *= l; fz *= l;
+    let yx = fx, yy = fy, yz = fz, nx = C[0] * sg - C[3] * 0.3, ny = C[1] * sg - C[4] * 0.3, nz = C[2] * sg - C[5] * 0.3;
+    if (mag > 0.001) {
+      // Magazine, bolt handle: knuckles forward, palm against the gun.
+      yx += (W[0] * 0.2 - W[6] - yx) * mag; yy += (W[1] * 0.2 - W[7] - yy) * mag; yz += (W[2] * 0.2 - W[8] - yz) * mag;
+      nx += (W[0] * sg - nx) * mag; ny += (W[1] * sg - ny) * mag; nz += (W[2] * sg - nz) * mag;
+    }
+    if (near > 0.001) {
+      const y = hold.y, n = hold.n;
+      yx += (W[0] * y[0] + W[3] * y[1] + W[6] * y[2] - yx) * near; yy += (W[1] * y[0] + W[4] * y[1] + W[7] * y[2] - yy) * near; yz += (W[2] * y[0] + W[5] * y[1] + W[8] * y[2] - yz) * near;
+      nx += (W[0] * n[0] + W[3] * n[1] + W[6] * n[2] - nx) * near; ny += (W[1] * n[0] + W[4] * n[1] + W[7] * n[2] - ny) * near; nz += (W[2] * n[0] + W[5] * n[1] + W[8] * n[2] - nz) * near;
+    }
+    l = 1 / (Math.sqrt(yx * yx + yy * yy + yz * yz) + 1e-9); yx *= l; yy *= l; yz *= l;
+    // A wrist bends only so far.
+    const bend = 0.42 - (yx * fx + yy * fy + yz * fz);
+    if (bend > 0) { const k = bend * 1.3; yx += fx * k; yy += fy * k; yz += fz * k; l = 1 / (Math.sqrt(yx * yx + yy * yy + yz * yz) + 1e-9); yx *= l; yy *= l; yz *= l; }
+    let k = nx * yx + ny * yy + nz * yz; nx -= yx * k; ny -= yy * k; nz -= yz * k;
+    l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (l < 0.05) { nx = -F[o + 6]; ny = -F[o + 7]; nz = -F[o + 8]; k = nx * yx + ny * yy + nz * yz; nx -= yx * k; ny -= yy * k; nz -= yz * k; l = Math.sqrt(nx * nx + ny * ny + nz * nz) + 1e-9; }
+    nx /= l; ny /= l; nz /= l;
+    F[o + 3] = yx; F[o + 4] = yy; F[o + 5] = yz; F[o + 6] = -nx; F[o + 7] = -ny; F[o + 8] = -nz;
+    F[o] = ny * yz - nz * yy; F[o + 1] = nz * yx - nx * yz; F[o + 2] = nx * yy - ny * yx;
+    // Side of the index finger: X or -X, depending on the hand.
+    const q = i * 3, m = i ? -1 : 1; G[q] = F[o] * m; G[q + 1] = F[o + 1] * m; G[q + 2] = F[o + 2] * m;
+    this.hn[i] = near;
   }
 
   /** Offset from a target to where the hand still is, in the chest frame. */
@@ -1264,7 +1594,9 @@ export class Stickman {
   /** Shoulder and elbow for a hand target. `slide`: hold point that may move back along the gun when out of reach. */
   _arm(i, x, y, z, px, py, pz, slide) {
     const P = this.P, C = this.C, sg = i ? 1 : -1, n = NEK * 3, sh = (SHL + i) * 3, el = (ELL + i) * 3, ha = (HAL + i) * 3;
-    let cx = C[0] * CLAV_X * sg + C[3] * CLAV_Y, cy = C[1] * CLAV_X * sg + C[4] * CLAV_Y, cz = C[2] * CLAV_X * sg + C[5] * CLAV_Y;
+    // The right shoulder comes up under the stock and gives with every shot; for a pistol both roll forward.
+    const both = this.wd.long ? 0.25 : 1, su = CLAV_Y + (i ? this.shU : this.shU * both), sb = i ? this.shB : this.shB * both, sq = CLAV / Math.sqrt(CLAV_X * CLAV_X + su * su + sb * sb), sx = CLAV_X * sg * sq, sy = su * sq, sz = sb * sq;
+    let cx = C[0] * sx + C[3] * sy + C[6] * sz, cy = C[1] * sx + C[4] * sy + C[7] * sz, cz = C[2] * sx + C[5] * sy + C[8] * sz;
     // The shoulder blade follows a reaching hand.
     let dx = x - P[n] - cx, dy = y - P[n + 1] - cy, dz = z - P[n + 2] - cz, l = Math.sqrt(dx * dx + dy * dy + dz * dz);
     const ex = clamp((l - ARM * 0.84) * 0.85, 0, 0.1);
@@ -1331,6 +1663,12 @@ export class Stickman {
     k = 1 / (Math.hypot(xx, xy, xz) + 1e-9); xx *= k; xy *= k; xz *= k;
     C[0] = xx; C[1] = xy; C[2] = xz; C[3] = yx; C[4] = yy; C[5] = yz; C[6] = xy * yz - xz * yy; C[7] = xz * yx - xx * yz; C[8] = xx * yy - xy * yx;
     if (this.drop.active) { this.drop.update(dt, world); this.drop.frame(this.W, this.O); }
+    // Pelvis from the hips and the lumbar spine; the hands go limp along the forearms.
+    const V = this.V, a = HIL * 3, b = HIR * 3;
+    V[0] = P[b] - P[a]; V[1] = P[b + 1] - P[a + 1]; V[2] = P[b + 2] - P[a + 2];
+    k = 1 / (Math.hypot(V[0], V[1], V[2]) + 1e-9); V[0] *= k; V[1] *= k; V[2] *= k;
+    this._middle();
+    this._hand(0, this.wd.LG, 0, 0); this._hand(1, this.wd.RG, 0, 0);
     this._scarfStep(dt, false);
     // The cloth may not sink into the floor the body lies on.
     if (world) {
@@ -1348,10 +1686,12 @@ export class Stickman {
   // ------------------------------------------------------------------ output
   _equip() {
     const s = this.state;
-    if (s.weapon === this.eqW && s.sight === this.eqS && s.suppressor === this.eqQ) return;
+    if (s.weapon === this.eqW && s.mods === this.eqM && s.sight === this.eqS && s.suppressor === this.eqQ) return;
     if (!WEAPONS[s.weapon]) { if (this.wd) return; s.weapon = 'szpak'; }
-    this.eqW = s.weapon; this.eqS = s.sight; this.eqQ = s.suppressor;
-    this.wd = weaponData(s.weapon); this.geo = weaponGeometry(s.weapon, s.sight, !!s.suppressor);
+    this.eqW = s.weapon; this.eqM = s.mods; this.eqS = s.sight; this.eqQ = s.suppressor;
+    const m = s.mods, at = fittings(m, s.sight, s.suppressor);
+    this.wd = weaponData(s.weapon, at); this.geo = weaponGeometry(s.weapon, at);
+    this.def = m && m.muzzle && m.grip && m.mag ? tunedDef(s.weapon, m) : WEAPONS[s.weapon];
     this.mesh.geometry = this.geo.full;
     if (this.geo.a) this.meshA.geometry = this.geo.a;
     if (this.geo.b) this.meshB.geometry = this.geo.b;
@@ -1381,38 +1721,68 @@ export class Stickman {
   }
 
   _write() {
-    const sys = this.sys, m = sys.limbs.instanceMatrix.array, base = this.slot * LIMBS * 16, P = this.P, C = this.C, V = this.V, W = this.W, O = this.O, H = this.H;
-    const X0 = C[0], X1 = C[1], X2 = C[2], ink = this.ink * 0.0001;
+    const sys = this.sys, I = sys.shapes, m = I.limb.arr, base = this.slot * LIMBS * 16, tm = I.taper.arr, tb = this.slot * TAPERS * 16, P = this.P, C = this.C, V = this.V, W = this.W, O = this.O, H = this.H, B = this.B, F = this.hf, G = this.hg, fit = this.outfit;
+    const X0 = C[0], X1 = C[1], X2 = C[2], thick = this.ink, ink = thick * 0.0001;
     for (let i = 0; i < DRAW.length; i += 4) {
       const a = DRAW[i + 1] * 3, b = DRAW[i + 2] * 3;
       bone(m, base + DRAW[i] * 16, P[a], P[a + 1], P[a + 2], P[b], P[b + 1], P[b + 2], DRAW[i + 3] * ink, X0, X1, X2);
     }
-    // Neck ends inside the ball of the head.
-    let a = NEK * 3, b = HED * 3;
-    bone(m, base + L_NECK * 16, P[a], P[a + 1], P[a + 2], P[a] + (P[b] - P[a]) * 0.55, P[a + 1] + (P[b + 1] - P[a + 1]) * 0.55, P[a + 2] + (P[b + 2] - P[a + 2]) * 0.55, 0.03, X0, X1, X2);
-    // Scarf: a wrap around the neck and a tail.
-    const nx = P[b] - P[a], ny = P[b + 1] - P[a + 1], nz = P[b + 2] - P[a + 2], S = this.scarf;
-    bone(m, base + L_SCARF * 16, P[a] - nx * 0.06, P[a + 1] - ny * 0.06, P[a + 2] - nz * 0.06, P[a] + nx * 0.2, P[a + 1] + ny * 0.2, P[a + 2] + nz * 0.2, 0.058, X0, X1, X2);
-    for (let i = 0; i < 3; i++) { const o = i * 3; bone(m, base + (L_SCARF + 1 + i) * 16, S[o], S[o + 1], S[o + 2], S[o + 3], S[o + 4], S[o + 5], 0.03 - i * 0.004, X0, X1, X2); }
-    for (let i = 0; i < 2; i++) {
-      const s = (SHL + i) * 3, e = (ELL + i) * 3, h = (HAL + i) * 3;
-      // Cuff at the elbow, where the sleeve ends; hands continue the forearm.
-      bone(m, base + (L_BAND + i) * 16, lerp(P[s], P[e], 0.84), lerp(P[s + 1], P[e + 1], 0.84), lerp(P[s + 2], P[e + 2], 0.84), lerp(P[s], P[e], 0.95), lerp(P[s + 1], P[e + 1], 0.95), lerp(P[s + 2], P[e + 2], 0.95), 0.0385, X0, X1, X2);
-      const k = 1 / FORE, dx = (P[h] - P[e]) * k, dy = (P[h + 1] - P[e + 1]) * k, dz = (P[h + 2] - P[e + 2]) * k;
-      bone(m, base + (L_HAND + i) * 16, P[h] - dx * 0.014, P[h + 1] - dy * 0.014, P[h + 2] - dz * 0.014, P[h] + dx * 0.02, P[h + 1] + dy * 0.02, P[h + 2] + dz * 0.02, 0.037, X0, X1, X2);
-      // Two paper-white strokes for eyes.
-      const ex = (i ? 0.043 : -0.043), ey = this.alive ? 0.012 : 0.0, ez = -0.118, q = 0.02;
-      const cx = P[b] + H[0] * ex + H[3] * ey + H[6] * ez, cy = P[b + 1] + H[1] * ex + H[4] * ey + H[7] * ez, cz = P[b + 2] + H[2] * ex + H[5] * ey + H[8] * ez;
-      const bl = this.alive ? (frac(this.time * 0.23 + this.seed) > 0.985 ? 0.15 : 1) : 0.0, ux = H[3] * q * bl + H[0] * q * (1 - bl) * 0.8, uy = H[4] * q * bl + H[1] * q * (1 - bl) * 0.8, uz = H[5] * q * bl + H[2] * q * (1 - bl) * 0.8;
-      bone(m, base + (L_EYE + i) * 16, cx - ux, cy - uy, cz - uz, cx + ux, cy + uy, cz + uz, 0.0135, H[0], H[1], H[2]);
+    const a = NEK * 3, b = HED * 3, nx = P[b] - P[a], ny = P[b + 1] - P[a + 1], nz = P[b + 2] - P[a + 2], S = this.scarf;
+    bone(m, base + L_NECK * 16, P[a], P[a + 1], P[a + 2], P[a] + nx * 0.6, P[a + 1] + ny * 0.6, P[a + 2] + nz * 0.6, 0.043, X0, X1, X2);
+    // Clothes: both halves of the jacket, the vest over it.
+    const one = this.slot * 16, two = this.slot * 32, fat = 1 + (thick - 1) * 0.25, slim = 0.92 * fat;
+    place(I.chest.arr, one, C, 0, slim, 1, slim, P[a], P[a + 1], P[a + 2]);
+    if (fit.vest && sys.tailored) place(I.vest.arr, one, C, 0, fat, 1, fat, P[a], P[a + 1], P[a + 2]);
+    else if (fit.vest) place(I.vest.arr, one, C, 0, 1.06 * slim, 0.94, 1.13 * slim, P[a] - C[3] * 0.012, P[a + 1] - C[4] * 0.012, P[a + 2] - C[5] * 0.012);
+    place(I.belly.arr, one, B, 0, slim, this.waist / 0.35, slim, P[0], P[1], P[2]);
+    // Scarf in the player's colour: a wrap, a short end on the chest and a long one on the back.
+    bone(m, base + L_SCARF * 16, P[a] + nx * 0.02, P[a + 1] + ny * 0.02, P[a + 2] + nz * 0.02, P[a] + nx * 0.24, P[a + 1] + ny * 0.24, P[a + 2] + nz * 0.24, 0.059 * (1 + 0.95 * this.far01), X0, X1, X2);
+    // Far away the cloth is drawn broader: it is what tells people apart.
+    const km = I.box.arr, kb = this.slot * KITS * 16, wide = 0.066 * (1 + 1.9 * this.far01), kx = P[a] - C[0] * 0.022 - C[6] * 0.052, ky = P[a + 1] - C[1] * 0.022 - C[7] * 0.052, kz = P[a + 2] - C[2] * 0.022 - C[8] * 0.052;
+    ribbon(km, kb + K_CLOTH * 16, kx, ky, kz, kx - C[0] * 0.014 - C[3] * 0.15 - C[6] * 0.036, ky - C[1] * 0.014 - C[4] * 0.15 - C[7] * 0.036, kz - C[2] * 0.014 - C[5] * 0.15 - C[8] * 0.036, wide * 0.95, 0.02, X0, X1, X2);
+    // Cloth never hangs flat: every length is turned a little further, so there is colour to see from any side.
+    for (let i = 0; i < 3; i++) {
+      const o = i * 3, u = CLOTH_TURN[i * 2], w = CLOTH_TURN[i * 2 + 1];
+      ribbon(km, kb + (K_CLOTH + 1 + i) * 16, S[o], S[o + 1], S[o + 2], S[o + 3], S[o + 4], S[o + 5], wide * (1 + 0.06 * i), 0.018 * (1 + 1.8 * this.far01), C[0] * u + C[6] * w, C[1] * u + C[7] * w, C[2] * u + C[8] * w);
     }
-    // Head and headband.
-    const hm = sys.heads.instanceMatrix.array;
     for (let i = 0; i < 2; i++) {
-      const o = (this.slot * 2 + i) * 16, sx = i ? HEAD_R * 1.012 : HEAD_R * 0.97, sy = i ? 0.036 : HEAD_R * 1.05, up = i ? 0.062 : 0;
-      const w = i ? 0.945 : 1;
-      hm[o] = H[0] * sx * w; hm[o + 1] = H[1] * sx * w; hm[o + 2] = H[2] * sx * w; hm[o + 4] = H[3] * sy; hm[o + 5] = H[4] * sy; hm[o + 6] = H[5] * sy; hm[o + 8] = H[6] * sx * w; hm[o + 9] = H[7] * sx * w; hm[o + 10] = H[8] * sx * w;
-      hm[o + 12] = P[b] + H[3] * up; hm[o + 13] = P[b + 1] + H[4] * up; hm[o + 14] = P[b + 2] + H[5] * up; hm[o + 15] = 1;
+      const s = (SHL + i) * 3, e = (ELL + i) * 3, h = (HAL + i) * 3, o = i * 9, g = i * 3;
+      // Sleeves; the forearm ends at the wrist, the hand has its own direction.
+      const wx = P[h] - F[o + 3] * WRIST, wy = P[h + 1] - F[o + 4] * WRIST, wz = P[h + 2] - F[o + 5] * WRIST;
+      bone(tm, tb + (T_UPPER + i) * 16, P[s], P[s + 1], P[s + 2], P[e], P[e + 1], P[e + 2], 0.0365 * thick, X0, X1, X2);
+      bone(tm, tb + (T_FORE + i) * 16, P[e], P[e + 1], P[e + 2], wx, wy, wz, 0.031 * thick, X0, X1, X2);
+      this._joint(m, base + (L_ELBOW + i) * 16, s, e, h, 0.006, 0.0325 * thick);
+      // Armband.
+      bone(m, base + (L_BAND + i) * 16, lerp(P[s], P[e], 0.38), lerp(P[s + 1], P[e + 1], 0.38), lerp(P[s + 2], P[e + 2], 0.38), lerp(P[s], P[e], 0.5), lerp(P[s + 1], P[e + 1], 0.5), lerp(P[s + 2], P[e + 2], 0.5), 0.0425 * thick * (1 + 0.45 * this.far01), X0, X1, X2);
+      const hold = i ? this.wd.RG : this.wd.LG, w = this.hn[i], q = hold.thumb, zs = 1 + (hold.thick - 1) * w;
+      place(I.hand.arr, two + i * 16, F, o, fat, fat, zs * fat, P[h] - F[o + 6] * 0.012, P[h + 1] - F[o + 7] * 0.012, P[h + 2] - F[o + 8] * 0.012);
+      const y0 = lerp(0.0, q[0], w), g0 = lerp(0.036, q[1], w), n0 = lerp(0.002, q[2], w), y1 = lerp(0.036, q[3], w), g1 = lerp(0.044, q[4], w), n1 = lerp(0.022, q[5], w);
+      bone(m, base + (L_THUMB + i) * 16, P[h] + F[o + 3] * y0 + G[g] * g0 - F[o + 6] * n0, P[h + 1] + F[o + 4] * y0 + G[g + 1] * g0 - F[o + 7] * n0, P[h + 2] + F[o + 5] * y0 + G[g + 2] * g0 - F[o + 8] * n0,
+        P[h] + F[o + 3] * y1 + G[g] * g1 - F[o + 6] * n1, P[h + 1] + F[o + 4] * y1 + G[g + 1] * g1 - F[o + 7] * n1, P[h + 2] + F[o + 5] * y1 + G[g + 2] * g1 - F[o + 8] * n1, 0.0125 * thick, X0, X1, X2);
+      // Legs: trouser, knee, shin, boot.
+      const hi = (HIL + i) * 3, kn = (KNL + i) * 3, an = (ANL + i) * 3, he = (HEL + i) * 3, to = (TOL + i) * 3;
+      bone(tm, tb + (T_THIGH + i) * 16, P[hi], P[hi + 1], P[hi + 2], P[kn], P[kn + 1], P[kn + 2], 0.046 * thick, X0, X1, X2);
+      bone(tm, tb + (T_SHIN + i) * 16, P[kn], P[kn + 1], P[kn + 2], P[an], P[an + 1], P[an + 2], 0.0375 * thick, X0, X1, X2);
+      this._joint(m, base + (L_KNEE + i) * 16, hi, kn, an, 0.008, 0.0385 * thick);
+      this._boot(I.shoe.arr, two + i * 16, he, to, an, fat);
+      // Two paper-white strokes for eyes.
+      const ex = (i ? 0.035 : -0.035), ey = this.alive ? 0.006 : 0.0, ez = -0.0955, r = 0.016;
+      const cx = P[b] + H[0] * ex + H[3] * ey + H[6] * ez, cy = P[b + 1] + H[1] * ex + H[4] * ey + H[7] * ez, cz = P[b + 2] + H[2] * ex + H[5] * ey + H[8] * ez;
+      const bl = this.alive ? (frac(this.time * 0.23 + this.seed) > 0.985 ? 0.15 : 1) : 0.0, ux = H[3] * r * bl + H[0] * r * (1 - bl) * 0.8, uy = H[4] * r * bl + H[1] * r * (1 - bl) * 0.8, uz = H[5] * r * bl + H[2] * r * (1 - bl) * 0.8;
+      bone(m, base + (L_EYE + i) * 16, cx - ux, cy - uy, cz - uz, cx + ux, cy + uy, cz + uz, 0.0115, H[0], H[1], H[2]);
+    }
+    // Head and what is worn on it.
+    place(I.head.arr, one, H, 0, 0.098 * fat, 0.119 * fat, 0.105 * fat, P[b], P[b + 1], P[b + 2]);
+    if (fit.hat === HAT_CAP) place(I.hat.arr, one, H, 0, fat, 1, fat, P[b], P[b + 1], P[b + 2]);
+    else if (fit.hat === HAT_PEAK) place(I.cap.arr, one, H, 0, fat, 0.84, fat, P[b], P[b + 1], P[b + 2]);
+    if (fit.hat === HAT_HOOD) place(I.hood.arr, one, H, 0, fat, 1, fat, P[b], P[b + 1], P[b + 2]);
+    else if (fit.slack) place(I.hood.arr, one, C, 0, 0.86, 0.42, 0.72, P[a] + C[3] * 0.012 + C[6] * 0.058, P[a + 1] + C[4] * 0.012 + C[7] * 0.058, P[a + 2] + C[5] * 0.012 + C[8] * 0.058);
+    // Pockets, pouches, cords, the peak of a cap.
+    const kit = fit.kit;
+    for (let i = 0; i < kit.length; i++) {
+      if (sys.tailored && kit[i] === STRAP) continue;
+      const t = kit[i], f = t[0] === 0 ? C : t[0] === 1 ? B : H, o = t[0] === 0 ? a : t[0] === 1 ? 0 : b, y = t[0] === 1 ? t[2] * this.waist / 0.35 : t[2];
+      place(km, kb + i * 16, f, 0, t[4], t[5], t[6], P[o] + f[0] * t[1] + f[3] * y + f[6] * t[3], P[o + 1] + f[1] * t[1] + f[4] * y + f[7] * t[3], P[o + 2] + f[2] * t[1] + f[5] * y + f[8] * t[3]);
     }
 
     // Weapon
@@ -1436,7 +1806,7 @@ export class Stickman {
     const kind = this.alive ? this.propKind : 0, prop = this.prop;
     if (kind) {
       const id = kind === 1 ? 'olowek' : (this.state.throwable in THROW ? this.state.throwable : 'frag');
-      if (this.propId !== id) { this.propId = id; prop.geometry = weaponGeometry(id, '', false).full; }
+      if (this.propId !== id) { this.propId = id; prop.geometry = weaponGeometry(id, BARE).full; }
       const p = prop.matrix.elements, h = HAR * 3;
       if (kind === 1) { const t = this.lastActT; euler(F1, this.state.yaw + 0.1, lerp(1.1, -0.06, smoothstep(0.18, 0.5, t)) - smoothstep(0.68, 0.86, t), 0); } else F1.set(C);
       p[0] = F1[0]; p[1] = F1[1]; p[2] = F1[2]; p[4] = F1[3]; p[5] = F1[4]; p[6] = F1[5]; p[8] = F1[6]; p[9] = F1[7]; p[10] = F1[8];
@@ -1445,6 +1815,28 @@ export class Stickman {
     }
     prop.visible = kind > 0;
     this._blob(V);
+  }
+
+  /** Cap of a knee or an elbow: a short stroke on the outside of the bend. */
+  _joint(m, o, a, b, c, out, r) {
+    const P = this.P;
+    let x = P[b] - (P[a] + P[c]) * 0.5, y = P[b + 1] - (P[a + 1] + P[c + 1]) * 0.5, z = P[b + 2] - (P[a + 2] + P[c + 2]) * 0.5;
+    const l = Math.sqrt(x * x + y * y + z * z), k = l > 1e-4 ? out * Math.min(1, l / 0.03) / l : 0;
+    x = P[b] + x * k; y = P[b + 1] + y * k; z = P[b + 2] + z * k;
+    const dx = (P[c] - P[a]) * 0.018, dy = (P[c + 1] - P[a + 1]) * 0.018, dz = (P[c + 2] - P[a + 2]) * 0.018;
+    bone(m, o, x - dx, y - dy, z - dz, x + dx, y + dy, z + dz, r, this.C[0], this.C[1], this.C[2]);
+  }
+
+  /** Boot on the line from the heel to the toe, upright toward the ankle. */
+  _boot(m, o, he, to, an, k) {
+    const P = this.P;
+    let fx = P[to] - P[he], fy = P[to + 1] - P[he + 1], fz = P[to + 2] - P[he + 2], l = 1 / (Math.sqrt(fx * fx + fy * fy + fz * fz) + 1e-9);
+    fx *= l; fy *= l; fz *= l;
+    let ux = P[an] - P[he], uy = P[an + 1] - P[he + 1], uz = P[an + 2] - P[he + 2];
+    l = ux * fx + uy * fy + uz * fz; ux -= fx * l; uy -= fy * l; uz -= fz * l;
+    l = 1 / (Math.sqrt(ux * ux + uy * uy + uz * uz) + 1e-9); ux *= l; uy *= l; uz *= l;
+    F1[0] = fy * uz - fz * uy; F1[1] = fz * ux - fx * uz; F1[2] = fx * uy - fy * ux; F1[3] = fx; F1[4] = fy; F1[5] = fz; F1[6] = ux; F1[7] = uy; F1[8] = uz;
+    place(m, o, F1, 0, k, 1, k, P[he] - fx * HEEL_U, P[he + 1] - fy * HEEL_U, P[he + 2] - fz * HEEL_U);
   }
 
   _blob() {
@@ -1460,8 +1852,8 @@ export class Stickman {
 
   _hide() {
     if (!this.drawn) return;
-    const sys = this.sys, a = this.slot * LIMBS * 16, b = this.slot * 32;
-    sys.limbs.instanceMatrix.array.fill(0, a, a + LIMBS * 16); sys.heads.instanceMatrix.array.fill(0, b, b + 32);
+    const sys = this.sys;
+    for (let i = 0; i < sys.shapeList.length; i++) { const q = sys.shapeList[i], a = this.slot * q.per * 16; q.arr.fill(0, a, a + q.per * 16); }
     sys.blobs.geometry.attributes.iColor.array[this.slot * 4 + 3] = 0; sys.blobs.geometry.attributes.iPos.array[this.slot * 4 + 3] = 0;
     this.mesh.visible = this.meshA.visible = this.meshB.visible = this.prop.visible = false;
     this.drawn = false;
@@ -1475,24 +1867,21 @@ function mix(p, w, a, b, c, d, e, f) {
   if (w <= 0) return;
   p[0] += (a - p[0]) * w; p[1] += (b - p[1]) * w; p[2] += (c - p[2]) * w; p[3] += (d - p[3]) * w; p[4] += (e - p[4]) * w; p[5] += (f - p[5]) * w;
 }
+const BARE = { sight: '', suppressor: false };
+const CLOTH_TURN = [0.35, 0.62, 0.94].flatMap((a) => [Math.cos(a), Math.sin(a)]);
 const STILL = { axis: [0, 0, 1], travel: 0, rot: false, lift: 0, rock: 0, pivot: [0, 0, 0] };
 const THROW = { frag: 1, flash: 1, smoke: 1 };
 const RH = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thickness: 0 };
 const PARTS = ['head', 'torso', 'arm', 'leg'];
 // Hit capsules: joints a, b, radius in mm, part, joint reported.
 const RAY = [
-  HED, HED, 155, 0, HED, NEK, HED, 70, 0, HED,
+  HED, HED, 145, 0, HED, NEK, HED, 70, 0, HED,
   PEL, SP1, 125, 1, PEL, SP1, SP2, 125, 1, SP1, SP2, NEK, 130, 1, SP2, SHL, SHR, 72, 1, NEK,
   SHL, ELL, 58, 2, ELL, SHR, ELR, 58, 2, ELR, ELL, HAL, 54, 2, HAL, ELR, HAR, 54, 2, HAR,
   HIL, KNL, 74, 3, KNL, HIR, KNR, 74, 3, KNR, KNL, ANL, 62, 3, ANL, KNR, ANR, 62, 3, ANR, HEL, TOL, 50, 3, ANL, HER, TOR, 50, 3, ANR,
 ];
-// Drawn capsules: slot, joints a, b, radius in 0.1 mm.
-const DRAW = [
-  L_SPINE1, PEL, SP1, 385, L_SPINE2, SP1, SP2, 455, L_SPINE3, SP2, NEK, 480, L_CLAV, NEK, SHL, 370, L_CLAV + 1, NEK, SHR, 370,
-  L_UPPER, SHL, ELL, 345, L_UPPER + 1, SHR, ELR, 345, L_FORE, ELL, HAL, 272, L_FORE + 1, ELR, HAR, 272,
-  L_HIP, PEL, HIL, 345, L_HIP + 1, PEL, HIR, 345, L_THIGH, HIL, KNL, 365, L_THIGH + 1, HIR, KNR, 365, L_SHIN, KNL, ANL, 325, L_SHIN + 1, KNR, ANR, 325,
-  L_FOOT, HEL, TOL, 300, L_FOOT + 1, HER, TOR, 300,
-];
+// Plain capsules between two joints: slot, joints a, b, radius in 0.1 mm. The rest is drawn by _write.
+const DRAW = [L_BACK, SP1, SP2, 560, L_BACK + 1, SP2, NEK, 480, L_CLAV, NEK, SHL, 390, L_CLAV + 1, NEK, SHR, 390, L_HIP, PEL, HIL, 470, L_HIP + 1, PEL, HIR, 470];
 
 // =========================================================================================== the crowd
 export class StickmanSystem {
@@ -1503,24 +1892,30 @@ export class StickmanSystem {
     scene.add(this.group);
     const mat = materials.sketchMaterial('instanced');
     this.weaponMaterial = materials.sketchMaterial('object');
-    const make = (geo, per) => {
+    // One draw call per shape for the whole crowd. Small things do not cast their own shadow.
+    const make = (name, geo, per, shadow = true) => {
       const n = max * per, mesh = new THREE.InstancedMesh(geo, mat, n);
+      mesh.name = 'stickmen:' + name;
       mesh.instanceMatrix.array.fill(0); mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3).fill(0.2), 3);
       geo.setAttribute('aInstId', new THREE.InstancedBufferAttribute(new Float32Array(n), 1));
-      mesh.frustumCulled = false; mesh.matrixAutoUpdate = false; mesh.layers.enable(2); mesh.count = 0;
+      mesh.frustumCulled = false; mesh.matrixAutoUpdate = false; if (shadow) mesh.layers.enable(2); mesh.count = 0;
       this.group.add(mesh);
-      return mesh;
+      return { mesh, per, arr: mesh.instanceMatrix.array };
     };
-    this.limbs = make(materials.limbGeometry(8, 3), LIMBS);
-    this.heads = make(new THREE.SphereGeometry(1, 18, 12), 2);
+    const g = bodyShapes();
+    this.shapes = {
+      limb: make('limb', materials.limbGeometry(8, 3), LIMBS), taper: make('taper', taperGeometry(), TAPERS), chest: make('chest', g.chest, 1), vest: make('vest', g.vest, 1, false), belly: make('belly', g.belly, 1),
+      head: make('head', new THREE.SphereGeometry(1, 18, 12), 1), cap: make('cap', g.cap, 1, false), hat: make('hat', g.hat, 1, false), hood: make('hood', g.hood, 1), hand: make('hand', g.hand, 2, false), shoe: make('shoe', g.shoe, 2, false), box: make('box', g.box, KITS, false),
+    };
+    this.shapeList = Object.values(this.shapes);
     this.blobs = new THREE.Mesh(materials.inkQuads(max), materials.inkMaterial({ mode: 'decal', shape: 'blob' }));
     this.blobs.frustumCulled = false; this.blobs.matrixAutoUpdate = false; this.blobs.renderOrder = -1;
     const q = this.blobs.geometry.attributes;
     for (let i = 0; i < max; i++) { q.iDir.setXYZW(i, 0, 1, 0, i * 1.7); q.iColor.setXYZW(i, 0.15, 0.15, 0.18, 0); q.iData.setXYZW(i, 0, frac(i * 0.37), 0, 0); }
     this.group.add(this.blobs);
     this.slots = new Array(max).fill(null); this.list = [];
-    this.tables = [new SpringTable(), new SpringTable(), new SpringTable()]; this.frame = 0; this.dirtyId = true;
+    this.tables = [new SpringTable(), new SpringTable(), new SpringTable()]; this.frame = 0; this.dirtyId = true; this.tailored = false;
   }
 
   springs(dt) {
@@ -1531,33 +1926,66 @@ export class StickmanSystem {
     return x.prepare(dt);
   }
 
+  /** Swaps in the sculpted boots, hats and vests once they are fetched. Whatever is missing keeps its plain shape. */
+  async loadSculpted() {
+    await loadParts();
+    for (const [shape, part] of [['shoe', 'boot'], ['hat', 'hat'], ['vest', 'vest']]) {
+      const g = partGeometry(part), mesh = this.shapes[shape].mesh, old = mesh.geometry;
+      if (!g) continue;
+      g.setAttribute('aInstId', old.attributes.aInstId); mesh.geometry = g; old.dispose(); if (part === 'vest') this.tailored = true;
+    }
+  }
+
   create({ color = '#c8402f', name = '' } = {}) {
     let slot = this.slots.indexOf(null);
     if (slot < 0) throw new Error('StickmanSystem: no free slot (max ' + this.max + ')');
-    const s = new Stickman(this, slot, { name, group: this.group });
+    const s = new Stickman(this, slot, { name, group: this.group, outfit: outfitFor(name, color) });
     this.slots[slot] = s; this.list.push(s);
     this._paint(s, color);
     s._equip();
-    const top = this._top();
-    this.limbs.count = top * LIMBS; this.heads.count = top * 2; this.blobs.geometry.instanceCount = top;
+    this._count();
     return s;
+  }
+  _count() {
+    const top = this._top();
+    for (const q of this.shapeList) q.mesh.count = top * q.per;
+    this.blobs.geometry.instanceCount = top;
   }
   _top() { let t = 0; for (let i = 0; i < this.max; i++) if (this.slots[i]) t = i + 1; return t; }
 
-  /** Graphite body in a pullover of the player's colour, with a darker scarf and cuffs, and a wide headband. */
+  /** Outlines between the pieces of one figure: all of them near by, only its contour far away. */
+  _lines(s) {
+    const base = 2 + s.slot * IDS;
+    for (const [q, n, id, own] of s.pieces) q.mesh.geometry.attributes.aInstId.setX(n, base + (s.plain ? 0 : id) - own);
+    for (const q of this.shapeList) q.mesh.geometry.attributes.aInstId.needsUpdate = true;
+  }
+
+  /** Graphite head and hands in worn, muted clothes; the player's colour only on the scarf and the armbands. */
   _paint(s, color) {
-    const hex = new THREE.Color().set(color).getHex(THREE.SRGBColorSpace), c = [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255];
-    const lc = this.limbs.instanceColor, li = this.limbs.geometry.attributes.aInstId, hc = this.heads.instanceColor, hi = this.heads.geometry.attributes.aInstId;
-    const id = 2 + s.slot * 5;
-    for (let i = 0; i < LIMBS; i++) {
-      const k = s.slot * LIMBS + i, trim = i >= L_SCARF && i < L_BAND + 2, eye = i === L_EYE || i === L_EYE + 1;
-      const tint = i === L_SPINE2 || i === L_SPINE3 || (i >= L_CLAV && i < L_FORE);
-      if (tint) lc.setXYZ(k, c[0] + (1 - c[0]) * 0.2, c[1] + (1 - c[1]) * 0.2, c[2] + (1 - c[2]) * 0.2); else if (trim) lc.setXYZ(k, c[0] * 0.62, c[1] * 0.62, c[2] * 0.62); else if (eye) lc.setXYZ(k, 1, 1, 1); else if (i === L_LAMP) lc.setXYZ(k, 1, 0.95, 0.7); else if (i === L_PROP) lc.setXYZ(k, 0.74, 0.42, 0.26); else lc.setXYZ(k, GRAPHITE[0], GRAPHITE[1], GRAPHITE[2]);
-      li.setX(k, id + (tint ? 1 : trim ? 4 : eye ? 2 : i >= L_LAMP ? 3 : 0));
+    const hex = new THREE.Color().set(color).getHex(THREE.SRGBColorSpace), c = [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255].map((v) => v + (1 - v) * 0.1);
+    // Pencil and shade take a good part of the light away again.
+    const f = s.outfit, [coat, legs, hat, boots] = f.cloth.map((k) => k.map((v) => v * 1.2)), sleeve = f.vest ? coat : coat.map((v) => v * 1.03);
+    s.pieces = []; s.plain = false;
+    // `id` keeps neighbouring pieces apart, so that each gets its own outline and its own direction of hatching.
+    const dab = (shape, i, col, id, k = 1) => {
+      const q = this.shapes[shape], n = s.slot * q.per + i, own = shape === 'limb' || shape === 'head' ? 1 : 0;
+      q.mesh.instanceColor.setXYZ(n, col[0] * k, col[1] * k, col[2] * k); s.pieces.push([q, n, id, own]);
+    };
+    for (let i = 0; i < 2; i++) {
+      dab('limb', L_BACK + i, coat, 0); dab('limb', L_CLAV + i, coat, 0); dab('limb', L_HIP + i, legs, 5); dab('limb', L_KNEE + i, legs, 6, 0.8); dab('limb', L_ELBOW + i, coat, 3, 0.86);
+      dab('limb', L_THUMB + i, GRAPHITE, 11); dab('limb', L_BAND + i, c, 9, 0.94); dab('limb', L_EYE + i, [1, 1, 1], 12);
+      dab('taper', T_UPPER + i, sleeve, 2); dab('taper', T_FORE + i, sleeve, 3, 0.96); dab('taper', T_THIGH + i, legs, 5); dab('taper', T_SHIN + i, legs, 6, 0.95);
+      dab('hand', i, GRAPHITE, 11, 1.12); dab('shoe', i, boots, 7);
     }
-    const h = s.slot * 2;
-    hc.setXYZ(h, GRAPHITE[0], GRAPHITE[1], GRAPHITE[2]); hc.setXYZ(h + 1, c[0], c[1], c[2]); hi.setX(h, id); hi.setX(h + 1, id + 1);
-    lc.needsUpdate = li.needsUpdate = hc.needsUpdate = hi.needsUpdate = true;
+    dab('limb', L_NECK, GRAPHITE, 9);
+    dab('limb', L_SCARF, c, 8, 0.92);
+    for (let i = 0; i < 4; i++) dab('box', K_CLOTH + i, c, i & 1 ? 8 : 9, i === 0 ? 1 : 0.94 - i * 0.03);
+    dab('limb', L_LAMP, [1, 0.95, 0.7], 12); dab('limb', L_PROP, [0.74, 0.42, 0.26], 12);
+    dab('chest', 0, coat, 0); dab('vest', 0, VEST, 6); dab('belly', 0, f.vest ? coat : coat, 0);
+    dab('head', 0, GRAPHITE, 9); dab('cap', 0, hat, 10); dab('hat', 0, hat, 10); dab('hood', 0, coat, 10, 0.94);
+    f.kit.forEach((t, i) => dab('box', i, t[0] === 2 ? hat : f.vest ? VEST : coat, t[0] === 2 ? 11 : 4 + (i & 1), t[7]));
+    for (const q of this.shapeList) q.mesh.instanceColor.needsUpdate = true;
+    this._lines(s);
   }
 
   remove(s) {
@@ -1565,13 +1993,12 @@ export class StickmanSystem {
     s._hide(); s.stale = true; s.alive = false;
     this.group.remove(s.mesh, s.meshA, s.meshB, s.prop);
     this.slots[s.slot] = null; this.list.splice(this.list.indexOf(s), 1);
-    const top = this._top();
-    this.limbs.count = top * LIMBS; this.heads.count = top * 2; this.blobs.geometry.instanceCount = top;
+    this._count();
     this._flush();
   }
 
   _flush() {
-    this.limbs.instanceMatrix.needsUpdate = true; this.heads.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < this.shapeList.length; i++) this.shapeList[i].mesh.instanceMatrix.needsUpdate = true;
     this.blobs.geometry.attributes.iPos.needsUpdate = true; this.blobs.geometry.attributes.iColor.needsUpdate = true;
   }
 
@@ -1587,7 +2014,9 @@ export class StickmanSystem {
       const h = Math.min(dt + s.skip, 0.1);
       s.skip = 0; s.near = d2 < 196;
       // Far away the pencil presses harder: strokes thinner than the outline would lose their colour.
-      s.ink = d2 < 100 ? 1 : 1 + 0.7 * clamp01((Math.sqrt(d2) - 10) / 30);
+      s.far01 = d2 < 100 ? 0 : clamp01((Math.sqrt(d2) - 10) / 22); s.ink = 1 + 0.5 * s.far01;
+      // Beyond some 11 m the lines between the pieces of one person would only add up to a black blot.
+      if (s.plain ? d2 < 100 : d2 > 132) { s.plain = !s.plain; this._lines(s); }
       s._equip();
       if (s.alive) { s._animate(h, this.springs(h), far); s.settled = false; } else if (!s._fallen(h) && s.drawn) continue;
       s._write(); s.drawn = true;
@@ -1598,16 +2027,28 @@ export class StickmanSystem {
   dispose() {
     while (this.list.length) this.remove(this.list[0]);
     this.scene.remove(this.group);
-    this.limbs.geometry.dispose(); this.heads.geometry.dispose(); this.blobs.geometry.dispose(); this.blobs.material.dispose();
-    this.limbs.dispose(); this.heads.dispose();
+    for (const q of this.shapeList) { q.mesh.geometry.dispose(); q.mesh.dispose(); }
+    this.blobs.geometry.dispose(); this.blobs.material.dispose();
   }
+}
+
+/** What is fitted to a gun, as the model builder wants it. Torch and laser are too small to be seen on others. */
+function fittings(mods, sight, suppressor) {
+  const at = { ...(mods || {}), sight, suppressor: !!suppressor, laser: false, light: false };
+  if (!at.muzzle) at.muzzle = at.suppressor ? 'suppressor' : 'none';
+  return at;
+}
+/** Prepares one weapon with its modifications (modsOf()), so that nobody has to wait for it in the middle of a match. */
+export function preloadVariant(id, mods) {
+  if (!WEAPONS[id]) return;
+  const at = fittings(mods, mods.sight, mods.suppressor);
+  weaponData(id, at); weaponGeometry(id, at);
 }
 
 /** Builds hand tracks and split meshes up front (loading screen). */
 export function preloadStickmen(sights = ['iron', 'dot', 'holo', 'scope']) {
   for (const id in WEAPONS) {
-    weaponData(id);
-    for (const s of WEAPONS[id].sights) if (sights.includes(s)) { weaponGeometry(id, s, false); if (WEAPONS[id].suppressible) weaponGeometry(id, s, true); }
+    for (const s of WEAPONS[id].sights) if (sights.includes(s)) { const at = { sight: s, suppressor: false, muzzle: 'none', grip: 'none', mag: 'std' }; weaponData(id, at); weaponGeometry(id, at); }
   }
-  weaponGeometry('olowek', '', false); weaponGeometry('frag', '', false); weaponGeometry('flash', '', false); weaponGeometry('smoke', '', false);
+  weaponGeometry('olowek', BARE); weaponGeometry('frag', BARE); weaponGeometry('flash', BARE); weaponGeometry('smoke', BARE);
 }

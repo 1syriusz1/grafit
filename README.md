@@ -21,7 +21,8 @@ są w folderze `vendor`.
 3. Gospodarz ustawia tryb i mapę, po czym startuje.
 
 Gracze łączą się bezpośrednio ze sobą, a gospodarz sędziuje. Jeśli gospodarz wyjdzie, mecz się kończy.
-Niektóre sieci (szkolne, firmowe) blokują takie połączenia. Wtedy pokój powinien założyć ktoś inny.
+Gdy sieć na to nie pozwala (transfer komórkowy, szkoła, firma), gra po kilku sekundach sama przechodzi na publiczny
+serwer wiadomości HiveMQ. Ping jest wtedy wyższy, a przez ten serwer przechodzą nicki i ruchy w grze, bez szyfrowania między graczami.
 
 ## Tryby
 

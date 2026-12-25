@@ -3,18 +3,19 @@
 // Nothing in here trusts the other side: sizes and rates are capped before anybody reads a message.
 
 import { modBits } from '../weapons/defs.js';
+import { RelayHost, relayJoin } from './relay.js';
 
 const PEER_URL = new URL('../../vendor/peerjs.min.js', import.meta.url).href;
 const PREFIX = 'grafit-patyczaki-2-';   // public id of a room = prefix + random code, nothing personal in it
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const STATE_CHANNEL = 77;
-const OPEN_MS = 12000, JOIN_MS = 16000;
+const OPEN_MS = 12000, JOIN_MS = 24000;
+const DIRECT_MS = 5000;                 // a direct link that is not up by then gets company from the relay
 const MAX_TEXT_HOST = 65536, MAX_TEXT_CLIENT = 4096;
 const SILENCE = 9;                      // seconds of our own running time without a word from the other side
 export const MAX_PLAYERS = 8;
 
-// Two independent STUN providers find the public address. There is no relay: the public ones PeerJS ships with no longer
-// exist, so two people behind the strictest kind of router (some mobile and office networks) cannot reach each other.
+// Two independent STUN providers find the public address. Where that is not enough (mobile data, offices) relay.js takes over.
 const ICE = {
   iceServers: [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
@@ -27,7 +28,7 @@ const MESSAGES = {
   'not-found': 'Nie ma pokoju o tym kodzie. Sprawdź litery albo poproś o nowy link.',
   unsupported: 'Ta przeglądarka nie obsługuje połączeń między graczami.',
   network: 'Nie mamy połączenia z serwerem pokojów. Sprawdź internet i spróbuj ponownie.',
-  timeout: 'Pokój nie odpowiada. Sieć jednego z graczy blokuje połączenie. Spróbujcie z innej, na przykład z hotspotu w telefonie.',
+  timeout: 'Pokój nie odpowiada, ani wprost, ani przez serwer zapasowy. Odświeżcie oboje stronę i spróbujcie jeszcze raz.',
   failed: 'Nie udało się połączyć. Spróbujcie, żeby pokój założył ktoś inny.',
   'no-code': 'Nie udało się utworzyć pokoju. Spróbuj ponownie.',
   cancelled: 'Przerwano łączenie.',
@@ -84,6 +85,8 @@ export class Net {
     this.onState = null;         // (linkId, ArrayBuffer)
     this.onBroadcast = null;     // (msg) every match event the host sends out
     this.retryT = 0; this.retryN = 0;
+    this.relay = null;           // host: RelayHost
+    this.relayOnly = false;      // tests: never try the direct way
   }
 
   /** Creates a room and returns its code. Rejects with netError(); code 'cancelled' when close() came first. */
@@ -102,6 +105,8 @@ export class Net {
       }
       this.peer = peer; this.code = code; this.role = 'host'; this.retryN = 0; this.retryT = 0;
       peer.on('connection', (c) => this._accept(c, gen));
+      this.relay = new RelayHost((c) => this._admit(c, gen));
+      this.relay.start(code).catch((err) => console.warn('Serwer zapasowy niedostępny', err));
       return code;
     }
     throw netError('no-code');
@@ -120,15 +125,30 @@ export class Net {
       const done = (err) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer); clearInterval(watch); peer.off('error', onErr);
+        clearTimeout(timer); clearTimeout(second); clearInterval(watch); peer.off('error', onErr);
+        if (around && !viaRelay) around.abort();
         if (gen !== this.gen) { fail(netError('cancelled')); return; }
         if (err) { this.close(); fail(err); } else ok(code);
       };
-      const onErr = (e) => done(translate(e));
+      // The way round: started when the direct way takes too long or fails. Whoever is through first, wins.
+      let around = null, viaRelay = false;
+      const goRound = () => {
+        if (around || settled) return;
+        around = relayJoin(code);
+        around.promise.then((c) => {
+          if (gen !== this.gen || settled) { c.close(); return; }
+          viaRelay = true; if (direct) cut(direct);
+          this.role = 'client'; this.code = code; this._wire(0, c); done(null);
+        });
+      };
+      const second = setTimeout(goRound, this.relayOnly ? 0 : DIRECT_MS);
+      let direct = null;
+      const onErr = (e) => { const err = translate(e); if (err.code === 'timeout' || err.code === 'failed') goRound(); else done(err); };
       const timer = setTimeout(() => done(netError('timeout')), JOIN_MS);
       const watch = setInterval(() => { if (gen !== this.gen) done(null); }, 200);
       peer.on('error', onErr);
-      const conn = peer.connect(PREFIX + code, { reliable: true, serialization: 'raw', label: 'gra' });
+      if (this.relayOnly) return;
+      const conn = direct = peer.connect(PREFIX + code, { reliable: true, serialization: 'raw', label: 'gra' });
       if (!conn) { done(netError('network')); return; }
       conn.on('open', () => {
         if (gen !== this.gen || settled) { cut(conn); return; }
@@ -157,13 +177,15 @@ export class Net {
   }
 
   _accept(conn, gen) {
-    conn.on('open', () => {
-      // A few spare links beyond the seats, so people can be told that the room is full.
-      if (gen !== this.gen || conn.serialization !== 'raw' || this.links.size >= MAX_PLAYERS + 3) { cut(conn); return; }
-      const id = this.nextId++;
-      this._wire(id, conn);
-      if (this.onOpen) this.onOpen(id);
-    });
+    conn.on('open', () => { if (!this._admit(conn, gen)) cut(conn); });
+  }
+  _admit(conn, gen) {
+    // A few spare links beyond the seats, so people can be told that the room is full.
+    if (gen !== this.gen || conn.serialization !== 'raw' || this.links.size >= MAX_PLAYERS + 3) return false;
+    const id = this.nextId++;
+    this._wire(id, conn);
+    if (this.onOpen) this.onOpen(id);
+    return true;
   }
 
   _wire(id, conn) {
@@ -191,6 +213,13 @@ export class Net {
     };
     conn.on('close', link.gone);
     conn.on('error', () => { if (!conn.open) link.gone(); });
+    const heard = (e) => {
+      if (!link.open || !(e.data instanceof ArrayBuffer) || e.data.byteLength > 2048) return;
+      if (host && !this._allow(link, 'states')) return;
+      link.silent = 0;
+      try { if (this.onState) this.onState(id, e.data); } catch (err) { console.warn('Odrzucony stan', err); this._strike(link, 5); }
+    };
+    if (conn.relay) { link.state = conn.state; conn.state.onmessage = heard; return; }
     const pc = conn.peerConnection;
     if (!pc) return;
     pc.addEventListener('connectionstatechange', () => {
@@ -199,12 +228,7 @@ export class Net {
     try {
       const ch = pc.createDataChannel('state', { negotiated: true, id: STATE_CHANNEL, ordered: false, maxRetransmits: 0 });
       ch.binaryType = 'arraybuffer';
-      ch.onmessage = (e) => {
-        if (!link.open || !(e.data instanceof ArrayBuffer) || e.data.byteLength > 2048) return;
-        if (host && !this._allow(link, 'states')) return;
-        link.silent = 0;
-        try { if (this.onState) this.onState(id, e.data); } catch (err) { console.warn('Odrzucony stan', err); this._strike(link, 5); }
-      };
+      ch.onmessage = heard;
       link.state = ch;
     } catch (err) { console.warn('Kanał stanu niedostępny', err); }
   }
@@ -277,7 +301,8 @@ export class Net {
   /** Ends everything. `farewell` (a message) is sent first and given a moment to arrive. */
   close(farewell) {
     this.gen++;
-    const links = [...this.links.values()], peer = this.peer;
+    const links = [...this.links.values()], peer = this.peer, relay = this.relay;
+    this.relay = null;
     let said = false;
     if (farewell) {
       const text = JSON.stringify(farewell);
@@ -286,7 +311,7 @@ export class Net {
     for (const l of links) l.open = false;
     this.links.clear();
     this.peer = null; this.role = 'off'; this.code = ''; this.nextId = 1;
-    const end = () => { for (const l of links) cut(l.conn); if (peer) destroy(peer); };
+    const end = () => { for (const l of links) cut(l.conn); if (relay) relay.close(); if (peer) destroy(peer); };
     if (said) setTimeout(end, 300); else end();
   }
 }

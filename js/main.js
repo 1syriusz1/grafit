@@ -9,6 +9,7 @@ import { SketchRenderer } from './render/renderer.js';
 import * as materials from './render/materials.js';
 import { World } from './world/world.js';
 import { MAPS } from './world/maps.js';
+import { loadProps } from './world/props3d.js';
 import { StickmanSystem, preloadStickmen } from './chars/stickman.js';
 import { ViewModel } from './weapons/viewmodel.js';
 import { AudioEngine } from './audio/audio.js';
@@ -44,6 +45,7 @@ async function boot() {
   const viewmodel = new ViewModel({ viewRoot: renderer.viewRoot, settings, world, audio, fx });
   ui.showLoading('Temperuję patyczaki', 0.45);
   await nextFrame();
+  await loadProps();
   preloadStickmen();
   const player = new Player({ settings, input, renderer, viewmodel, world, audio });
   const game = new Game({ settings, renderer, audio, ui, bus, input, net, fx, projectiles, stickmen, player, viewmodel, world, materials });

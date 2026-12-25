@@ -1,0 +1,15 @@
+<!DOCTYPE html><html lang="pl"><meta charset="utf-8"><title>BENCH start</title><style>html,body,iframe{margin:0;width:100%;height:100%;border:0;display:block;overflow:hidden}</style>
+<iframe id="f" src="../index.html"></iframe>
+<script type="module">
+// ?map=&mode=&q=low|medium|high&players=  Measures real frame pacing; the result goes to the window title.
+const q = new URLSearchParams(location.search), f = document.getElementById('f').contentWindow, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+while (!f.GRAFIT) await wait(100);
+await wait(1500);
+const G = f.GRAFIT; G.settings.quality = q.get('q') || 'auto'; G.settings.showFps = true; G.renderer.applySettings(G.settings);
+await G.startSolo({ mode: q.get('mode') || 'ffa', map: q.get('map') || 'kamienica', players: +(q.get('players') || 10), rounds: 50, skill: 0.6, bots: 9 });
+await wait(5000);
+const gaps = []; let last = 0, turn = 0;
+await new Promise((done) => { const t0 = performance.now(); const step = (t) => { if (last) gaps.push(t - last); last = t; turn += 0.01; G.player.aimYaw += 0.012; if (G.game.local) G.game.local.hp = 100; performance.now() - t0 < 10000 ? f.requestAnimationFrame(step) : done(); }; f.requestAnimationFrame(step); });
+gaps.sort((a, b) => a - b); const avg = gaps.reduce((a, b) => a + b, 0) / gaps.length, s = G.renderer.stats;
+document.title = `BENCH fps=${(1000 / avg).toFixed(0)} med=${gaps[gaps.length >> 1].toFixed(1)} p99=${gaps[Math.floor(gaps.length * 0.99)].toFixed(1)} max=${gaps[gaps.length - 1].toFixed(0)} gpu=${s.gpuMs?.toFixed?.(1)} scale=${s.scale?.toFixed?.(2)} tier=${s.tier} calls=${s.calls} tris=${s.tris} ${/NVIDIA|Intel|AMD/.exec(s.gpu)?.[0]} ${G.renderer.gl.domElement.width}x${G.renderer.gl.domElement.height}`;
+</script></html>

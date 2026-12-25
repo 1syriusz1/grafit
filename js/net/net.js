@@ -1,7 +1,7 @@
 // Peer-to-peer transport over PeerJS. Star topology: everybody talks to the host.
 // Events travel on a reliable ordered channel, state on a lossy unordered one.
 
-const PEER_URL = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+const PEER_URL = new URL('../../vendor/peerjs.min.js', import.meta.url).href;
 const PREFIX = 'grafit-patyczaki-1-';
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const STATE_CHANNEL = 77;
@@ -13,7 +13,7 @@ function loadPeer() {
   if (!loading) {
     loading = new Promise((ok, fail) => {
       const s = document.createElement('script');
-      s.src = PEER_URL; s.crossOrigin = 'anonymous';
+      s.src = PEER_URL;
       s.onload = () => ok();
       s.onerror = () => { loading = null; fail(new Error('Nie udało się pobrać modułu sieciowego. Sprawdź internet.')); };
       document.head.appendChild(s);

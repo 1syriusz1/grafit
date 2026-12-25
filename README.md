@@ -11,8 +11,8 @@ plików graficznych ani audio. Wszystko powstaje w kodzie.
 - **W internecie:** otwórz stronę gry z GitHub Pages.
 - **Na swoim komputerze (Windows):** pobierz repozytorium i kliknij dwa razy `graj.bat`.
 
-Potrzebna jest przeglądarka z WebGL2 (Chrome, Edge, Firefox) i połączenie z internetem, bo biblioteki
-Three.js i PeerJS wczytują się z jsDelivr.
+Potrzebna jest przeglądarka z WebGL2 (Chrome, Edge, Firefox). Biblioteki Three.js i PeerJS (licencja MIT)
+są w folderze `vendor`.
 
 ## Granie z kolegami
 

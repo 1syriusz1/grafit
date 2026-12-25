@@ -192,9 +192,10 @@ export class MapBuilder {
     this.T = { x: 0, y: 0, z: 0, c: 1, s: 0, local: false };
     this._n = 0;
     this.deco = false; this.inProp = 0;
+    this.leafFor = null;                                     // (x, z, width, wall colour, thickness) -> leaf for doorways that name none, or null
     this.tris = 0;
     this.data = {
-      bounds: { min: [0, 0, 0], max: [0, 0, 0] }, spawns: { a: [], b: [], ffa: [], duel: [] }, pois: [], indoor: [], lamps: [], wet: [], shards: [],
+      bounds: { min: [0, 0, 0], max: [0, 0, 0] }, spawns: { a: [], b: [], ffa: [], duel: [] }, pois: [], indoor: [], lamps: [], wet: [], shards: [], doors: [], ladders: [],
       sun: { dir: [0.4, 0.8, 0.4], strength: 1 }, ambient: 0.6,
     };
   }
@@ -351,17 +352,25 @@ export class MapBuilder {
     this.world.addBox(ax, T.y + y0, az, bx, T.y + y1, bz, mat, o);
   }
   /**
-   * Prop standing at a free angle. Bodies meet the box turned to the nearest quarter (corners differ by a few
-   * centimetres, less than a shoulder); bullets and eyes meet thin slices that follow the drawn outline.
+   * Prop standing at a free angle: thin slices that follow the drawn outline. For bodies they are cut at the corners and
+   * fine enough that nobody is stopped more than 5 cm away from what he sees; bullets and eyes get the full reach of each slice.
    */
   _turned(x0, y0, z0, x1, y1, z1, mat, o) {
-    const T = this.T, X = Math.abs(T.c) >= Math.abs(T.s), hx = Math.abs(x1 - x0) / 2, hz = Math.abs(z1 - z0) / 2;
+    const T = this.T, hx = Math.abs(x1 - x0) / 2, hz = Math.abs(z1 - z0) / 2;
     const mx = (x0 + x1) / 2, mz = (z0 + z1) / 2, cx = T.x + mx * T.c + mz * T.s, cz = T.z - mx * T.s + mz * T.c, lo = T.y + y0, hi = T.y + y1;
     const f = o || {}, sight = f.sight === undefined ? f.bullets !== false : f.sight;
-    if (f.walk !== false) { const a = X ? hx : hz, c = X ? hz : hx; this.world.addBox(cx - a, lo, cz - c, cx + a, hi, cz + c, mat, { walk: true, bullets: false, sight: false }); }
-    if (f.bullets === false && !sight) return;
     // Outline of the turned rectangle, cut into slices along world x.
     const P = [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]].map(([a, c]) => [cx + a * T.c + c * T.s, cz - a * T.s + c * T.c]);
+    if (f.walk !== false) {
+      const xs = P.map((p) => p[0]).sort((a, b) => a - b);
+      for (let e = 0; e < 3; e++) {
+        const u = xs[e], v = xs[e + 1]; if (v - u < 1e-4) continue;
+        const cut = (m) => { let p = Infinity, q = -Infinity, k = 0; for (let i = 0; i < 4; i++) { const A = P[i], B = P[(i + 1) & 3]; if ((A[0] - m) * (B[0] - m) >= 0) continue; const s = (B[1] - A[1]) / (B[0] - A[0]), z = A[1] + s * (m - A[0]); p = Math.min(p, z); q = Math.max(q, z); k = Math.max(k, Math.abs(s)); } return [p, q, k]; };
+        const n = Math.ceil((v - u) / clamp(0.08 / Math.max(0.01, cut((u + v) / 2)[2]), 0.09, 3));
+        for (let i = 0; i < n; i++) { const [p, q] = cut(u + ((v - u) * (i + 0.5)) / n); if (q > p) this.world.addBox(u + ((v - u) * i) / n, lo, p, u + ((v - u) * (i + 1)) / n, hi, q, mat, { walk: true, bullets: false, sight: false }); }
+      }
+    }
+    if (f.bullets === false && !sight) return;
     let l = Infinity, r = -Infinity; for (const p of P) { l = Math.min(l, p[0]); r = Math.max(r, p[0]); }
     const n = clamp(Math.ceil((r - l) / 0.12), 2, 16);
     for (let i = 0; i < n; i++) {
@@ -401,7 +410,7 @@ export class MapBuilder {
   _bar(ax, ay, az, bx, by, bz, ext, w, h, c) {
     const L = Math.hypot(bx - ax, by - ay, bz - az), lo = Math.min(w, h), hi = Math.max(w, h), min = this.inProp ? 0.018 : 0.028;
     if (this.deco || L < 0.25 || (hi < (L < 0.5 ? 0.05 : min)) || lo < 0.012) return;
-    const D = [Math.abs(bx - ax), Math.abs(by - ay), Math.abs(bz - az)], d = [...D].sort((p, q) => q - p), n = clamp(Math.ceil(d[1] / Math.max(0.1, lo * 0.6)), 1, 14), grey = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) < 0.085;
+    const D = [Math.abs(bx - ax), Math.abs(by - ay), Math.abs(bz - az)], d = [...D].sort((p, q) => q - p), n = clamp(Math.ceil(d[1] / Math.max(0.09, lo * 0.5)), 1, 20), grey = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) < 0.085;
     const g = ext.map((v, k) => (D[k] > L * 0.9999 ? 0 : v * 0.96)), post = !this.inProp && D[1] > L * 0.99 && L > 0.6 && lo > 0.045 && Math.min(ay, by) < 1;
     for (let i = 0; i < n; i++) {
       const s = i / n, t = (i + 1) / n, X = [ax + (bx - ax) * s, ax + (bx - ax) * t], Y = [ay + (by - ay) * s, ay + (by - ay) * t], Z = [az + (bz - az) * s, az + (bz - az) * t];
@@ -420,6 +429,10 @@ export class MapBuilder {
   }
   /** Collider without a picture; only for things drawn by other calls. */
   col(x0, y0, z0, x1, y1, z1, mat = 'wood', o) { this._solid(x0, y0, z0, x1, y1, z1, mat, o); return this; }
+  /** Bodies stop at a thin upright sheet from (ax, az) to (bx, bz), whichever way it runs. */
+  leaf(ax, az, bx, bz, y0, y1, t = 0.04, mat = 'metal') { const L = Math.hypot(bx - ax, bz - az); return this.at((ax + bx) / 2, 0, (az + bz) / 2, Math.atan2(-(bz - az), bx - ax) * 180 / Math.PI, () => this.hull(-L / 2, y0, -t / 2, L / 2, y1, t / 2, mat)); }
+  /** Bodies stop at a slanting bar as well: small boxes along it. */
+  bar(ax, ay, az, bx, by, bz, t) { const n = Math.ceil(Math.max(Math.abs(bx - ax), Math.abs(by - ay), Math.abs(bz - az)) / 0.11); for (let i = 0; i < n; i++) { const p = (s) => [ax + (bx - ax) * s, ay + (by - ay) * s, az + (bz - az) * s], a = p(i / n), b = p((i + 1) / n), e = t * 0.4; this.hull(Math.min(a[0], b[0]) - e, Math.min(a[1], b[1]) - e, Math.min(a[2], b[2]) - e, Math.max(a[0], b[0]) + e, Math.max(a[1], b[1]) + e, Math.max(a[2], b[2]) + e); } return this; }
   /** Stops bodies, lets bullets and eyes through. */
   hull(x0, y0, z0, x1, y1, z1, mat = 'wood') { this._solid(x0, y0, z0, x1, y1, z1, mat, { walk: true, bullets: false, sight: false }); return this; }
 
@@ -720,7 +733,7 @@ export class MapBuilder {
    * Straight wall. wallX runs along x at z = c, wallZ along z at x = c.
    * o: { y0, y1, t, s style, c colour, id, neg/pos: { c, bands } for the side facing -/+ , bands [{ to, c }] for both,
    *      open: [[kind, start, width, a, b, extra]], cap (draw the top), ends: '' | '01', blank: 'neg' | 'pos' side nobody sees }
-   * openings: ['door', start, width, head = 2.15, _, { leaf, trim }], ['win', start, width, sill, head, { glass, bars, trim }],
+   * openings: ['door', start, width, head = 2.15, _, { leaf: see door(), trim }], ['win', start, width, sill, head, { glass, bars, trim }],
    *           ['arch', start, width, head], ['hole', start, width, lo, hi]; heights are above y0.
    *           trim: 'flat' draws frames as flat bands (a quarter of the triangles).
    */
@@ -771,6 +784,7 @@ export class MapBuilder {
       this._fan([P(q.b, q.lo, -t), P(q.b, q.lo, t), P(q.b, jh, t), P(q.b, jh, -t)], A(-1), rc, id);
       if (q.kind === 'arch') this._arch(q, jh, t, P, N, solid, sides, rc, id, o);
       if (q.kind === 'door' && q.e.trim !== false) this._doorTrim(q, t, X, c, q.e);
+      if (q.kind === 'door' && !q.e.bare) { const l = q.e.leaf || (this.leafFor && this.leafFor(X ? q.a : c, X ? c : q.a, q.b - q.a, base, 2 * t)); if (l) this._along(X, c, q.a, q.lo, () => this.door(q.b - q.a, q.hi - q.lo, l)); }
       if (q.kind === 'win') this._window(q, t, X, c, q.e);
       from = q.b;
     }
@@ -853,6 +867,37 @@ export class MapBuilder {
   /** Runs fn in a frame at the start of an opening: x along the wall, y up from its bottom, z towards +side. */
   _along(X, c, a, y, fn) { if (X) this.at(a, y, c, 0, fn); else this.at(c, y, a, 270, fn); }
 
+  /**
+   * A door that opens and closes (doors.js). Call it in the frame of its opening: x along the wall from the start of the opening,
+   * y up from the floor, z = 0 in the middle of the wall. leaf: { style: 'wood' | 'glass' | 'metal' | 'planks', c, hinge: 0 | 1, start: 'shut' | 'open' },
+   * or the short form [_, hinge, colour]. Openings from 1.6 m on get two leaves.
+   */
+  door(w, h, leaf) {
+    if (this.deco || this.mute) return this;
+    const T = this.T, o = Array.isArray(leaf) ? { hinge: leaf[1], c: leaf[2] } : leaf, st = o.style || (o.c === C.iron || o.c === C.slate ? 'metal' : 'wood');
+    this.data.doors.push({ x: T.x, y: T.y, z: T.z, ux: T.c, uz: -T.s, w, h, style: st, c: this._tone(o.c || C.wood), hinge: o.hinge ? 1 : 0, pair: w >= 1.6, start: o.start });
+    return this;
+  }
+  /** door() in a wall one draws oneself: X = the wall runs along x at z = c. */
+  doorAt(X, c, a, w, h, leaf) { this._along(X, c, a, this.T.local ? 0 : this.y, () => this.door(w, h, leaf)); return this; }
+  _tone(c) { return c; }
+
+  /**
+   * Ladder one can climb, from the floor at y0 to the edge at y1, hanging on whatever is behind it: at 0 degrees people stand on
+   * its +z side and step off towards -z, onto a floor at y1. o: { w, c, wood }
+   */
+  ladder(x, y0, z, y1, deg = 0, o = {}) {
+    const w = o.w || 0.44, c = o.c || C.iron, r = o.wood ? 0.032 : 0.02, id = this.nid(), H = y1 - y0;
+    this.at(x, y0 - (this.T.local ? 0 : 0), z, deg, () => {
+      const T = this.T; this.data.ladders.push({ x: T.x, z: T.z, nx: T.s, nz: T.c, y0: T.y, y1: T.y + H, w, mat: o.wood ? 'wood' : 'metal' });
+      for (const s of [-1, 1]) this.beam(s * w / 2, 0, 0, s * w / 2, H + (o.over || 0), 0, r * 1.6, r * 2.4, c, { id });
+      for (let y = 0.28; y < H - 0.05; y += 0.29) this.beam(-w / 2, y, 0, w / 2, y, 0, r * 1.5, r * 1.5, dim(c, 1.12), { id: this.kin(id, 1), caps: false });
+      if (o.back) for (const y of [0.4, H / 2, H - 0.3]) for (const s of [-1, 1]) this.beam(s * w / 2, y, 0, s * w / 2, y, -o.back, 0.02, 0.02, c, { id, caps: false });
+      this.hull(-w / 2 - 0.02, 0.02, -0.03, w / 2 + 0.02, H - 0.02, 0.03, o.wood ? 'wood' : 'metal');
+    });
+    return this;
+  }
+
   _doorTrim(q, t, X, c, e) {
     const w = q.b - q.a, h = q.hi - q.lo, col = e.c || C.woodL, F = 0.09, d = 0.022;
     this._along(X, c, q.a, q.lo, () => {
@@ -868,14 +913,6 @@ export class MapBuilder {
         this.vis(-F - 0.03, h, z0, w + F + 0.03, h + F, z1 + k * 0.01, col, { id: this.kin(id, 1), skip: k > 0 ? 'N' : 'S' });
       }
       if (e.trim === 'flat') this.face('U', 0, 0, t).rect(0, 0, w, 2 * t, dim(col, 0.8), { l: 1.5 }); else this.vis(0, 0, -t, w, 0.015, t, dim(col, 0.85));
-      // Leaf swung fully open against the wall. leaf: [side +1|-1, hinge 0|1, colour]
-      if (e.leaf) {
-        const side = e.leaf[0] * s, z0 = side * (t + 0.03), z1 = side * (t + 0.07), x0 = e.leaf[1] ? w + 0.03 : -w - 0.03, lc = e.leaf[2] || C.wood;
-        this.box(x0, 0.02, z0, x0 + w, h - 0.03, z1, ['wood', lc]);
-        const f = this.face(side > 0 ? 'S' : 'N', side > 0 ? x0 : x0 + w, 0, z1);
-        for (const [v0, v1] of [[0.2, h * 0.42], [h * 0.5, h - 0.25]]) f.rect(0.16, v0, w - 0.16, v1, dim(lc, 0.93));
-        f.ell(e.leaf[1] === (side > 0 ? 1 : 0) ? w - 0.08 : 0.08, h * 0.46, 0.025, 0.025, C.iron, { n: 6 });
-      }
     });
   }
 
@@ -950,7 +987,7 @@ export class MapBuilder {
     if (kind === 'pipe') bar(0, h * 0.52, 1, h * 0.52, 0.04, 0.04); else bar(0, 0.1, 1, 0.1, 0.03, 0.03);
     if (kind === 'iron') for (let i = 0; i + 2 <= n; i += 2) { bar(i / n, 0.1, (i + 1) / n, h * 0.55, 0.018, 0.018); bar((i + 1) / n, h * 0.55, (i + 2) / n, 0.1, 0.018, 0.018); }
     if (o.solid !== false) {
-      const k = Math.abs(by - ay) < 0.01 ? 1 : Math.max(1, Math.round(Math.abs(by - ay) / 0.19)), e = 0.03, X = Math.abs(bx - ax) > Math.abs(bz - az);
+      const k = Math.abs(by - ay) < 0.01 ? 1 : Math.max(1, Math.round(Math.abs(by - ay) / 0.09)), e = 0.03, X = Math.abs(bx - ax) > Math.abs(bz - az);
       for (let i = 0; i < k; i++) {
         const a = p(i / k, 0), b = p((i + 1) / k, 0);
         this.hull(Math.min(a[0], b[0]) - (X ? 0 : e), Math.min(a[1], b[1]), Math.min(a[2], b[2]) - (X ? e : 0), Math.max(a[0], b[0]) + (X ? 0 : e), Math.max(a[1], b[1]) + h, Math.max(a[2], b[2]) + (X ? e : 0), 'metal');
@@ -1186,7 +1223,7 @@ export class MapBuilder {
 }
 
 let pane = null, shaft = null;
-function glassMaterial(materials) { return pane || (pane = materials.inkMaterial({ mode: 'mesh', shape: 'glass' })); }
+export function glassMaterial(materials) { return pane || (pane = materials.inkMaterial({ mode: 'mesh', shape: 'glass' })); }
 /** Sunlight in dusty air, the way one leaves it out with an eraser: pale strokes along the beam, fading downwards. */
 function shaftMaterial(materials) {
   return shaft || (shaft = materials.inkMaterial({ mode: 'mesh', shape: `uniform vec3 uCamPos;
@@ -1351,7 +1388,7 @@ export const PROPS = {
   /** Small hatchback, length along z. */
   car(b, { c = C.orange, flat }) {
     const id = b.nid(), g = dim(c, 0.9);
-    b.hull(-0.72, 0, -1.72, 0.72, 0.8, 1.74, 'metal'); b.col(-0.72, 0.26, -1.72, 0.72, 0.78, 1.74, 'metal', NW); b.col(-0.6, 0.8, -1.42, 0.6, 1.34, 0.42, 'metal');
+    b.hull(-0.72, 0, -1.72, 0.72, 0.8, 1.74, 'metal'); b.col(-0.72, 0.26, -1.72, 0.72, 0.78, 1.74, 'metal', NW); for (const [p, q, h] of [[-1.5, -1.3, 1.1], [-1.3, 0.1, 1.34], [0.1, 0.36, 1.16], [0.36, 0.6, 0.96]]) b.col(-0.62, 0.78, p, 0.62, h, q, 'metal');
     b.prism([[-1.74, 0.3], [-1.8, 0.55], [-1.7, 0.82], [0.95, 0.84], [1.66, 0.74], [1.8, 0.56], [1.76, 0.3]], -0.73, 0.73, c, { id });
     b.prism([[-1.62, 0.82], [-1.26, 1.34], [0.05, 1.38], [0.72, 0.83]], -0.64, 0.64, c, { id: b.kin(id, 1), faces: [C.glass, c, C.glass, c] });
     for (const s of [-1, 1]) {
@@ -1368,10 +1405,10 @@ export const PROPS = {
   /** Box lorry, length along z, cab at +z; the cargo box is open at the back (-z) and can be entered. */
   truck(b, { c = C.teal, word = 'GAZETA' }) {
     const id = b.nid(), k = C.paper;
-    b.hull(-1.05, 0, -2.9, 1.05, 0.85, 3.0, 'metal'); b.col(-0.95, 0.45, -2.9, 0.95, 0.85, 3.0, 'metal', NW); b.vis(-0.5, 0.45, -2.9, 0.5, 0.8, 1.4, C.iron, { under: true });
+    b.hull(-1.05, 0, -2.9, 1.05, 0.85, 3.0, 'metal'); b.col(-0.5, 0.45, -2.9, 0.5, 0.85, 3.0, 'metal', NW); b.vis(-0.5, 0.45, -2.9, 0.5, 0.8, 1.4, C.iron, { under: true });
     b.box(-1.15, 0.85, -2.9, 1.15, 1.0, 1.35, 'wood', { c: C.woodD, under: true }); b.box(-1.15, 1.0, -2.9, -1.09, 3.05, 1.35, 'metal', { c: k, id }); b.box(1.09, 1.0, -2.9, 1.15, 3.05, 1.35, 'metal', { c: k, id }); b.box(-1.09, 1.0, 1.29, 1.09, 3.05, 1.35, 'metal', { c: k, id }); b.box(-1.15, 3.05, -2.9, 1.15, 3.12, 1.35, 'metal', { c: k, id, under: true });
     for (const s of [-1, 1]) { const F = b.face(s > 0 ? 'E' : 'W', s * 1.15, 1.0, s > 0 ? 1.35 : -2.9, id); F.rect(0, 0, 4.25, 0.22, c).rect(0, 1.83, 4.25, 2.05, c).text(word, 2.12, 0.72, 0.5, c, { mid: true, w: 0.075 }); for (const z of [-1.9, 2.1]) { b.tube(s * 0.78, 0.45, z, s * 1.08, 0.45, z, 0.45, C.black, { n: 16 }); b.face(s > 0 ? 'E' : 'W', s * 1.083, 0.45, z).ell(0, 0, 0.24, 0.24, C.ash, { n: 12 }).ell(0, 0, 0.08, 0.08, C.iron, { n: 8, l: 2 }); } }
-    b.col(-1.05, 0.85, 1.5, 1.05, 2.3, 3.0, 'metal'); b.prism([[1.5, 0.5], [3.05, 0.5], [3.08, 1.25], [2.75, 2.25], [1.5, 2.35]], -1.06, 1.06, c, { faces: [c, c, C.glass, c, c] });
+    for (const [q, h] of [[2.78, 2.3], [2.92, 1.85], [3.06, 1.35]]) b.col(-1.05, 0.5, 1.5, 1.05, h, q, 'metal'); b.prism([[1.5, 0.5], [3.05, 0.5], [3.08, 1.25], [2.75, 2.25], [1.5, 2.35]], -1.06, 1.06, c, { faces: [c, c, C.glass, c, c] });
     for (const s of [-1, 1]) { const F = b.face(s > 0 ? 'E' : 'W', s * 1.063, 0, 0), q = -s; F.poly([[q * 1.85, 1.35], [q * 1.85, 2.15], [q * 2.6, 2.1], [q * 2.85, 1.35]], C.glass).line([[q * 1.75, 0.7], [q * 1.75, 2.2]], 0.014).rect(q * 1.95 - 0.07, 1.15, q * 1.95 + 0.07, 1.19, C.iron); }
     const F = b.face('S', -1.06, 0, 3.075); for (const u of [0.25, 1.87]) F.ell(u, 0.85, 0.15, 0.15, C.iron, { n: 12 }).ell(u, 0.85, 0.12, 0.12, C.light, { n: 12, l: 2 }); for (let i = 0; i < 4; i++) F.rect(0.6, 0.7 + i * 0.1, 1.52, 0.75 + i * 0.1, C.black); b.vis(-1.1, 0.42, 3.0, 1.1, 0.6, 3.16, C.ash, { under: true });
   },
@@ -1408,7 +1445,7 @@ export const PROPS = {
   toolwall(b, { w = 1.4 }) { const F = b.face('S', -w / 2, 0, 0); F.rect(0, 0, w, 0.8, C.woodL); for (let i = 0; i < 5; i++) { const u = 0.15 + i * (w - 0.3) / 4; F.rect(u - 0.015, 0.2, u + 0.015, 0.55, i & 1 ? C.woodD : C.red, { l: 2 }).rect(u - 0.06 + (i % 3) * 0.02, 0.55, u + 0.06, 0.63, C.iron, { l: 2 }); } },
   tyres(b, { n = 3 }) { b.cyl(0, 0, 0, n * 0.19, 0.31, ['carpet', C.black], { n: 14, caps: false }); for (let i = 0; i < n; i++) b.tube(b.rng.range(-0.02, 0.02), i * 0.19 + 0.01, 0, 0, i * 0.19 + 0.18, 0, 0.315, C.lead, { n: 14, c2: C.black }); b.face('U', 0, n * 0.19 - 0.008, 0).ell(0, 0, 0.18, 0.18, C.black, { n: 12, l: 2 }); },
   bicycle(b, { c = C.red }) { b.hull(-0.07, 0, -0.8, 0.07, 0.95, 0.82, 'metal'); const t = (a, d, e, f, r = 0.014, k = c) => b.tube(0, a, d, 0, e, f, r, k, { n: 5 }); for (const z of [-0.5, 0.52]) { for (let i = 0; i < 14; i++) { const p = (i / 14) * TAU, q = ((i + 1) / 14) * TAU; b.beam(0, 0.33 + Math.sin(p) * 0.31, z + Math.cos(p) * 0.31, 0, 0.33 + Math.sin(q) * 0.31, z + Math.cos(q) * 0.31, 0.03, 0.03, C.black, { caps: false }); } for (let i = 0; i < 5; i++) { const p = (i / 5) * Math.PI; b.beam(0, 0.33 + Math.sin(p) * 0.3, z + Math.cos(p) * 0.3, 0, 0.33 - Math.sin(p) * 0.3, z - Math.cos(p) * 0.3, 0.006, 0.006, C.ash, { caps: false }); } } t(0.33, -0.5, 0.35, 0); t(0.33, -0.5, 0.82, -0.18); t(0.35, 0, 0.8, -0.17); t(0.35, 0, 0.78, 0.36); t(0.8, -0.17, 0.82, 0.36); t(0.33, 0.52, 0.95, 0.34); b.vis(-0.05, 0.9, -0.32, 0.05, 0.96, -0.06, C.woodD, { under: true }); t(0.8, -0.17, 0.92, -0.19, 0.012, C.iron); b.tube(-0.24, 1.0, 0.3, 0.24, 1.0, 0.3, 0.013, C.iron, { n: 5 }); },
-  ladder(b, { h = 2.6, lean = 0.7, w = 0.42 }) { const id = b.nid(); b.hull(-w / 2, 0, 0, w / 2, h, lean); for (const s of [-1, 1]) b.beam(s * w / 2, 0, lean, s * w / 2, h, 0, 0.045, 0.07, C.woodL, { id }); for (let i = 1; i < h / 0.3; i++) { const k = (i * 0.3) / h; b.beam(-w / 2, i * 0.3, lean * (1 - k), w / 2, i * 0.3, lean * (1 - k), 0.03, 0.03, C.wood, { caps: false }); } },
+  ladder(b, { h = 2.6, lean = 0.7, w = 0.42 }) { const id = b.nid(); { const n = Math.ceil(Math.abs(lean) / 0.08); for (let i = 0; i < n; i++) { const a = lean * (1 - i / n), c = lean * (1 - (i + 1) / n); b.hull(-w / 2, (h * i) / n, Math.min(a, c), w / 2, (h * (i + 1)) / n, Math.max(a, c)); } } for (const s of [-1, 1]) b.beam(s * w / 2, 0, lean, s * w / 2, h, 0, 0.045, 0.07, C.woodL, { id }); for (let i = 1; i < h / 0.3; i++) { const k = (i * 0.3) / h; b.beam(-w / 2, i * 0.3, lean * (1 - k), w / 2, i * 0.3, lean * (1 - k), 0.03, 0.03, C.wood, { caps: false }); } },
   trunk(b, { w = 0.95, h = 0.5, d = 0.5, c = C.wine }) { const id = b.box(-w / 2, 0, -d / 2, w / 2, h, d / 2, 'wood', { c, j: 0.005 }), F = b.face('S', -w / 2, 0, d / 2 + 0.006, id); F.rect(0, h * 0.62, w, h * 0.68, C.black).rect(w * 0.18, 0, w * 0.24, h, C.straw, { l: 2 }).rect(w * 0.76, 0, w * 0.82, h, C.straw, { l: 2 }).rect(w * 0.45, h * 0.52, w * 0.55, h * 0.74, C.iron, { l: 3 }); },
   suitcases(b) { b.col(-0.35, 0, -0.12, 0.38, 0.5, 0.18, 'wood'); b.vis(-0.35, 0, -0.1, 0.36, 0.48, 0.05, C.earth, { j: 0.008 }); b.tube(-0.08, 0.5, -0.02, 0.1, 0.5, -0.02, 0.015, C.black, { n: 5 }); b.vis(-0.22, 0, 0.07, 0.38, 0.38, 0.2, C.teal, { j: 0.008 }); b.face('S', -0.22, 0, 0.209).rect(0.08, 0, 0.11, 0.38, C.straw).rect(0.49, 0, 0.52, 0.38, C.straw).ell(0.3, 0.2, 0.07, 0.05, C.paper, { n: 9 }); },
   pram(b) { b.hull(-0.3, 0, -0.45, 0.3, 0.8, 0.45); b.prism([[-0.4, 0.75], [-0.3, 0.42], [0.3, 0.42], [0.42, 0.75]], -0.24, 0.24, C.navy); b.prism([[-0.4, 0.75], [-0.42, 1.0], [-0.25, 1.12], [-0.02, 1.08], [0, 0.75]], -0.25, 0.25, dim(C.navy, 1.15)); for (const s of [-1, 1]) for (const z of [-0.32, 0.32]) b.face(s > 0 ? 'E' : 'W', s * 0.26, 0.2, z).ell(0, 0, 0.2, 0.2, C.black, { n: 14 }).ell(0, 0, 0.16, 0.16, C.paper, { n: 14, l: 2 }).line([[-0.16, 0], [0.16, 0]], 0.01, C.black, { l: 3 }).line([[0, -0.16], [0, 0.16]], 0.01, C.black, { l: 3 }); b.beam(-0.22, 0.75, -0.4, -0.22, 0.98, -0.7, 0.02, 0.02, C.iron); b.beam(0.22, 0.75, -0.4, 0.22, 0.98, -0.7, 0.02, 0.02, C.iron); b.beam(-0.24, 0.98, -0.7, 0.24, 0.98, -0.7, 0.03, 0.03, C.woodD); },
@@ -1472,7 +1509,7 @@ export const PROPS = {
     b.tube(-x, 1.95, 0, x, 1.95, 0, 0.032, C.iron, { n: 8, id }); b.tube(-x, 1.25, 0, 0, 1.25, 0, 0.026, C.iron, { n: 8, id }); b.hull(-x, 1.2, -0.03, 0, 1.28, 0.03, 'metal');
     if (rug) { b.col(0.12, 0.55, -0.05, x - 0.12, 2.0, 0.05, 'carpet'); b.cloth(0.12, 0.05, x - 0.12, 0.05, 0.55, 1.99, rug, { wave: 0.02 }); b.cloth(0.12, -0.05, x - 0.12, -0.05, 0.8, 1.99, rug, { wave: 0.02, solid: false }); b.beam(0.12, 1.99, 0, x - 0.12, 1.99, 0, 0.11, 0.02, rug); for (const [dir, z] of [['S', 0.085], ['N', -0.085]]) { const F = b.face(dir, dir === 'S' ? 0.12 : x - 0.12, 0, z), q = x - 0.24, l = dir === 'S' ? 0.62 : 0.87; F.rect(0.08, l, q - 0.08, 1.9, C.straw).rect(0.13, l + 0.05, q - 0.13, 1.85, rug, { l: 2 }).poly([[q / 2, l + 0.25], [q / 2 + 0.22, (l + 1.9) / 2], [q / 2, 1.68], [q / 2 - 0.22, (l + 1.9) / 2]], C.straw, { l: 3 }).poly([[q / 2, l + 0.4], [q / 2 + 0.12, (l + 1.9) / 2], [q / 2, 1.5], [q / 2 - 0.12, (l + 1.9) / 2]], C.navy, { l: 4 }); } }
   },
-  bench(b, { w = 1.6, c = C.green }) { const x = w / 2, id = b.nid(); b.hull(-x, 0, -0.2, x, 0.45, 0.22); b.hull(-x, 0.45, -0.25, x, 0.88, -0.19); for (let i = 0; i < 3; i++) part(b, -x, 0.41, -0.2 + i * 0.145, x, 0.45, -0.08 + i * 0.145, 'wood', { c, id, under: true }); for (let i = 0; i < 2; i++) part(b, -x, 0.58 + i * 0.17, -0.25, x, 0.7 + i * 0.17, -0.21, 'wood', { c, id, under: true }); for (const s of [-1, 1]) { part(b, s * (x - 0.2) - 0.05, 0, -0.18, s * (x - 0.2) + 0.05, 0.41, 0.2, 'concrete', { c: C.ash }); b.vis(s * (x - 0.2) - 0.03, 0.41, -0.22, s * (x - 0.2) + 0.03, 0.9, -0.18, C.iron); } },
+  bench(b, { w = 1.6, c = C.green }) { const x = w / 2, id = b.nid(); b.hull(-x, 0, -0.18, x, 0.45, 0.2); b.hull(-x, 0.45, -0.25, x, 0.88, -0.19); for (let i = 0; i < 3; i++) part(b, -x, 0.41, -0.2 + i * 0.145, x, 0.45, -0.08 + i * 0.145, 'wood', { c, id, under: true }); for (let i = 0; i < 2; i++) part(b, -x, 0.58 + i * 0.17, -0.25, x, 0.7 + i * 0.17, -0.21, 'wood', { c, id, under: true }); for (const s of [-1, 1]) { part(b, s * (x - 0.2) - 0.05, 0, -0.18, s * (x - 0.2) + 0.05, 0.41, 0.2, 'concrete', { c: C.ash }); b.vis(s * (x - 0.2) - 0.03, 0.41, -0.22, s * (x - 0.2) + 0.03, 0.9, -0.18, C.iron); } },
   tree(b, { h = 4.2, r = 0.19, c = C.sage, spread = 1.5 }) {
     const id = b.nid(), rg = b.rng; b.col(-r, 0, -r * 0.5, r, h, r * 0.5, 'wood'); b.col(-r * 0.5, 0, -r, r * 0.5, h, r, 'wood');
     b.tube(0, 0, 0, 0.03, h * 0.45, 0.02, r * 1.25, C.bark, { n: 9, r1: r * 0.95, id, caps: false }); b.tube(0.03, h * 0.45, 0.02, 0, h, 0, r * 0.95, C.bark, { n: 9, r1: r * 0.6, id, caps: false });

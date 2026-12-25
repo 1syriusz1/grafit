@@ -27,6 +27,7 @@ export const DEFAULTS = {
     leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', mode: 'KeyB', check: 'KeyT', inspect: 'KeyI',
     melee: 'KeyV', grenade: 'KeyG', light: 'KeyF', laser: 'KeyH',
     slot1: 'Digit1', slot2: 'Digit2', score: 'Tab',
+    use: 'KeyE',          // doors; may share its key with a lean, see Player.readInput()
   },
 };
 
@@ -50,7 +51,10 @@ export function loadSettings() {
     // The keys changed with the new way of moving; everything else a player had set stays.
     if (!saved) { saved = JSON.parse(localStorage.getItem(OLD) || 'null'); if (saved) delete saved.binds; }
   } catch { /* corrupted or blocked storage */ }
-  return merge(DEFAULTS, saved);
+  const s = merge(DEFAULTS, saved), old = saved && isObj(saved.binds) ? saved.binds : null;
+  // Settings from before there were doors: if E already does something else, doors go where leaning right is.
+  if (old && !old.use) for (const k in s.binds) if (k !== 'use' && k !== 'leanR' && s.binds[k] === s.binds.use) { s.binds.use = s.binds.leanR; break; }
+  return s;
 }
 export function saveSettings(s) {
   try { localStorage.setItem(KEY, JSON.stringify(s)); } catch { /* private mode: keep in memory only */ }

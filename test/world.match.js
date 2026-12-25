@@ -75,6 +75,7 @@ export async function match(o = {}) {
   const st = { rounds: [], draws: 0, shots: 0, hitShots: 0, kills: 0, heads: 0, by: {}, dist: [], falls: 0, selfs: 0, nades: 0, stuck: [], wall: 0, look: 0, states: {}, nan: 0, inWall: 0, thinkMs: 0, ms: 0, frames: 0, end: null, ttk: [], wins: {}, blind: 0, unseen: 0, tex: 0, torch: 0 };
   const wrap = (k, f) => { const real = Game.prototype[k]; g[k] = function (...a) { f(...a); return real.apply(g, a); }; };
   let roundT = 0; const first = new Map();
+  st.doorMoves = 0; wrap('_useDoor', () => { st.doorMoves++; });
   wrap('onShot', () => { st.shots++; });
   wrap('onThrowRelease', () => { st.nades++; });
   wrap('_claim', () => { st.hitShots++; });
@@ -120,14 +121,14 @@ export async function match(o = {}) {
     }
     if (performance.now() - slice > 200) { await breathe(); slice = performance.now(); }
   }
-  for (const k of ['onShot', 'onThrowRelease', '_claim', '_damage', '_applyRoundEnd', '_applyMatchEnd', '_applyRound']) delete g[k];
+  for (const k of ['onShot', 'onThrowRelease', '_claim', '_damage', '_applyRoundEnd', '_applyMatchEnd', '_applyRound', '_useDoor']) delete g[k];
   const S = (a) => { const q = a.slice().sort((x, y) => x - y); return q.length ? { n: q.length, min: r1(q[0]), med: r1(q[q.length >> 1]), mean: r1(q.reduce((x, y) => x + y, 0) / q.length), max: r1(q[q.length - 1]) } : { n: 0 }; };
   const live = st.look || 1;
   return {
     mode, map, players, skill, ended: g.phase === 'matchEnd', end: st.end, simS: r1(g.time), wallS: r1((performance.now() - t0) / 1000), msPerFrame: r2(st.ms / st.frames),
     rounds: S(st.rounds), draws: st.draws, wins: st.wins, kills: st.kills, headPct: Math.round(100 * st.heads / Math.max(1, st.kills)), acc: Math.round(100 * st.hitShots / Math.max(1, st.shots)), shots: st.shots,
     dist: S(st.dist), ttkMs: Math.round(1000 * st.ttk.reduce((x, y) => x + y, 0) / Math.max(1, st.ttk.length)), by: st.by, selfs: st.selfs, nades: st.nades, falls: st.falls, stuckPerMin: r2(st.stuck.length / (live / 60)), stuck: st.stuck.slice(0, 400), wave: g.wave, wallPct: r1(100 * st.wall / live), nan: st.nan, dark: g.dark, torchPct: Math.round(100 * st.torch / live),
-    states: Object.fromEntries(Object.entries(st.states).map(([k, v]) => [k, Math.round(100 * v / live)])), stats: g.actors.map((a) => [a.name, a.loadout.primary, a.stats.kills, a.stats.deaths, Math.round(a.stats.dmg)]),
+    states: Object.fromEntries(Object.entries(st.states).map(([k, v]) => [k, Math.round(100 * v / live)])), doorMoves: st.doorMoves, stats: g.actors.map((a) => [a.name, a.loadout.primary, a.stats.kills, a.stats.deaths, Math.round(a.stats.dmg)]),
   };
 }
 
@@ -140,7 +141,7 @@ function field(dist) {
   if (g.mapId !== 'range') {
     g.loadMap('podworko');
     g.scene = s.scene; s.world.clear(); s.world.addBox(-60, -1, -60, 60, 0, 60, 'concrete'); s.world.build();
-    g.mapId = 'range'; g.nav = null;
+    g.mapId = 'range'; g.nav = null; g.doors = g.env.doors = null;
   }
   const S = [{ x: 0, y: 0, z: h, yaw: 0 }, { x: 0, y: 0, z: -h, yaw: Math.PI }];
   g.map = { ...g.map, bounds: { min: [-20, -1, -20], max: [20, 5, 20] }, pois: [{ x: 0, y: 0, z: 0 }], indoor: [], spawns: { a: S, b: S, ffa: S, duel: [S] } };
@@ -420,4 +421,67 @@ export async function walk(map, { routes = 60, climbs = 1500, hz = 120 } = {}) {
   return st;
 }
 
-window.SIM = { log: {}, job, setDark, modLeague, rules, walk, batch, stuckMap, match, range, versus, league, field, makeGame, rig, breathe, WEAPONS, WEAPON_IDS, MODES, MAPS, STATE_NAMES, damageAt, THREE };
+/**
+ * Doors and ladders on a map, with the real Game and Player: every door is walked through with the key, blocked, looked and
+ * shot through; every ladder is climbed up and down. -> { ok, bad: [...], counts }
+ */
+export async function moving(map = 'szpital') {
+  const s = rig(), g = s.game, bad = [], n = { doors: 0, through: 0, sight: 0, pushed: 0, ladders: 0 }, F = 1 / 60, keys = s.settings.binds;
+  const list = makePlayers('duel', [{ name: 'Ja', loadout: s.settings.loadout }], 1, 0.5, s.settings.loadout);
+  if (g.mapId === 'range') g.mapId = '';
+  g.start({ mode: 'duel', map, players: list, target: 99, time: 0 }, { auth: true, localId: 0 }); g._checkRound = () => {}; s.input.locked = true;
+  const me = g.local, foe = g.actors.find((a) => a !== me); foe.brain = null; foe.kind = 'dummy'; let t = 0; while (g.phase !== 'live' && t++ < 900) g.update(F, true);
+  foe.body.x = 500; foe.body.y = 0; me.protect = foe.protect = 1e9;
+  const D = g.doors, W = g.world, run = (sec, f) => { for (let i = 0; i < sec * 60; i++) { if (f) f(i); foe.body.vx = foe.body.vz = foe.body.vy = 0; g.update(F, true); s.input.hits.clear(); } };
+  const put = (a, x, y, z, yaw) => { const b = a.body; b.x = x; b.y = y; b.z = z; b.vx = b.vy = b.vz = 0; b.grounded = true; a.mantle = a.climb = null; if (a === me) { g.player.aimYaw = yaw; g.player.aimPitch = 0; g.player.offX = 0; } a.yaw = yaw; };
+  const press = (k) => { s.input.hits.add(k); s.input.keys.add(k); g.update(F, true); s.input.hits.clear(); s.input.keys.delete(k); };
+  for (let i = 0; D && i < D.n; i++) {
+    const d = D.list[i], mx = d.x + d.ux * d.w / 2, mz = d.z + d.uz * d.w / 2, at = `door ${i} @${[mx, d.y, mz].map(r1)}`; let went = 0;
+    n.doors++;
+    for (const side of [1, -1]) {
+      D.all(false); s.input.keys.clear();
+      const nx = -d.uz * side, nz = d.ux * side, x = mx + nx * 0.9, z = mz + nz * 0.9, y = W.standAt(x, d.y + 0.05, z, 0.27, 1.78, 0.3, 0.5);
+      if (y === -Infinity) continue;                                                  // furniture on this side
+      put(me, x, y, z, Math.atan2(nx, nz)); run(0.1);
+      if (W.losClear(mx + nx * 0.5, d.y + 0.8, mz + nz * 0.5, mx - nx * 0.5, d.y + 0.8, mz - nz * 0.5)) bad.push(at + ' shut, but one sees through the wood');
+      const bx = me.body.x; me.body.vx = -nx * 3; me.body.vz = -nz * 3; for (let k = 0; k < 30; k++) { me.body.vx = -nx * 3; me.body.vz = -nz * 3; W.moveBody(me.body, F); }
+      if ((me.body.x - mx) * nx + (me.body.z - mz) * nz < 0.2) bad.push(at + ' shut, but a body passes'); put(me, x, y, z, Math.atan2(nx, nz)); void bx;
+      press(keys.use); if (me.cmd.lean) bad.push(at + ' the press leaned as well');
+      run(1.8);
+      const a = D.ang[i]; if (Math.abs(a) < 60) { bad.push(`${at} side ${side}: at ${r1(a)} after 1.8 s`); continue; }
+      if (Math.sign(a) === side && Math.min(...d.lim) > 60) bad.push(at + ' opens towards the player');
+      if (!W.losClear(mx + nx * 0.4, d.y + 1.2, mz + nz * 0.4, mx - nx * 0.4, d.y + 1.2, mz - nz * 0.4)) bad.push(at + ' open, but no view through the middle'); else n.sight++;
+      s.input.keys.add(keys.forward); run(0.95); s.input.keys.clear();
+      if ((me.body.x - mx) * nx + (me.body.z - mz) * nz < 0) went++;
+      else {                                                  // is it the door, or a wardrobe behind it?
+        const at1 = [me.body.x, me.body.z].map(r1); W.ghosts(true); put(me, x, y, z, Math.atan2(nx, nz)); s.input.keys.add(keys.forward); run(0.95); s.input.keys.clear(); W.ghosts(false);
+        if ((me.body.x - mx) * nx + (me.body.z - mz) * nz < 0) bad.push(`${at} side ${side}: the leaf holds him at ${at1}`); else went += 0.1;
+      }
+      // Shutting it on somebody: he is moved aside or it opens again; he never ends up inside something.
+      put(foe, mx, me.body.y, mz, 0); D.go(i, 0); run(2.6); const q = foe.body; if (!W.canStand(q.x, q.y + 0.02, q.z, 0.26, 1.7)) bad.push(at + ' squeezed somebody into something'); else n.pushed++;
+      if (D.moving[i]) bad.push(at + ' never comes to rest'); foe.body.x = 500;
+    }
+    if (went >= 0.1) n.through++; else bad.push(at + ' nobody got through');
+    if (i % 12 === 11) await breathe();
+  }
+  for (const L of W.ladders) {
+    n.ladders++; const at = `ladder @${[L.x, L.y0, L.z].map(r1)}`; if (D) D.all(true);
+    for (const low of [false, true]) {
+      s.input.keys.clear(); put(me, L.x + L.nx * 0.6, L.y0 + 0.05, L.z + L.nz * 0.6, Math.atan2(L.nx, L.nz)); me.crouch = 0; g.player.crouchOn = low; run(0.4);
+      let gun = 0, on = 0, top = -99; s.input.keys.add(keys.forward); run((L.y1 - L.y0) / (low ? 1.3 : 1.7) + 1.6, () => { top = Math.max(top, me.body.y); if (me.climb) { on = 1; gun = Math.max(gun, g.player.p.sprint); if (!me.sm.state.climb && on++ > 3) bad.push(at + ' the figure is not told'); } });
+      s.input.keys.clear(); if (!on) bad.push(at + ' does not take hold'); if (top < L.y1 - 0.1) bad.push(`${at} ${low ? 'crouched' : 'upright'}: gets to ${r1(top)} instead of ${r1(L.y1)}`); else if (gun < 0.6) bad.push(at + ' gun stays up');
+    }
+    // Down again: over the edge, looking at the floor.
+    const X = L.x - L.nx * 0.45, Z = L.z - L.nz * 0.45, y = W.floorBelow(X, L.y1 + 0.3, Z, 0.8), low = !W.canStand(X, y + 0.02, Z, 0.26, 1.78), hp = me.hp;
+    g.player.crouchOn = low; put(me, X, y, Z, Math.atan2(-L.nx, -L.nz)); me.crouch = low ? 1 : 0; me.body.height = low ? 1.15 : 1.78; g.player.aimPitch = -1; let was = 0; s.input.keys.add(keys.forward);
+    run((L.y1 - L.y0) / 1.2 + 1, () => { if (me.climb) was = 1; else if (was) s.input.keys.clear(); }); s.input.keys.clear();
+    if (!was) bad.push(at + ' cannot be taken from above'); else if (Math.abs(me.body.y - L.y0) > 0.45) bad.push(`${at} down: ends at ${r1(me.body.y)}`); if (me.hp < hp) bad.push(at + ' hurts');
+    // Jump lets go.
+    g.player.crouchOn = false; put(me, L.x + L.nx * 0.5, L.y0 + 0.05, L.z + L.nz * 0.5, Math.atan2(L.nx, L.nz)); me.crouch = 0; s.input.keys.add(keys.forward); run(0.5); s.input.keys.clear(); if (!me.climb) bad.push(at + ' no hold for the jump'); press(keys.jump); if (me.climb) bad.push(at + ' jump does not let go'); run(0.6);
+  }
+  if (D) { g.world.ghosts(false); D.reset(0); }
+  delete g._checkRound; g.stop(); s.input.locked = false;
+  return { map, ok: !bad.length, bad: bad.slice(0, 40), nBad: bad.length, ...n };
+}
+
+window.SIM = { log: {}, job, moving, setDark, modLeague, rules, walk, batch, stuckMap, match, range, versus, league, field, makeGame, rig, breathe, WEAPONS, WEAPON_IDS, MODES, MAPS, STATE_NAMES, damageAt, THREE };

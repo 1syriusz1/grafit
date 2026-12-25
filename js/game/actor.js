@@ -8,6 +8,7 @@ const EYE_STAND = 1.54;           // chest-rig camera / gun line, slightly below
 const EYE_CROUCH = 0.98;
 const GRAVITY = 12.2;
 const JUMP_V = 3.45;
+const CLIMB = { up: 1.9, down: 2.3, crouch: 1.35, sneak: 0.85, stand: 0.34, rung: 0.29 };       // ladders: m/s, distance of the body, rungs
 const SPEED = { jog: 3.7, walk: 1.65, crouch: 1.5, ads: 2.05 };
 export const LEAN_OFFSET = 0.34;
 
@@ -69,7 +70,7 @@ export class Actor {
     this.spray = 0; this.fireTimer = 0; this.burst = 0; this.trigger = false; this.pullT = 0; this.cycleWait = 0; this.sprintBlock = 0;
     this.stateT = 0; this.stateDur = 0; this.committed = false; this.reloadEmpty = false;
     this.shells = 0; this.shellsDone = 0; this.meleeDone = false; this.throwDone = false;
-    this.mantle = null; this.jumpHeld = false; this.blind = 0; this.stun = 0; this.recoilP = this.recoilY = 0;
+    this.mantle = null; this.climb = null; this.climbT = 0; this.rungD = 0; this.jumpHeld = false; this.blind = 0; this.stun = 0; this.recoilP = this.recoilY = 0;
     this.lastHurtBy = null; this.sinceHurt = 99; this.modeHeld = false; this.protect = 0;
     this.pendingSlot = 0;
     const l = this.loadout;
@@ -159,6 +160,7 @@ export class Actor {
   _move(dt) {
     const b = this.body, c = this.cmd, w = this.weapon;
     if (this.mantle) { this._mantle(dt); return; }
+    if (this.climbT > 0) this.climbT -= dt;
     let mx = this.frozen ? 0 : c.mx, mz = this.frozen ? 0 : c.mz;
     const len = Math.hypot(mx, mz);
     if (len > 1) { mx /= len; mz /= len; }
@@ -207,6 +209,8 @@ export class Actor {
     const rate = b.grounded ? (moving ? 10.5 : 14) : 1.3;
     b.vx = damp(b.vx, tx, rate, dt); b.vz = damp(b.vz, tz, rate, dt);
 
+    if (this.climb || this._grab(mx, mz)) { this._climb(dt, c, mz); return; }
+
     // Jump or climb.
     if (c.jump && !this.jumpHeld && !this.frozen && b.grounded && this.landSlow <= 0) {
       if (!this._tryMantle() && this.stamina > 0.08 && this.crouch < 0.4) {
@@ -241,6 +245,69 @@ export class Actor {
         }
       } else this.stepDist = Math.max(0, this.stepDist - dt);
     }
+  }
+
+  // ------------------------------------------------------------------ ladders
+  /** Takes hold of a ladder: by walking into it, or by stepping over the edge it hangs from. */
+  _grab(mx, mz) {
+    const list = this.world.ladders, b = this.body;
+    if (!list || !list.length || this.brain || this.climbT > 0 || this.frozen || (mx === 0 && mz === 0)) return false;
+    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw), wx = cy * mx - sy * mz, wz = -sy * mx - cy * mz, l = Math.hypot(wx, wz);
+    if (l < 0.1) return false;
+    for (let i = 0; i < list.length; i++) {
+      const L = list[i], rx = b.x - L.x, rz = b.z - L.z, out = rx * L.nx + rz * L.nz, side = Math.abs(rx * L.nz - rz * L.nx), to = -(wx * L.nx + wz * L.nz) / l;
+      if (side > 0.36 || b.y < L.y0 - 0.45 || b.y > L.y1 + 0.3) continue;
+      const below = out > 0.05 && out < 0.52 && b.y < L.y1 - 0.45 && to > 0.6, above = b.y > L.y1 - 0.45 && out > -0.16 && out < 0.5 && to < -0.6;
+      if (!below && !above) continue;
+      this.climb = L; this.rungD = 0.1; b.vy = 0; this.airT = 0;
+      return true;
+    }
+    return false;
+  }
+  /**
+   * On a ladder: forward climbs, back goes down; forward goes down as well while one looks at the floor or away from the
+   * ladder. Jump lets go. The world still decides what fits, so a body never leaves the rungs through a wall.
+   */
+  _climb(dt, c, mz) {
+    const L = this.climb, b = this.body, w = this.world, away = -(Math.sin(this.yaw) * -L.nx + Math.cos(this.yaw) * -L.nz) < -0.25;
+    this.ads = approach(this.ads, 0, dt * 6); this.lean = damp(this.lean, 0, 12, dt); this.sprint = 0; this.airT = 0;
+    if (c.jump && !this.jumpHeld) {
+      this.jumpHeld = true; this.climb = null; this.climbT = 0.45; b.vx = L.nx * 2; b.vz = L.nz * 2; b.vy = 0.8; b.grounded = false;
+      this.hooks.onJump(this); return;
+    }
+    this.jumpHeld = c.jump;
+    let v = Math.abs(mz) < 0.1 ? 0 : mz > 0 ? (away || this.pitch < -0.62 ? -1 : 1) : -1;
+    const out = (b.x - L.x) * L.nx + (b.z - L.z) * L.nz;
+    // Coming over the edge: first out to the rungs, then down.
+    if (v < 0 && out < 0.24 && b.y > L.y1 - 0.5) v = 0;
+    if (v > 0 && b.y > L.y1 - 1.0 && this._topOut(L)) return;
+    if (v > 0 && b.y > L.y1 - 0.62) v = 0;
+    const fast = c.walk ? CLIMB.sneak : this.crouch > 0.5 ? CLIMB.crouch : v > 0 ? CLIMB.up : CLIMB.down;
+    b.vx = clamp((L.x + L.nx * CLIMB.stand - b.x) * 9, -2, 2); b.vz = clamp((L.z + L.nz * CLIMB.stand - b.z) * 9, -2, 2);
+    b.vy = damp(b.vy, v * fast, 14, dt); if (v === 0 && Math.abs(b.vy) < 0.02) b.vy = 0;
+    const y = b.y, vy = b.vy;
+    if (this.hooks.keepApart) this.hooks.keepApart(this);
+    b.grounded = false; b.vy = vy;
+    w.moveBody(b, dt);
+    b.stepDelta = 0;
+    if (b.grounded && vy <= 0 && (v < 0 || b.y <= L.y0 + 0.05)) { this.climb = null; this.climbT = 0.25; this.stepDist = 0; return; }
+    b.grounded = false; if (v !== 0) b.vy = vy;
+    this.rungD += Math.abs(b.y - y);
+    if (this.rungD >= CLIMB.rung) { this.rungD -= CLIMB.rung; if (this.hooks.onRung) this.hooks.onRung(this, L.mat); }
+  }
+  /** Head and hands are over the edge: the last metre is a climb onto the floor behind the ladder. */
+  _topOut(L) {
+    const b = this.body, w = this.world;
+    for (let e = 0.36; e < 0.85; e += 0.14) {
+      const x = L.x - L.nx * e, z = L.z - L.nz * e, top = w.floorBelow(x, L.y1 + 0.35, z, 0.75);
+      if (!(top > L.y1 - 0.4) || !w.canStand(x, top + 0.02, z, b.radius * 0.95, CROUCH_H) || !w.canStand(b.x, top + 0.04, b.z, b.radius * 0.9, 0.9)) continue;
+      const rise = top - b.y;
+      this.mantle = { t: 0, dur: (this.cmd.walk ? 0.75 : 0.45) + 0.2 * rise, low: !w.canStand(x, top + 0.02, z, b.radius * 0.95, STAND_H), s: 0, x0: b.x, y0: b.y, z0: b.z, x1: x, y1: top, z1: z, over: false, vx: 0, vz: 0, quiet: this.cmd.walk };
+      this.climb = null; this.climbT = 0.3;
+      if (!this.cmd.walk) this.hooks.onMantle(this);
+      return true;
+    }
+    return false;
   }
 
   _tryMantle() {
@@ -290,7 +357,7 @@ export class Actor {
       if (m.over) { b.vx = m.vx; b.vz = m.vz; return; }       // the landing comes from the drop itself
       b.grounded = true;
       if (!this.world.canStand(b.x, b.y + 0.02, b.z, b.radius * 0.95, STAND_H)) this.crouch = 1;
-      this.hooks.onLand(this, 1.6);
+      if (!m.quiet) this.hooks.onLand(this, 1.6);
     }
   }
 
@@ -380,7 +447,7 @@ export class Actor {
       default:
     }
 
-    if (this.mantle) return;
+    if (this.mantle || this.climb) return;               // both hands are busy
     if (c.melee) { this.meleeDone = false; this._enter('melee', MELEE.time); this.hooks.onMelee(this); return; }
     if (c.throwing && this.throwable.count > 0) {
       this.throwDone = false; this._enter('throw', 0.95); this.hooks.onThrow(this, this.throwable.type); return;

@@ -71,7 +71,7 @@ class NearBoxes {
     const src = world.box, flags = world.flags, out = this.b, R = 2.9;
     let n = 0;
     for (let i = 0, k = 0, c = world.count; i < c && n < MAX_BOX; i++, k += 6) {
-      if ((flags[i] & 1) === 0) continue;
+      if ((flags[i] & 9) === 0) continue;
       if (src[k] > x + R || src[k + 3] < x - R || src[k + 1] > y + R || src[k + 4] < y - R - 3 || src[k + 2] > z + R || src[k + 5] < z - R) continue;
       const o = n * 6;
       out[o] = src[k]; out[o + 1] = src[k + 1]; out[o + 2] = src[k + 2]; out[o + 3] = src[k + 3]; out[o + 4] = src[k + 4]; out[o + 5] = src[k + 5];

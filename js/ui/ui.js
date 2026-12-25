@@ -585,7 +585,7 @@ const SKILLS = [[0.15, 'Świeżak'], [0.35, 'Amator'], [0.55, 'Wyjadacz'], [0.75
 const PENCILS = ['#b52c1e', '#26568f', '#3f7a48', '#b8791a'];
 
 const ACTIONS = [
-  ['Ruch', [['forward', 'Do przodu'], ['back', 'Do tyłu'], ['left', 'W lewo'], ['right', 'W prawo'], ['jump', 'Skok'], ['crouch', 'Kucanie'], ['walk', 'Skradanie']]],
+  ['Ruch', [['forward', 'Do przodu'], ['back', 'Do tyłu'], ['left', 'W lewo'], ['right', 'W prawo'], ['jump', 'Skok'], ['crouch', 'Kucanie'], ['walk', 'Skradanie'], ['use', 'Drzwi']]],
   ['Walka', [['leanL', 'Wychylenie w lewo'], ['leanR', 'Wychylenie w prawo'], ['reload', 'Przeładowanie'], ['mode', 'Tryb ognia'], ['check', 'Sprawdzenie magazynka'], ['inspect', 'Oględziny broni'], ['melee', 'Cios ołówkiem'], ['grenade', 'Rzut']]],
   ['Sprzęt', [['slot1', 'Broń główna'], ['slot2', 'Broń boczna'], ['light', 'Latarka'], ['laser', 'Laser'], ['score', 'Tabela wyników']]],
 ];
@@ -668,7 +668,7 @@ const HINTS = [
   { id: 'check', keys: (b) => [b.check], text: () => 'Zerknij, ile kulek zostało w magazynku. Potem licznik znika.' },
 ];
 
-const SETUP_KEY = 'grafit.setup.v2';
+const SETUP_KEY = 'grafit.setup.v2', DOORS_KEY = 'grafit.doors.v1';
 const FOCUSABLE = 'button:not([disabled]),input:not([disabled]),a[href],[tabindex="0"]';
 const FIRE_MODES = { auto: 'Ogień ciągły', burst: 'Seria', semi: 'Pojedynczy' };
 const FIRE_MARKS = { semi: 1, burst: 3, auto: 6 };
@@ -1632,9 +1632,10 @@ export class UI {
     if (msg) { setText(this.bindNote, msg); this._snd('error'); return; }
     const old = B[id];
     let other = '';
-    if (old !== code) for (const k in B) if (k !== id && B[k] === code && ACTION_NAME[k]) other = k;
+    // Doors and leaning may live on one key: a door in reach takes the press.
+    const twins = (a, b) => (a === 'use' && /^lean/.test(b)) || (b === 'use' && /^lean/.test(a));
+    if (old !== code) for (const k in B) if (k !== id && B[k] === code && ACTION_NAME[k] && !twins(id, k)) { B[k] = old; if (!other || k !== 'use') other = k; }
     B[id] = code;
-    if (other) B[other] = old;
     this._endBind(other ? `Zamienione: ${ACTION_NAME[other]} ma teraz ${keyName(old)}.` : `${ACTION_NAME[id]}: ${keyName(code)}.`);
     if (other) { const x = this.binds[other]; if (x) x.b.animate([{ transform: 'translateX(-.35rem)' }, { transform: 'translateX(.35rem)' }, { transform: 'none' }], { duration: 260 }); }
     this._snd('toggle'); this._changed('binds');
@@ -1664,7 +1665,7 @@ export class UI {
     const mouse = svg('0 0 120 150', `<path class="ln" d="${p.loop(60, 80, 40, 58, 2.4, 1.1)}${p.line(60, 23, 60, 66, 1)}${p.line(21, 66, 99, 66, 1.4)}${p.loop(60, 46, 4, 9, 0.8)}${p.line(60, 22, 66, 2, 2)}"/><path class="mo-l" d="${p.hatch([[[57, 26], [57, 63], [24, 63], [30, 42], [42, 29]]], -0.9, 4.2, 1.2)}"/>`, 'mouse');
     const el = h('section', { 'aria-label': 'Sterowanie' }, this._head('Sterowanie', this._btn('Zmień klawisze', 'text', () => { this.go('settings'); this.screens.settings.tab(3); }, { class: 'btn btn-text rebind' })),
       h('div', { class: 'ctls' },
-        col('Ruch', line(['forward', 'left', 'back', 'right'], 'Chodzenie'), line(['walk'], 'Skradanie bez dźwięku, a przy lunecie wstrzymanie oddechu'), line(['crouch'], 'Kucanie'), line(['jump'], 'Skok, a przy murku wspinanie'), line(['leanL', 'leanR'], 'Wychylenie zza rogu')),
+        col('Ruch', line(['forward', 'left', 'back', 'right'], 'Chodzenie'), line(['walk'], 'Skradanie bez dźwięku, a przy lunecie wstrzymanie oddechu'), line(['crouch'], 'Kucanie'), line(['jump'], 'Skok, a przy murku wspinanie'), line(['use'], 'Drzwi. Ze skradaniem otwierają się bez skrzypnięcia'), line(['forward', 'back'], 'Na drabinie: w górę i w dół, skok puszcza'), line(['leanL', 'leanR'], 'Wychylenie zza rogu')),
         col('Broń', line(['reload'], 'Przeładowanie'), line(['check'], 'Ile zostało w magazynku'), line(['mode'], 'Tryb ognia'), line(['slot1', 'slot2'], 'Broń główna i boczna'), line(['melee'], 'Cios ołówkiem'), line(['grenade'], 'Rzut granatem'), line(['light', 'laser'], 'Latarka i laser'), line(['inspect'], 'Oględziny broni')),
         h('div', { class: 'ctl-side' }, h('div', { class: 'mo' }, mouse, h('ul', null, h('li', { class: 'red', text: 'Lewy: strzał' }), h('li', { text: 'Prawy: celowanie' }), h('li', { text: 'Kółko: zmiana broni' }))),
           this._f(h('div', { class: 'tips' }, h('span', { class: 'tape t1' }), h('h2', { text: 'Dobrze wiedzieć' }), h('ul', null,
@@ -2063,7 +2064,8 @@ export class UI {
     // 0 nothing, 1 running low, 2 empty magazine, 3 nothing left at all, 4 last rounds
     let hint = 0;
     if (low && !s.reloading && !s.spectating) hint = ammo > 0 ? (reserve > 0 ? 1 : 4) : reserve > 0 ? 2 : 3;
-    if (hint !== c.hint || S.binds.reload !== c.reload || S.binds.slot2 !== c.slot2) this._hudHint(hint);
+    if (hint === 0 && s.door && !s.spectating && hp > 0 && this._doorNews(s.door)) hint = 5;
+    if (hint !== c.hint || S.binds.reload !== c.reload || S.binds.slot2 !== c.slot2 || S.binds.use !== c.use) this._hudHint(hint);
 
     if (s.mode !== c.mode) { c.mode = s.mode; this._hudMode(s.mode); }
     if (s.throwable !== c.nade) { c.nade = s.throwable; e.nadeA.textContent = ''; if (s.throwable) e.nadeA.append(throwArt(s.throwable)); }
@@ -2202,12 +2204,20 @@ export class UI {
     }
   }
 
+  /** The word about doors is for the first few of them. s.door: 1 = one is in reach, 2 = it has just been used. */
+  _doorNews(state) {
+    if (this._doorsUsed === undefined) { try { this._doorsUsed = +localStorage.getItem(DOORS_KEY) || 0; } catch { this._doorsUsed = 0; } }
+    if (state === 2 && this._doorWas !== 2) { this._doorsUsed++; try { localStorage.setItem(DOORS_KEY, String(this._doorsUsed)); } catch { /* private mode */ } }
+    this._doorWas = state;
+    return this._doorsUsed < 5;
+  }
+
   _hudHint(k) {
     const c = this.c, e = this.e, B = this.settings.binds;
-    c.hint = k; c.reload = B.reload; c.slot2 = B.slot2;
+    c.use = B.use; c.hint = k; c.reload = B.reload; c.slot2 = B.slot2;
     if (k) {
-      e.hintT.textContent = k === 1 ? 'Kończą się kulki' : k === 2 ? 'Pusty magazynek' : k === 3 ? 'Nie ma już kulek' : 'Ostatnie kulki';
-      e.hintK.textContent = k === 4 ? '' : keyName(k === 3 ? B.slot2 : B.reload);
+      e.hintT.textContent = k === 1 ? 'Kończą się kulki' : k === 2 ? 'Pusty magazynek' : k === 3 ? 'Nie ma już kulek' : k === 5 ? 'Drzwi' : 'Ostatnie kulki';
+      e.hintK.textContent = k === 4 ? '' : keyName(k === 5 ? B.use : k === 3 ? B.slot2 : B.reload);
       e.hintK.hidden = k === 4;
     }
     e.hint.classList.toggle('on', k > 0); e.hint.classList.toggle('bad', k === 2 || k === 3);

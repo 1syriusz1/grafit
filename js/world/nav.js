@@ -4,6 +4,8 @@
 // centre is nudged inside its cell, so doorways and gaps never fall between two samples. Neighbours are
 // linked only when a body really can walk from one to the other (step height, head room, clearance).
 //
+// Doors do not exist here: paths lead through them whether they are open or shut, and whoever walks opens what is in the way.
+//
 // Queries reuse preallocated typed arrays; only findPath's output points are objects, and those are recycled
 // when the same array is passed in again.
 
@@ -52,7 +54,8 @@ export class NavGrid {
 
   build() {
     const t0 = performance.now();
-    const { world, cell, nx, nz } = this;
+    const { world, cell, nx, nz } = this, ghost = world.ghost;
+    world.ghosts(true);
     const cells = nx * nz;
     this.head = new Int32Array(cells).fill(-1);
     this._cap = 0;
@@ -82,6 +85,7 @@ export class NavGrid {
       }
     }
     this._components();
+    world.ghosts(ghost);
 
     // Search state.
     this.g = new Float32Array(n);
@@ -197,7 +201,10 @@ export class NavGrid {
   /** Public straight-line test for steering: true when a standing body can walk from a to b directly. */
   canWalk(ax, ay, az, bx, by, bz) {
     const d = Math.hypot(bx - ax, bz - az);
-    return d <= MAX_PULL * 2 && this._walk(ax, ay, az, bx, by, bz, RADIUS, HEIGHT, 0.2);
+    const g = this.world.ghost; this.world.ghosts(true);
+    const ok = d <= MAX_PULL * 2 && this._walk(ax, ay, az, bx, by, bz, RADIUS, HEIGHT, 0.2);
+    this.world.ghosts(g);
+    return ok;
   }
 
   _components() {
@@ -421,7 +428,7 @@ export class NavGrid {
       }
     }
     st.lastExpanded = expanded;
-    if (!found) { out.length = 0; st.failed++; } else this._pull(goal, ax, ay, az, bx, by, bz, out);
+    if (!found) { out.length = 0; st.failed++; } else { const g = this.world.ghost; this.world.ghosts(true); this._pull(goal, ax, ay, az, bx, by, bz, out); this.world.ghosts(g); }
     st.lastPathMs = performance.now() - t0;
     if (st.lastPathMs > st.maxPathMs) st.maxPathMs = st.lastPathMs;
     return found;

@@ -92,6 +92,9 @@ export class SketchRenderer {
   addLight(x,y,z, r,g,b, radius, life);  // short-lived point light (muzzle, explosion). Pool of 5, radius * (1 + 0.5 * dark)
   setSpot(i, on, pos, dir, range = 26, cosOuter = 0.885, intensity = 1);   // 0 = own torch, 1..3 = the most relevant others
   render(dt, fx);                        // fx below; world, then viewRoot over a cleared depth buffer
+  setDoor(index, box, open);             // a door opened or closed: call once when the swing starts and once when it ends, after its collider
+                                         // in world has been switched. box = {min:[x,y,z], max:[x,y,z]}. Light and shadows catch up over some frames.
+  invalidateShadows(box);                // the same for anything else static that changed
   stats: { fps, frameMs, scale, calls, tris };
   warmup(): Promise;                     // compile everything before the first frame
 }
@@ -116,6 +119,8 @@ Steady lamps are baked into one light volume. Lamps with flicker > 0 go into a s
 `uFlick[row]` holds the light of each right now, so nothing is rebaked and any number (up to 32) costs two fetches.
 The fourth byte of the static vertex colour is a code written by setEnvironment(): material, or GLOW + row for the glass of a lamp.
 Map code leaves it at 255. inkMaterial takes `glow` and `wet`; a shape may set the GLSL global `gGlow`.
+A door leaf is a Mesh with `sketchMaterial('object')`, `mesh.userData.staticShadow = true`, in the scene (or map.group) before `bakeShadows()`, NOT on layer 2.
+Torches and flashes see it move by themselves; `setDoor` renews what is baked (shadows of lamps and sun, light volume), a little per frame.
 Never sample a sampler2DShadow in a vertex shader: Direct3D cannot compile it and the browser's whole GPU process dies.
 Dynamic resolution: hold `settings.targetFps` between scale 0.5 and 1.0 (DPR capped) without pumping.
 

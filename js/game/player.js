@@ -71,7 +71,7 @@ export class Player {
     this.careful = 0; this.pickUp = 1; this.stillness = 0;
     this.fireBuf = 0; this.reloadBuf = 0; this.wheelT = 0; this.dead = 0; this.fall = null; this.exertion = 0;
     this.zx = HIP_ZONE_X; this.zy = HIP_ZONE_Y;
-    this.gait = 0; this.gaitErr = 0; this.pace = 0; this.stride = 1; this.strideTo = 1; this.breathPh = 0; this.climbSide = 1; this.climbK = 0;
+    this.gait = 0; this.gaitErr = 0; this.pace = 0; this.stride = 1; this.strideTo = 1; this.breathPh = 0; this.climbSide = 1; this.climbK = 0; this.ladderK = 0; this.useHeld = false;
     this.shakeP = 0; this.shakeY = 0; this.wasAir = false; this.reach = this.held = 1; this.lid = 0; this.cushX = this.cushZ = 0; this.lastVx = 0; this.lastVz = 0;
     for (let i = 0; i < this.springs.length; i++) this.springs[i].set(0);
   }
@@ -116,10 +116,14 @@ export class Player {
       c.crouch = this.crouchOn;
     } else c.crouch = live && i.down('crouch');
 
-    const l = live && i.down('leanL'), r = live && i.down('leanR');
+    // One key may be both: a door in reach and in view takes the press, and until the key comes up it does not lean as well.
+    const B = s.binds, shared = B.use === B.leanR || B.use === B.leanL;
+    if (live && i.pressed('use') && a.hooks.useDoor && a.hooks.useDoor(a) === true) this.useHeld = true;
+    else if (!i.down('use')) this.useHeld = false;
+    const mine = this.useHeld && shared, l = live && i.down('leanL') && !(mine && B.use === B.leanL), r = live && i.down('leanR') && !(mine && B.use === B.leanR);
     if (s.toggleLean) {
-      if (live && i.pressed('leanL')) this.leanOn = this.leanOn === -1 ? 0 : -1;
-      if (live && i.pressed('leanR')) this.leanOn = this.leanOn === 1 ? 0 : 1;
+      if (live && i.pressed('leanL') && !(mine && B.use === B.leanL)) this.leanOn = this.leanOn === -1 ? 0 : -1;
+      if (live && i.pressed('leanR') && !(mine && B.use === B.leanR)) this.leanOn = this.leanOn === 1 ? 0 : 1;
     } else this.leanOn = (r ? 1 : 0) - (l ? 1 : 0);
     // Weight has to shift before the torso can follow: a short ramp takes the jerk out of both ends of a lean.
     // Holding the walk key, the body goes round the corner a hand's breadth at a time.
@@ -492,7 +496,9 @@ export class Player {
     p.lean = a.lean * (1 - smooth01(a.ads));
     // Hands are needed on the ledge: the gun swings down to the side for the climb.
     p.mantle = this.climbK;
-    p.sprint = this.climbK > 0 ? Math.max(a.sprint, smoothstep(0, 0.22, this.climbK) * (1 - smoothstep(0.66, 1, this.climbK))) : a.sprint;
+    // On a ladder both hands hold the rungs: the gun hangs at the side the whole way.
+    this.ladderK = damp(this.ladderK, a.climb ? 1 : 0, 9, dt); p.climb = this.ladderK;
+    p.sprint = this.ladderK > 0.02 && this.climbK === 0 ? Math.max(a.sprint, this.ladderK) : this.climbK > 0 ? Math.max(a.sprint, smoothstep(0, 0.22, this.climbK) * (1 - smoothstep(0.66, 1, this.climbK))) : a.sprint;
     p.yawRate = dt > 0 ? -this.mouseX / dt : 0; p.pitchRate = dt > 0 ? -this.mouseY / dt : 0;
     p.aimX = this.offX + this.shakeY; p.aimY = this.offY - this.shakeP; p.wall = this.wall;
     p.brace = a.brace();

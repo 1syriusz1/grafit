@@ -44,6 +44,7 @@ const BURST = {
 };
 
 const hit = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thickness: 0 };
+const tip = { x: 0, z: 0, dx: 0, dz: 0 };
 const spot = { x: 0, y: 0, z: 0, crouch: false, peek: false };
 
 const bearingTo = (dx, dz) => Math.atan2(-dx, -dz);
@@ -183,7 +184,7 @@ export class BotBrain {
     this.nade = 0; this.nadeTime = 0; this.nadeYaw = 0; this.nadePitch = 0; this.nadeT = this.now + rng.range(1.5, 5);
     this.nadeCount = 0; this.nadeType = '';
 
-    this.stT = 0; this.stX = b.x; this.stZ = b.z; this.stuck = 0; this.unstickT = 0; this.unstickSide = 1; this.jumpT = 0;
+    this.stT = 0; this.stX = b.x; this.stZ = b.z; this.stuck = 0; this.unstickT = 0; this.unstickSide = 1; this.jumpT = 0; this.doorT = 0; this.doorN = 0;
     this.wpI = -1; this.wpBest = 0; this.wpT = 0; this.blocked = 0; this.blockX = 0; this.blockZ = 0; this.blockT = -1e9;
     this.bumpT = 0; this.sideT = 0; this.sideX = 0; this.sideZ = 0;
   }
@@ -1060,7 +1061,35 @@ export class BotBrain {
     // Nobody runs blind, but only somebody who senses an opponent near tiptoes; otherwise people in the dark can be heard.
     if (this.dim && !t) { this.sprint = false; if (this.env.mode !== 'waves') this.walk = now - this.alertT < 4 && this.aggr < 0.55; }
     this._avoidOthers();
+    this._doors();
     this._unstick(dt);
+  }
+
+  /**
+   * Paths lead through doors as if they were not there. Here the hand goes to the handle: a leaf in the way is opened (softly by
+   * whoever is sneaking), one that is moving is waited for, and one that stands open across the route is walked round or shut.
+   */
+  _doors() {
+    const D = this.env.doors, l = Math.hypot(this.wx, this.wz);
+    if (!D || l < 0.3) return;
+    const w = this.env.world, b = this.actor.body, x = this.wx / l, z = this.wz / l;
+    let box = -1;
+    for (let k = -1; k <= 1 && box < 0; k++) box = w._trace(b.x - z * 0.2 * k, b.y + 0.9, b.z + x * 0.2 * k, x, 0, z, 0.95, 8, false);
+    if (box < 0) return;
+    const i = w.doorOf.get(box), a = Math.abs(D.ang[i]);
+    if (D.moving[i]) { this.wx *= 0.2; this.wz *= 0.2; this.stT = this.wpT = this.bumpT = 0; return; }
+    if (a < 60) {
+      if (this.now < this.doorT) return;
+      this.doorT = this.now + 1.2;
+      // The way somebody pushes is away from him; if that did not work the last time, it is pulled.
+      let deg = D.away(i, b.x, b.z); if (++this.doorN > 2 && D.lim(i, -deg) > 60) { deg = -Math.sign(deg) * D.lim(i, -deg); this.doorN = 0; }
+      this.env.useDoor(this.actor, i, this.walk || this.actor.sneak, deg);
+      this.stT = this.wpT = 0;
+      return;
+    }
+    D.tip(i, box, tip);
+    const tx = tip.x + tip.dx * 0.42 - b.x, tz = tip.z + tip.dz * 0.42 - b.z, d = Math.hypot(tx, tz);
+    if (d > 0.1 && this._open(tx / d, tz / d)) { this.wx = this.sideX = tx / d; this.wz = this.sideZ = tz / d; this.sideT = Math.max(this.sideT, 0.12); this.doorN = 0; } else if (this.now >= this.doorT) { this.doorT = this.now + 1.2; this.env.useDoor(this.actor, i, this.walk, 0); }
   }
 
   /** One life per round: people move as if every corner could be the last one. */

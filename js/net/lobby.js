@@ -6,7 +6,7 @@ import { MAX_PLAYERS, single } from './net.js';
 import { COLORS, MODES, MAPS, cleanLoadout, cleanName, makePlayers } from '../game/game.js';
 import { WEAPONS, MELEE, THROWABLES } from '../weapons/defs.js';
 
-const VERSION = 4;
+const VERSION = 5;
 const GRACE = 12;            // seconds a lost player's seat is kept during a match
 const LOAD_LIMIT = 20;       // seconds the host waits for slow computers
 const HELLO_LIMIT = 8;       // seconds a connection may stay anonymous
@@ -60,6 +60,9 @@ export function cleanEvent(m, actor) {
     case 'throw':
       if (!own(THROWABLES, m.k) || !isVec(m.o, 1000) || !isVec(m.v, 40)) return null;
       return { t: 'throw', i: actor.id, k: m.k, o: m.o, v: m.v };
+    case 'use':
+      if (!Number.isInteger(m.i) || m.i < 0 || m.i > 999) return null;
+      return { t: 'use', i: m.i, q: m.q ? 1 : 0 };
     default: return null;
   }
 }
@@ -69,7 +72,7 @@ const inMatch = (game) => game.running && !game.attract;
 /** Everything a returning player needs to catch up with a match his own page is still showing. */
 export function snapshot(game) {
   return {
-    n: game.round, w: game.wave || 0, e: game.epoch, tm: Math.max(0, game.timer || 0), ph: game.phase, pt: Number.isFinite(game.phaseT) ? game.phaseT : 0, ov: !!game.overtime, sc: [...game.scores],
+    n: game.round, w: game.wave || 0, e: game.epoch, tm: Math.max(0, game.timer || 0), ph: game.phase, pt: Number.isFinite(game.phaseT) ? game.phaseT : 0, ov: !!game.overtime, sc: [...game.scores], d: game.doors ? game.doors.states() : [],
     a: game.actors.map((a) => {
       const b = a.body, r = (v) => Math.round(v * 1000) / 1000;
       return [a.id, a.gone ? 2 : a.alive ? 1 : 0, a.epoch, r(b.x), r(b.y), r(b.z), r(a.yaw), Math.round(a.hp), a.stats.kills, a.stats.deaths, Math.round(a.stats.dmg)];
@@ -80,6 +83,7 @@ export function applySnapshot(game, m) {
   if (!inMatch(game) || !m || !Array.isArray(m.a) || !Array.isArray(m.sc)) return;
   const old = game.round !== m.n || game.phase !== m.ph;
   game.round = m.n; game.wave = m.w; game.epoch = m.e; game.timer = m.tm; game.scores = new Map(m.sc); game.overtime = !!m.ov;
+  if (game.doors && Array.isArray(m.d)) game.doors.apply(m.d);
   if (m.ph !== 'matchEnd') { game.phase = m.ph; game.phaseT = m.pt; }
   if (old && (m.ph === 'live' || m.ph === 'countdown')) game.ui.roundEnd(null);
   for (const r of m.a) {

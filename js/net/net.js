@@ -336,7 +336,7 @@ export class Packer {
     d.setUint8(o, a.id);
     d.setUint8(o + 1, (a.alive ? 1 : 0) | (b.grounded ? 2 : 0) | (w.light ? 4 : 0) | (w.laser ? 8 : 0) | (w.suppressor ? 16 : 0) | (SIGHTS.indexOf(w.sight) << 5) | (a.sneak ? 128 : 0));
     d.setUint8(o + 2, weaponIds.indexOf(w.id));
-    d.setUint8(o + 3, ACTIONS.indexOf(a.action()));
+    d.setUint8(o + 3, ACTIONS.indexOf(a.action()) | (a.climb ? 128 : 0));
     d.setUint8(o + 4, u8(a.actionT() * 255));
     d.setUint8(o + 5, u8(a.crouch * 255));
     d.setInt8(o + 6, i8(a.lean * 127));
@@ -355,7 +355,7 @@ export class Packer {
 /** Calls fn(record) for each entry; the record object is reused. Returns the sender time or -1 when malformed. */
 const rec = {
   id: 0, alive: false, grounded: true, light: false, laser: false, suppressor: false, sight: 'iron', weapon: 0, action: 'none',
-  actionT: 0, crouch: 0, lean: 0, ads: 0, sprint: 0, hp: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, vx: 0, vy: 0, vz: 0, epoch: 0, mods: 0,
+  actionT: 0, crouch: 0, lean: 0, ads: 0, sprint: 0, hp: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, vx: 0, vy: 0, vz: 0, epoch: 0, mods: 0, climb: false,
 };
 export function unpack(buffer, fn) {
   if (buffer.byteLength < HEAD) return -1;
@@ -366,7 +366,7 @@ export function unpack(buffer, fn) {
     const o = HEAD + REC * k, f = d.getUint8(o + 1);
     rec.id = d.getUint8(o); rec.alive = !!(f & 1); rec.grounded = !!(f & 2); rec.light = !!(f & 4); rec.sneak = !!(f & 128); rec.laser = !!(f & 8);
     rec.suppressor = !!(f & 16); rec.sight = SIGHTS[(f >> 5) & 3];
-    rec.weapon = d.getUint8(o + 2); rec.action = ACTIONS[d.getUint8(o + 3)] || 'none'; rec.actionT = d.getUint8(o + 4) / 255;
+    rec.weapon = d.getUint8(o + 2); rec.action = ACTIONS[d.getUint8(o + 3) & 127] || 'none'; rec.climb = d.getUint8(o + 3) > 127; rec.actionT = d.getUint8(o + 4) / 255;
     rec.crouch = d.getUint8(o + 5) / 255; rec.lean = d.getInt8(o + 6) / 127; rec.ads = d.getUint8(o + 7) / 255;
     rec.sprint = d.getUint8(o + 8) / 255; rec.hp = d.getUint8(o + 9);
     rec.x = d.getInt16(o + 10) / 200; rec.y = d.getInt16(o + 12) / 200; rec.z = d.getInt16(o + 14) / 200;
@@ -387,10 +387,10 @@ export function single(buffer) {
 
 const N = 32, W = 12;
 const before = new Float32Array(W), after = new Float32Array(W);
-const newMeta = () => ({ alive: false, grounded: true, light: false, laser: false, action: 'none', actionT: 0, weapon: 0, sight: 'iron', suppressor: false, hp: 100, mods: 0 });
+const newMeta = () => ({ alive: false, grounded: true, light: false, laser: false, action: 'none', actionT: 0, weapon: 0, sight: 'iron', suppressor: false, hp: 100, mods: 0, climb: false });
 function copyMeta(m, r) {
   m.alive = r.alive; m.grounded = r.grounded; m.light = r.light; m.sneak = r.sneak; m.laser = r.laser; m.action = r.action; m.actionT = r.actionT;
-  m.weapon = r.weapon; m.sight = r.sight; m.suppressor = r.suppressor; m.hp = r.hp; m.mods = r.mods;
+  m.weapon = r.weapon; m.sight = r.sight; m.suppressor = r.suppressor; m.hp = r.hp; m.mods = r.mods; m.climb = !!r.climb;
 }
 const turn = (d) => (d > Math.PI ? d - 2 * Math.PI : d < -Math.PI ? d + 2 * Math.PI : d);
 /** Cubic through two positions with the velocities at both ends. */

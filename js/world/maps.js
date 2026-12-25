@@ -5,7 +5,8 @@
 // collider in one go. Heights: door 2.15, sill 0.9-1.0, cover 0.9-1.15, risers 0.185-0.2.
 
 import * as defaults from '../render/materials.js';
-import { MapBuilder, C, DRAW, LETTERS, dim, mix } from './mapbuilder.js';
+import { MapBuilder, C, DRAW, LETTERS, dim, mix, glassMaterial } from './mapbuilder.js';
+import { Doors } from './doors.js';
 import { blokowisko, WEAR } from './map-blokowisko.js';
 import { szpital } from './map-szpital.js';
 import { Rng } from '../core/math.js';
@@ -188,6 +189,7 @@ function podworko(b) {
     if (i === 2) { b.vis(x, 1.32, -6.8, x + 2.2, 2.15, -6.585, c, { under: true }); for (let k = 0; k < 4; k++) gf.rect(x, 1.34 + k * 0.2, x + 2.2, 1.5 + k * 0.2, dim(c, 1.05), { l: 5 }); } else for (const [hx, k] of [[x, -1], [x + 2.2, 1]]) { b.box(hx, 0.03, -6.6, hx + k * 0.05, 2.12, -5.55, 'metal', { c }); }
   }
   b.put('workbench', 5.4, -11.6, 0, { w: 1.9, c: C.wood }); b.at(5.4, 1.2, -11.98, 0, () => b.put('toolwall', 0, 0, 0, { w: 1.6 })); b.put('tyres', 4.6, -7.4, 0, { n: 5 }); b.put('shelf', 9.72, -11.0, 270, { w: 1.6, h: 1.8, kind: 'boxes' }); b.put('barrel', 7.5, -7.4, 0, { c: C.teal }); b.put('barrel', 8.15, -7.35, 0, { c: C.ochre }); b.put('crate', 7.7, -9.0, 0, { w: 1, h: 1, d: 1 });
+  b.ladder(7.0, 0, -6.36, 2.6, 0, { c: C.iron, back: 0.22 });            // up to the roof from the yard
   // What hangs and lies in garages: a sledge, skis, a calendar, tyre marks and oil.
   const g3 = b.face('E', 10.1, 0, 0), g1 = b.face('W', 4.0 + 2.9, 0, 0), gs = b.face('U', 0, 0, 0);
   for (const k of [0, 0.34]) g3.line([[7.6, 1.15 + k], [8.75, 1.15 + k], [8.98, 1.28 + k], [9.0, 1.42 + k]], 0.035, C.wood, { l: 2, id: b.nid() }); for (let i = 0; i < 4; i++) g3.rect(7.72 + i * 0.27, 1.12, 7.86 + i * 0.27, 1.52, C.red, { l: 3 });
@@ -552,7 +554,7 @@ function kamienica(b) {
   // ---- second floor furniture
   b.litter(3.8, 0.4, 13.2, 7.2, 10, 'paper', H * 2); b.litter(3.8, -7.4, 13.2, -0.4, 26, 'plaster', H * 2); b.rubble(9.0, -6.2, 0.6, C.sand, H * 2); b.rubble(12.4, 6.6, 0.55, C.sand, H * 2);
   b.y = H * 2;
-  const easel = (x, z, r, c) => b.at(x, b.y, z, r, () => { b.hull(-0.4, 0, -0.35, 0.4, 1.7, 0.3); for (const s of [-1, 1]) b.beam(s * 0.38, 0, 0.25, s * 0.08, 1.85, -0.05, 0.04, 0.04, C.woodD); b.beam(0, 0, -0.45, 0, 1.8, -0.05, 0.04, 0.04, C.woodD); b.box(-0.45, 0.75, 0.02, 0.45, 1.55, 0.07, 'wood', { c: C.paper, walk: false, under: true }); b.at(0, 0, 0, 0, () => DRAW.doodle(b, b.face('S', -0.35, 0.8, 0.072), 0, 0, 0.7, c, C.navy)); });
+  const easel = (x, z, r, c) => b.at(x, b.y, z, r, () => { b.hull(-0.43, 0.7, 0, 0.43, 1.58, 0.09); b.bar(0, 0, -0.45, 0, 1.8, -0.05, 0.05); for (const s of [-1, 1]) b.bar(s * 0.38, 0, 0.25, s * 0.08, 1.85, -0.05, 0.05); for (const s of [-1, 1]) b.beam(s * 0.38, 0, 0.25, s * 0.08, 1.85, -0.05, 0.04, 0.04, C.woodD); b.beam(0, 0, -0.45, 0, 1.8, -0.05, 0.04, 0.04, C.woodD); b.box(-0.45, 0.75, 0.02, 0.45, 1.55, 0.07, 'wood', { c: C.paper, walk: false, under: true }); b.at(0, 0, 0, 0, () => DRAW.doodle(b, b.face('S', -0.35, 0.8, 0.072), 0, 0, 0.7, c, C.navy)); });
   easel(-10.4, -4.6, 30 - 30, 'flower'); easel(-5.6, 3.4, 90, 'cat'); easel(-11.6, 4.6, 0, 'house'); b.put('mannequin', -7.6, -5.0, 0); b.put('table', -7.0, -2.4, 0, { w: 1.8, d: 0.9, c: C.woodL, set: true }); b.put('sofa', -12.9, 0.2, 90, { c: C.rose }); b.put('shelf', -13.3, -6.2, 90, { w: 1.7, h: 2.0, kind: 'jars' }); b.put('crate', -4.0, -6.6, 0, { w: 1.1, h: 1.0, d: 1.0 }); b.put('crate', -2.9, -4.4, 0, { w: 0.9, h: 1.0, d: 0.9 }); b.put('plant', -13.1, 7.0, 0, { h: 1.6, big: true }); b.put('piano', -8.0, 1.85, 0); b.put('crate', -3.0, 1.2, 0, { w: 1, h: 1.05, d: 1 }); b.put('trunk', -6.0, 7.1, 180, { c: C.teal }); b.rug(-12.6, 1.8, -9.9, 4.2, C.violet, C.straw);
   for (const [x, z] of [[-9.7, -2.6], [-5.4, -4.6]]) post(b, x, z, b.y, b.y + H - S, 0.24, C.wood);
   const af = b.face('S', 0, H * 2, -wz); DRAW.poster(b, af, -7.4, 1.0, 0.9, 1.25, ['WYSTAWA'], C.orange); DRAW.doodle(b, b.face('S', 0, H * 2, 1.5), -9.3, 0.6, 1.3, 'sun', C.red); DRAW.doodle(b, b.face('N', 0, H * 2, 1.3), 6.7, 0.5, 1.4, 'figure', C.navy); DRAW.doodle(b, b.face('N', 0, H * 2, 1.3), 8.0, 0.5, 1.3, 'flower', C.green);
@@ -793,7 +795,10 @@ const STALE = { arbor: 1, planter: 1 };
  * under the ceiling, flaking paint, cracks. Ageing has a random stream of its own, so nothing else moves because of it.
  */
 class DrabBuilder extends MapBuilder {
-  constructor(world, materials, opts) { super(world, materials, opts); this.worn = opts.worn || 0; this.dry = false; this.age = new Rng((opts.seed || 1) * 977 + 5); }
+  constructor(world, materials, opts) { super(world, materials, opts); this.worn = opts.worn || 0; this.dry = false; this.age = new Rng((opts.seed || 1) * 977 + 5);
+    // About half of the doorways that name no door have one all the same: planks in board partitions, painted wood elsewhere.
+    this.leafFor = (x, z, w, c, t) => { const h = (n) => { const q = Math.sin(x * 127.1 + z * 311.7 + this.y * 74.7 + n * 19.19) * 43758.5453; return q - Math.floor(q); }; if (w > 1.5 || h(1) < 0.45) return null; return { hinge: h(2) < 0.5 ? 1 : 0, style: t <= 0.1 ? 'planks' : h(3) < 0.14 ? 'glass' : 'wood', c: t <= 0.1 ? c : [C.woodD, C.wood, C.cream, C.sage][Math.floor(h(4) * 4)] }; };
+  }
   _fan(pts, n, c, id) { return super._fan(pts, n, this.dry ? wither(c) : drab(c), id); }
   _mesh(m, k, tone) {
     let d = faded.get(m);
@@ -804,6 +809,7 @@ class DrabBuilder extends MapBuilder {
     }
     return super._mesh(d, k, tone);
   }
+  _tone(c) { return drab(c); }
   glass(x0, y0, z0, x1, y1, z1, o = {}) { return super.glass(x0, y0, z0, x1, y1, z1, { ...o, c: drab(o.c || C.glass) }); }
   tuft(x, y, z, h, c = [0.52, 0.48, 0.33]) { return super.tuft(x, y, z, h, c); }
   put(name, x, z, deg = 0, o = {}) {
@@ -842,5 +848,9 @@ export function buildMap(id, world, materials = defaults) {
   def.build(b);
   const d = b.finish(def.id, def.name);
   if (d.dark === undefined) d.dark = Number(def.dark) || 0;
+  // Last of all the doors: they measure how far they can swing against everything that stands around them.
+  const M = b.materials; d.doors = new Doors(world, d.doors, d.group, M.sketchMaterial('object') && M, glassMaterial(M));
+  d.doors.keepClear([...d.spawns.a, ...d.spawns.b, ...d.spawns.ffa, ...d.spawns.duel.flat()]);
+  world.ladders = d.ladders;
   return d;
 }

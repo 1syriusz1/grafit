@@ -465,6 +465,48 @@ async function hidden() {
   check('no errors', problems().length === 0, problems().join(' | '));
 }
 
+/** Real doors and ladders in the hospital: one state on both sides, the host decides, latecomers and new rounds get everything. */
+async function leaves(map = 'szpital') {
+  if (!await room({ mode: 'duel', map, players: 2, rounds: 3, fill: false }, 1)) return;
+  bus(0, 'ui:start', {}); if (!check('both live', await live([0, 1]))) return;
+  const h = frames[0].g, g = frames[1].g, D = (i) => frames[i].g.game.doors, st = (i) => D(i).states().join(), rest = (i) => !D(i).moving.some((m) => m), same = () => st(0) === st(1) && rest(0) && rest(1);
+  check('same doors, same start', D(0).n === D(1).n && st(0) === st(1), `${D(0).n} doors, ${D(0).states().filter((v) => v === 0).length} shut`);
+  /** Somebody in front of door i, looking at it. */
+  const stand = (f, i, away = 0.95) => {
+    const q = frames[f].g, d = q.game.doors.list[i], mx = d.x + d.ux * d.w / 2, mz = d.z + d.uz * d.w / 2;
+    for (const s of [1, -1]) { const x = mx - d.uz * s * away, z = mz + d.ux * s * away, y = q.world.floorBelow(x, d.y + 0.3, z, 0.6); if (!(Math.abs(y - d.y) < 0.1) || !q.world.canStand(x, y + 0.02, z, 0.3, 1.78)) continue; Object.assign(q.game.local.body, { x, y, z, vx: 0, vy: 0, vz: 0 }); look(f, mx, mz); return true; }
+    return false;
+  };
+  const press = async (f) => { const q = frames[f].g; q.input.hits.add(q.settings.binds.use); q.input.keys.add(q.settings.binds.use); await wait(80); q.input.keys.delete(q.settings.binds.use); };
+  const shut = (n, not = -1) => D(0).list.findIndex((d, i) => i >= n && i !== not && D(0).goal[i] === 0 && d.style !== 'glass' && Math.min(...d.lim) === 90 && stand(0, i));
+  const a = shut(0), b = shut(20, a);
+  stand(0, a); await wait(500); await press(0);
+  check('host opens, guest sees it', await until(() => D(0).goal[a] !== 0 && same(), 3000), `door ${a}: ${D(0).goal[a]} / ${D(1).goal[a]}`);
+  const box = D(1).list[a], mx = box.x + box.ux * box.w / 2, mz = box.z + box.uz * box.w / 2, see = (q) => q.world.losClear(mx - box.uz * 0.5, box.y + 1.2, mz + box.ux * 0.5, mx + box.uz * 0.5, box.y + 1.2, mz - box.ux * 0.5);
+  check('and looks through it, both do', see(h) && see(g)); await press(0);
+  check('host shuts it again', await until(() => D(1).goal[a] === 0 && same(), 3000)); check('nobody sees through it', !see(h) && !see(g));
+  stand(1, b); await wait(600); const t = performance.now(); await press(1);
+  check('guest opens, host agrees', await until(() => D(0).goal[b] !== 0 && same(), 3000), `door ${b}: ${D(0).goal[b]} / ${D(1).goal[b]}, ${Math.round(performance.now() - t)} ms`);
+  const far = D(0).list.findIndex((d, i) => i !== a && i !== b && Math.hypot(d.x - g.game.local.body.x, d.z - g.game.local.body.z) > 12), was = D(0).goal[far];
+  g.game._useDoor(g.game.local, far, false); await wait(1200);
+  check('a door out of reach stays as it was, on both sides', D(0).goal[far] === was && await until(same, 2500), `${D(0).goal[far]} / ${D(1).goal[far]}`);
+  // Both at once, again and again: whatever happens, they end up the same.
+  stand(0, b); await wait(400); for (let k = 0; k < 5; k++) { press(0); press(1); await wait(170); }
+  check('two people fight over a door', await until(same, 6000), `${D(0).goal[b]} / ${D(1).goal[b]}`);
+  // A guest who missed everything.
+  const { snapshot } = await import('../js/net/lobby.js');
+  for (let i = 0; i < D(1).n; i++) D(1).put(i, 0); h.net.send(h.game.actors.find((x) => x.link >= 0).link, { t: 'resync', s: snapshot(h.game) });
+  check('who comes back gets every door', await until(same, 3000));
+  // Ladder: the host sees the guest climb.
+  const L = g.world.ladders[1], body = g.game.local.body, id = g.game.local.id; Object.assign(body, { x: L.x + L.nx * 0.5, y: L.y0 + 0.02, z: L.z + L.nz * 0.5, vx: 0, vy: 0, vz: 0 }); look(1, L.x, L.z); await wait(300); g.input.keys.add('KeyW');
+  let saw = false, top = -9; await until(() => { const p = actorOf(0, id); saw = saw || (p.climb === true && p.sm.state.climb === true && p.body.y > L.y0 + 0.5); top = Math.max(top, p.body.y); return top > L.y1 - 0.15; }, 6000); g.input.keys.delete('KeyW');
+  check('host sees the guest on the ladder, all the way up', saw && top > L.y1 - 0.15, `${top.toFixed(2)} of ${L.y1.toFixed(2)}`);
+  // Next round: a fresh set, the same for both.
+  const old = st(0); h.game._damage(actorOf(0, id), 999, h.game.local, 'sokol', false, 'torso', 0, 0, 1); check('next round', await until(() => h.game.round === 2 && g.game.round === 2 && phase(1) !== 'roundEnd', 12000));
+  check('new round, new doors, the same on both sides', st(0) === st(1) && st(0) !== old && st(0) === D(0).startStates(2).map(Math.round).join());
+  check('no errors', problems().length === 0, problems().join(' | '));
+}
+
 /** A lively match with bots for a while, watched from both sides; then the host's computer dies. Two games. */
 async function soak(seconds = 35) {
   if (!await room({ mode: 'ffa', map: 'kamienica', players: 10, rounds: 50, fill: true, skill: 0.8 }, 1)) return;
@@ -494,7 +536,7 @@ async function soak(seconds = 35) {
 packets(); playback(); messages();
 const failed = results.filter((r) => !r.ok).length;
 log(failed ? `Offline: ${failed} bad` : 'Offline: all good', failed > 0);
-window.H = { soak, gear, hidden, hide, party, trouble, spread, doors, liar, stranger, frames, open, bus, wait, until, check, results, log, smooth, Track, room, leaveAll, live, face, look, shoot, agree, table, problems, phase, inGame, duel, again, actorOf };
+window.H = { soak, leaves, gear, hidden, hide, party, trouble, spread, doors, liar, stranger, frames, open, bus, wait, until, check, results, log, smooth, Track, room, leaveAll, live, face, look, shoot, agree, table, problems, phase, inGame, duel, again, actorOf };
 window.done = true;
 const n = +new URLSearchParams(location.search).get('n');
 if (n) open(n).then(() => { window.ready = true; });

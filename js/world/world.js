@@ -4,6 +4,10 @@
 // - moveBody sweeps an upright cylinder in short substeps: circle against rectangles in XZ, an interval in Y.
 // - Everything lives in typed arrays and nothing is allocated after build().
 //
+// Things that move (door leaves) are boxes too: addBox(..., { door: id, reach: [x0, z0, x1, z1] }) registers one for the whole
+// area it can ever cover, setBox() moves it or switches it off at any time without rebuilding or allocating. Their flags live
+// three bits higher than those of the walls, so that ghosts(true) can look at the house as if every door were gone (paths, light).
+//
 // Conventions: Y up, metres. body.y is the height of the feet.
 
 import { lampLevel } from './lamps.js';
@@ -11,6 +15,7 @@ import { lampLevel } from './lamps.js';
 const WALK = 1;
 const BULLETS = 2;
 const SIGHT = 4;
+const DOOR = 3;            // shift from the bits above to those of moving boxes
 
 const MATS = ['concrete', 'brick', 'plaster', 'wood', 'metal', 'glass', 'dirt', 'carpet', 'tile'];
 
@@ -48,6 +53,9 @@ export class World {
 
   clear() {
     this.count = 0;
+    this.reach = new Map(); this.doorOf = new Map();     // box -> area it may cover, box -> number of its door
+    this.ladders = [];                                   // see MapBuilder.ladder()
+    this.ghosts(false);
     this.dirty = true;
     this.stamp = new Int32Array(0);
     this.cand = new Int32Array(0);
@@ -77,6 +85,7 @@ export class World {
       if (opts.walk === false) f &= ~WALK;
       if (opts.bullets === false) f &= ~BULLETS;
       if (opts.sight === false) f &= ~SIGHT;
+      if (opts.door !== undefined) { f <<= DOOR; this.doorOf.set(i, opts.door); this.reach.set(i, opts.reach); }
     }
     this.flags[i] = f;
     let m = this.matNames.indexOf(mat);
@@ -85,6 +94,17 @@ export class World {
     this.count = i + 1;
     this.dirty = true;
     return i;
+  }
+
+  /** true: walking, rays and sight pass through everything that moves; false: the world as it is. */
+  ghosts(on) { this.ghost = on; this.wm = on ? WALK : WALK | WALK << DOOR; this.sm = on ? SIGHT : SIGHT | SIGHT << DOOR; }
+
+  /** Moves a door box inside its reach. bits: 1 bodies, 2 bullets, 4 sight; 0 = off. mat: index in matNames, or -1 to keep. */
+  setBox(i, x0, y0, z0, x1, y1, z1, bits, mat = -1) {
+    const k = i * 6, b = this.box;
+    b[k] = x0; b[k + 1] = y0; b[k + 2] = z0; b[k + 3] = x1; b[k + 4] = y1; b[k + 5] = z1;
+    this.flags[i] = bits << DOOR;
+    if (mat >= 0) this.mat[i] = mat;
   }
 
   /** Builds the acceleration grid. Queries build it on demand when boxes were added since. */
@@ -98,14 +118,17 @@ export class World {
     this._q = 0;
     if (!n) { this.nx = this.nz = 0; this.start = new Int32Array(1); this.items = new Int32Array(0); return this; }
 
+    // Footprint every box is registered with.
+    const e = new Float64Array(n * 4);
+    for (let i = 0; i < n; i++) { const r = this.reach.get(i), k = i * 6; if (r) e.set(r, i * 4); else { e[i * 4] = b[k]; e[i * 4 + 1] = b[k + 2]; e[i * 4 + 2] = b[k + 3]; e[i * 4 + 3] = b[k + 5]; } }
     let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
     for (let i = 0, k = 0; i < n; i++, k += 6) {
-      if (b[k] < x0) x0 = b[k];
+      if (e[i * 4] < x0) x0 = e[i * 4];
       if (b[k + 1] < y0) y0 = b[k + 1];
-      if (b[k + 2] < z0) z0 = b[k + 2];
-      if (b[k + 3] > x1) x1 = b[k + 3];
+      if (e[i * 4 + 1] < z0) z0 = e[i * 4 + 1];
+      if (e[i * 4 + 2] > x1) x1 = e[i * 4 + 2];
       if (b[k + 4] > y1) y1 = b[k + 4];
-      if (b[k + 5] > z1) z1 = b[k + 5];
+      if (e[i * 4 + 3] > z1) z1 = e[i * 4 + 3];
     }
     const cell = Math.max(CELL, (x1 - x0 + 0.1) / MAX_CELLS, (z1 - z0 + 0.1) / MAX_CELLS);
     const inv = 1 / cell;
@@ -123,13 +146,13 @@ export class World {
     const start = new Int32Array(nx * nz + 1);
     const pad = 1e-4;
     for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0, k = 0; i < n; i++, k += 6) {
-        const cx0 = Math.max(0, Math.floor((b[k] - pad - gx0) * inv));
-        const cx1 = Math.min(nx - 1, Math.floor((b[k + 3] + pad - gx0) * inv));
-        const cz0 = Math.max(0, Math.floor((b[k + 2] - pad - gz0) * inv));
-        const cz1 = Math.min(nz - 1, Math.floor((b[k + 5] + pad - gz0) * inv));
+      for (let i = 0, k = 0; i < n; i++, k += 4) {
+        const cx0 = Math.max(0, Math.floor((e[k] - pad - gx0) * inv));
+        const cx1 = Math.min(nx - 1, Math.floor((e[k + 2] + pad - gx0) * inv));
+        const cz0 = Math.max(0, Math.floor((e[k + 1] - pad - gz0) * inv));
+        const cz1 = Math.min(nz - 1, Math.floor((e[k + 3] + pad - gz0) * inv));
         for (let cz = cz0; cz <= cz1; cz++) {
-          for (let c = cz * nx + cx0, e = cz * nx + cx1; c <= e; c++) {
+          for (let c = cz * nx + cx0, end = cz * nx + cx1; c <= end; c++) {
             if (pass === 0) start[c + 1]++;
             else this.items[start[c]++] = i;
           }
@@ -246,7 +269,7 @@ export class World {
    */
   raycast(ox, oy, oz, dx, dy, dz, maxDist, out, filter) {
     if (this.dirty) this.build();
-    const i = this._trace(ox, oy, oz, dx, dy, dz, maxDist, maskOf(filter), false);
+    const m = maskOf(filter), i = this._trace(ox, oy, oz, dx, dy, dz, maxDist, this.ghost ? m : m | m << DOOR, false);
     if (i < 0) {
       out.t = maxDist; out.box = -1; out.thickness = 0;
       out.x = ox + dx * maxDist; out.y = oy + dy * maxDist; out.z = oz + dz * maxDist;
@@ -272,7 +295,7 @@ export class World {
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (d < 1e-6) return true;
     const k = 1 / d;
-    return this._trace(ax, ay, az, dx * k, dy * k, dz * k, d - 1e-4, SIGHT, true) < 0;
+    return this._trace(ax, ay, az, dx * k, dy * k, dz * k, d - 1e-4, this.sm, true) < 0;
   }
 
   // ---------------------------------------------------------------------------------- volume queries
@@ -292,7 +315,7 @@ export class World {
         const c = cz * nx + cx;
         for (let n = start[c], e = start[c + 1]; n < e; n++) {
           const i = items[n], k = i * 6;
-          if ((flags[i] & WALK) === 0 || b[k + 4] <= lo || b[k + 1] >= hi) continue;
+          if ((flags[i] & this.wm) === 0 || b[k + 4] <= lo || b[k + 1] >= hi) continue;
           const dx = x < b[k] ? b[k] - x : x > b[k + 3] ? x - b[k + 3] : 0;
           const dz = z < b[k + 2] ? b[k + 2] - z : z > b[k + 5] ? z - b[k + 5] : 0;
           if (dx * dx + dz * dz < r2) return false;
@@ -318,7 +341,7 @@ export class World {
         const c = cz * nx + cx;
         for (let n = start[c], e = start[c + 1]; n < e; n++) {
           const i = items[n], k = i * 6, t = b[k + 4];
-          if (t > hi || t < lo || t <= top || (flags[i] & WALK) === 0) continue;
+          if (t > hi || t < lo || t <= top || (flags[i] & this.wm) === 0) continue;
           const dx = x < b[k] ? b[k] - x : x > b[k + 3] ? x - b[k + 3] : 0;
           const dz = z < b[k + 2] ? b[k + 2] - z : z > b[k + 5] ? z - b[k + 5] : 0;
           if (dx * dx + dz * dz < r2) top = t;
@@ -351,7 +374,7 @@ export class World {
     let n = 0;
     for (let s = this.start[c], e = this.start[c + 1]; s < e && n < out.length; s++) {
       const i = this.items[s], k = i * 6;
-      if ((this.flags[i] & WALK) === 0) continue;
+      if ((this.flags[i] & this.wm) === 0) continue;
       if (x < b[k] || x > b[k + 3] || z < b[k + 2] || z > b[k + 5]) continue;
       const t = b[k + 4];
       let dup = false;
@@ -378,7 +401,7 @@ export class World {
         const c = cz * nx + cx;
         for (let n = start[c], e = start[c + 1]; n < e; n++) {
           const i = items[n], k = i * 6;
-          if ((flags[i] & BULLETS) === 0) continue;
+          if ((flags[i] & (BULLETS | BULLETS << DOOR)) === 0) continue;
           const dx = p.x - Math.max(b[k], Math.min(b[k + 3], p.x)), dy = p.y - Math.max(b[k + 1], Math.min(b[k + 4], p.y)), dz = p.z - Math.max(b[k + 2], Math.min(b[k + 5], p.z));
           const q = dx * dx + dy * dy + dz * dz;
           if (q >= r * r) continue;
@@ -415,7 +438,7 @@ export class World {
           const i = items[s];
           if (stamp[i] === q) continue;
           stamp[i] = q;
-          if ((flags[i] & WALK) === 0) continue;
+          if ((flags[i] & this.wm) === 0) continue;
           const k = i * 6;
           if (b[k] > x1 || b[k + 3] < x0 || b[k + 2] > z1 || b[k + 5] < z0 || b[k + 1] > y1 || b[k + 4] < y0) continue;
           cand[n++] = i;
@@ -689,11 +712,13 @@ export class LightField {
     const j = Math.max(0, Math.min(this.ny - 1, Math.floor((y - this.y0) / 1.25))), c = (k * this.ny + j) * this.nx + i;
     let v = this.cells[c];
     if (v === 255) {
+      const g = this.world.ghost; this.world.ghosts(true);                // doors come and go, the light of a place is remembered
       v = this.cells[c] = Math.min(250, Math.round(this._measure(x, y, z) * 200));
       if (this.sees) for (let q = 0; q < this.weak.length; q++) {
         const L = this.lamps[this.weak[q]], R = (L.radius || 6) + 1;
         if (Math.abs(L.x - x) < R && Math.abs(L.y - y) < R && Math.abs(L.z - z) < R && this._open(L, x, y, z)) this.sees[c] |= 1 << q;
       }
+      this.world.ghosts(g);
     }
     let sum = v / 200;
     if (this.sees && this.sees[c]) for (let q = 0, m = this.sees[c]; m; q++, m >>>= 1) if (m & 1) sum += this._reach(this.lamps[this.weak[q]], x, y, z) * this.level[q];

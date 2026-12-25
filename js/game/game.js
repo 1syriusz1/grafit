@@ -24,7 +24,8 @@ const COUNTDOWN = 3, ROUND_END = 4.5;
 const REGEN = { waves: { wait: 3.5, rate: 16, top: 100 }, ffa: { wait: 6, rate: 6, top: 60 } };
 // How far a sound makes a bot turn its head in the open, metres. A step is multiplied by its loudness: a sprint counts
 // at 21 m, a jog at 14, aimed steps at 4, a crouch at 3, the walk key at 2.
-const LOUD = { shot: 60, quiet: 14, step: 21, reload: 7, torch: 3 };
+const LOUD = { shot: 60, quiet: 14, step: 21, reload: 7, torch: 3, door: 13, slam: 9, rung: 8 };
+const DOOR_REACH = 2.9;                 // what the referee grants a guest, whose body is seen a moment late
 // The same step for a player's ears: loudness, metres on concrete. Headphones deserve finer grades than a bot does.
 const EAR = [0, 1.4, 0.074, 2.7, 0.106, 3.2, 0.14, 5, 0.2, 9, 0.4, 14.5, 0.66, 20.5, 1, 29];
 const earReach = (l) => { let i = 2; while (i < EAR.length - 2 && l > EAR[i]) i += 2; return lerp(EAR[i - 1], EAR[i + 1], clamp01((l - EAR[i - 2]) / (EAR[i] - EAR[i - 2]))); };
@@ -37,6 +38,7 @@ const hitW = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', th
 const hitA = { t: 0, part: 'torso' };
 const _o = new THREE.Vector3(), _d = new THREE.Vector3(), _v = new THREE.Vector3(), _q = new THREE.Quaternion(), _e = new THREE.Vector3();
 const eye = { x: 0, y: 0, z: 0 };
+const sweep = { min: [0, 0, 0], max: [0, 0, 0] };
 const _lp = new THREE.Vector3(), _ld = new THREE.Vector3();
 const shotRng = new Rng(1);
 const pose = new Float32Array(12);
@@ -78,7 +80,9 @@ export class Game {
     this.map = null; this.mapGroup = null; this.nav = null; this.mapId = '';
     this.running = false; this.auth = true; this.attract = false;
     this.phase = 'idle'; this.phaseT = 0; this.time = 0; this.lampOff = 0; this.lampT = 0; this.round = 0; this.scores = new Map();
-    this.env = { world: this.world, nav: null, fx: this.fx, actors: this.actors, mode: 'ffa', pois: [], time: 0, isEnemy: (a, b) => a.team !== b.team, dark: 0, light: null, flashes: new Float64Array(8 * 5).fill(-1e9) };
+    this.env = { world: this.world, nav: null, fx: this.fx, actors: this.actors, mode: 'ffa', pois: [], time: 0, isEnemy: (a, b) => a.team !== b.team, dark: 0, light: null, flashes: new Float64Array(8 * 5).fill(-1e9), doors: null, useDoor: (a, i, quiet, deg) => this._useDoor(a, i, quiet, deg) };
+    this.doors = null; this.doorT = 0; this.doorNear = 0; this.doorSaid = 0;
+    this._doorBlocked = (i, deg) => this._moveDoor(i, deg, false);
     this.dark = 0; this.flashI = 0; this.beamT = 0; this.spotT = 0;
     this.spots = [null, null, null]; this.spotK = new Float32Array(3); this.spotLit = [false, false, false, false];
     this.packer = new Packer(); this.sendT = 0; this.epoch = 0; this.shotSeed = 1;
@@ -105,8 +109,10 @@ export class Game {
     this.mapGroup = this.map.group;
     this.mapGroup.traverse((o) => { o.updateMatrixWorld(true); o.matrixAutoUpdate = false; });
     this.renderer.scene.add(this.mapGroup);
+    this.doors = this.env.doors = this.map.doors && this.map.doors.n ? this.map.doors : null;
     this.renderer.bakeShadows(this.map.bounds, this.map.sun.dir);
     this.renderer.setEnvironment(this.map, this.world);
+    if (this.doors) this.doors.onMove = (i, kind, quiet) => this._doorMoved(i, kind, quiet);
     this.nav = null; this.mapId = id; this.duelSets = null; this.lastSet = '';
     this.env.pois = this.map.pois;
     const entry = MAPS.find((m) => m.id === id);
@@ -243,7 +249,7 @@ export class Game {
       for (const a of list) { const s = this._farSpawn(sp.ffa, used, used); used.push(s); spawns.push(this._spawnRec(a, s)); }
     }
     this.judge = false; this.overtime = false;
-    const msg = { t: 'round', n: this.round, e: this.epoch, w: this.wave, s: spawns, sc: [...this.scores], tm: this.cfg.time ?? this.rules.time };
+    const msg = { t: 'round', n: this.round, e: this.epoch, w: this.wave, s: spawns, sc: [...this.scores], tm: this.cfg.time ?? this.rules.time, d: this.doors ? this.doors.startStates(this.round) : [] };
     this.net.broadcast(msg);
     this._applyRound(msg);
   }
@@ -307,6 +313,7 @@ export class Game {
     this.round = m.n; this.epoch = m.e; this.wave = m.w || 0; this.timer = m.tm;
     this.scores = new Map(m.sc);
     this.fx.clear(); this.projectiles.clear();
+    this.resetting = true; if (this.doors) this.doors.apply(m.d); this.resetting = false;
     for (const a of this.actors) { a.alive = false; a.sm.state.visible = false; a.sm.respawn(); }
     for (const s of m.s) this._spawnActor(s, m.e);
     this.phase = 'countdown'; this.phaseT = this.attract ? 0.1 : COUNTDOWN;
@@ -454,6 +461,7 @@ export class Game {
         if (a.respawnT <= 0 && this.auth) this._respawn(a);
       }
     }
+    if (this.doors) this.doors.update(dt, this.actors, this.auth, this._doorBlocked);
     this.projectiles.update(dt);
     if (this.judge) this._checkRound();
     this._camera(dt);
@@ -551,6 +559,7 @@ export class Game {
     s.crouch = a.crouch; s.lean = a.lean; s.grounded = b.grounded; s.ads = a.ads; s.sprint = a.sprint; s.brace = a.brace();
     s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.mods = w.mods; s.light = w.light;
     if (w.light !== a.lit || w !== a.litW) this._torchClick(a, w);
+    s.climb = !!a.climb;
     if (a.kind !== 'remote') { s.action = a.action(); s.actionT = a.actionT(); }
     if (a.alive) s.visible = a !== this.local;
   }
@@ -590,8 +599,11 @@ export class Game {
       const stride = sp / (1.35 + 0.28 * sp);
       if (a.stepMemo >= stride) { a.stepMemo -= stride; this._floorOf(b); this.onStep(a, stepLoudness(sp, a.crouch)); }
     }
-    if (!b.grounded) a.airV = Math.max(a.airV, -b.vy);
-    else { if (!was) { this._floorOf(b); this.onLand(a, Math.max(1.5, a.airV)); } a.airV = 0; }
+    // On a ladder a puppet neither falls nor lands; its rungs are counted from the height covered.
+    const held = a.climb; a.climb = m.climb;
+    if (m.climb) { a.airV = 0; a.rungD += Math.abs(b.vy) * dt; if (a.rungD > 0.29) { a.rungD -= 0.29; this.onRung(a, 'metal'); } }
+    else if (!b.grounded) a.airV = Math.max(a.airV, -b.vy);
+    else { if (!was && !held) { this._floorOf(b); this.onLand(a, Math.max(1.5, a.airV)); } a.airV = 0; }
     // Fire-rate allowance for claims coming from this player.
     a.shotBudget = Math.min(8, a.shotBudget + dt * a.weapon.def.rpm / 60 * 1.25);
   }
@@ -622,6 +634,72 @@ export class Game {
     if (own) { this.player.onStep(loud); this.viewmodel.footstep(loud); }
     if (this.auth) this._noise(b.x, b.y + 0.2, b.z, LOUD.step * loud * (FLOOR_LOUD[mat] || 1), a);
   }
+  /** A foot and a hand on the next rung. */
+  onRung(a, mat) {
+    const b = a.body, own = a === this.local, loud = a.sneak ? 0.1 : a.crouch > 0.5 ? 0.22 : 0.42;
+    if (own) { this.player.onStep(loud * 0.5); this.viewmodel.footstep(loud * 0.5); }
+    if (a.sneak) return;
+    STEP.reach = earReach(loud) * 1.2; STEP.id = a.id; STEP.gait = 2;
+    this.audio.footstep(mat, b.x, b.y, b.z, loud, own, STEP);
+    if (this.auth) this._noise(b.x, b.y + 0.6, b.z, LOUD.rung, a);
+  }
+
+  // ------------------------------------------------------------------ doors
+  /** The key: opens or shuts the door in reach and in view. True when there was one, and then the press is used up. */
+  useDoor(a) {
+    const D = this.doors, b = a.body;
+    if (!D || !a.alive || a.climb || a.mantle) return false;
+    const i = D.find(b.x, b.y, b.z, -Math.sin(a.yaw), -Math.cos(a.yaw), a.eyeY());
+    if (i < 0) return false;
+    if (!a.frozen && this.phase !== 'matchEnd') this._useDoor(a, i, !!a.cmd.walk);
+    return true;
+  }
+  /** deg: where to; left out, the door decides (Doors.answer). */
+  _useDoor(a, i, quiet, deg) {
+    const D = this.doors;
+    if (!D || i < 0 || i >= D.n || !a.alive) return;
+    if (deg === undefined) deg = D.answer(i, a.body.x, a.body.z);
+    if (a === this.local) { this.doorSaid = 0.5; this.audio.foley('cloth', 0.35); }
+    this.doorBy = a;
+    if (this.auth) this._moveDoor(i, deg, quiet);
+    // A guest sees his door move at once; the referee has the last word.
+    else { D.go(i, deg, quiet); this.net.send(0, { t: 'use', i, q: quiet ? 1 : 0 }); }
+  }
+  /** Referee: sends a door on its way, for everybody. */
+  _moveDoor(i, deg, quiet) {
+    deg = Math.round(deg);
+    this.doors.go(i, deg, quiet);
+    this.net.broadcast({ t: 'door', i, g: Math.round(this.doors.goal[i]), a: Math.round(this.doors.ang[i]), q: quiet ? 1 : 0 });
+  }
+  /** Sound, light, shadows and marks when a leaf starts or comes to rest. */
+  _doorMoved(i, kind, quiet) {
+    const D = this.doors, d = D.list[i], x = d.x + d.ux * d.w / 2, y = d.y + 1.05, z = d.z + d.uz * d.w / 2, R = this.renderer, shut = D.ang[i] === 0;
+    for (let k = 0; k < 3; k++) { sweep.min[k] = d.box.min[k] - (k === 1 ? 0 : d.w); sweep.max[k] = d.box.max[k] + (k === 1 ? 0 : d.w); }
+    R.setDoor?.(i, sweep, kind === 'start' || !shut);
+    if (this.resetting) return;
+    if (kind === 'start') this._wipe(i);
+    if (quiet || !this.running) return;
+    _v.set(x, y, z);
+    if (this.audio.door) this.audio.door(kind === 'start' ? (shut ? 'open' : 'swing') : shut ? 'shut' : 'stop', x, y, z, d.style);
+    else if (kind === 'start') { this.audio.foley(shut ? 'boltUp' : 'cloth', 0.55, _v); this.audio.foley('coverOpen', 0.5, _v); } else if (shut) { this.audio.land('wood', x, d.y, z, 1.4); this.audio.foley('boltDown', 0.6, _v); }
+    if (this.auth && (kind === 'start' || shut)) this._noise(x, y, z, kind === 'start' ? LOUD.door : LOUD.slam, this.doorBy && this.doorBy.alive ? this.doorBy : this.actors[0]);
+  }
+  /** Holes and paint sit on the wall they hit; those on a leaf that moves away must not stay in the air. */
+  _wipe(i) {
+    const D = this.doors, q = this.fx && this.fx.decals, p = q && q.pos;
+    if (!p || !q.touch) return;
+    const d = D.list[i], c = Math.cos(D.ang[i] * DEG), s = Math.sin(D.ang[i] * DEG); let n = 0;
+    for (let e = 0; e < d.leaves.length; e++) {
+      const l = d.leaves[e], dx = l.dx * c - d.uz * s, dz = l.dz * c + d.ux * s;
+      for (let k = 16 * 4; k + 3 < p.length; k += 4) {
+        if (p[k + 3] === 0) continue;
+        const x = p[k] - l.x, z = p[k + 2] - l.z, u = x * dx + z * dz, v = x * dz - z * dx;
+        if (u > -0.02 && u < l.w + 0.02 && Math.abs(v) < 0.06 && p[k + 1] > d.y - 0.02 && p[k + 1] < d.y + d.h) { p[k + 3] = 0; n++; }
+      }
+    }
+    if (n) q.touch(0, p.length >> 2);
+  }
+
   /** Torches change hands and state in one place for everybody: here the switch clicks. */
   _torchClick(a, w) {
     const same = w === a.litW;
@@ -1194,6 +1272,11 @@ export class Game {
       this.audio.heartbeat(low); this.audio.breathing(clamp01((0.75 - me.stamina) * 1.4));
     }
     this.ammoShow = Math.max(0, this.ammoShow - dt);
+    if (this.doorSaid > 0) this.doorSaid -= dt;
+    if (this.doors && (this.doorT -= dt) <= 0) {
+      this.doorT = 0.15;
+      this.doorNear = me && me.alive && !me.climb && this.doors.find(me.body.x, me.body.y, me.body.z, -Math.sin(me.yaw), -Math.cos(me.yaw), me.eyeY()) >= 0 ? 1 : 0;
+    }
   }
 
   fillFx(fx) {
@@ -1224,6 +1307,7 @@ export class Game {
     h.spectating = !me.alive && this.specT <= 0 && this.specId >= 0 ? this.byId.get(this.specId)?.name || '' : '';
     h.respawn = me.respawnT > 0 ? Math.ceil(me.respawnT) : 0;
     h.yaw = this.player.camYaw(); h.phase = this.phase;
+    h.door = this.doorSaid > 0 ? 2 : this.doorNear;
     h.stamina = me.stamina; h.rec = true; h.reloading = w.state === 'reload'; h.ping = me.stats.ping; h.flashAlpha = this.flash;
     if (waves && foes !== this.foesShown) { this.foesShown = foes; this.foesText = foes ? 'Zostało wrogów: ' + foes : ''; }
     h.objective = waves ? this.foesText : this.overtime ? 'Dogrywka' : '';
@@ -1304,6 +1388,12 @@ export class Game {
         a.throwable.count--; a.protect = 0; m.i = a.id;
         this.net.broadcast(m, link);
         this._remoteThrow(m);
+      } else if (m.t === 'use') {
+        const D = this.doors;
+        if (!D || !Number.isInteger(m.i) || m.i < 0 || m.i >= D.n) return true;
+        const d = D.list[m.i], b = a.body, far = Math.hypot(b.x - d.x - d.ux * d.w / 2, b.z - d.z - d.uz * d.w / 2) > DOOR_REACH + d.w / 2 || Math.abs(b.y - d.y) > 2;
+        if (a.alive && !a.frozen && !far && this.time - (a.doorAt || -9) > 0.12) { a.doorAt = this.time; this._useDoor(a, m.i, !!m.q); }
+        else this.net.send(link, { t: 'door', i: m.i, g: Math.round(D.goal[m.i]), a: Math.round(D.ang[m.i]), q: 1 });
       } else return false;
       return true;
     }
@@ -1317,6 +1407,7 @@ export class Game {
       case 'fire': { const a = this.byId.get(m.i); if (a && a !== this.local && WEAPONS[m.w]) this._remoteFire(a, m); break; }
       case 'throw': if (m.i !== this.local?.id) this._remoteThrow(m); break;
       case 'det': this._detonate(m.k, m.p[0], m.p[1], m.p[2], m.i, false); break;
+      case 'door': if (this.doors && Number.isInteger(m.i) && m.i >= 0 && m.i < this.doors.n && Number.isFinite(m.g)) this.doors.go(m.i, m.g, !!m.q); break;
       case 'dmg': this._applyDamage(m); break;
       case 'kill': this._applyKill(m); if (!this.rules.rounds && m.v === this.local?.id) this.local.respawnT = this.rules.respawn; break;
       case 'left': this.removePlayer(m.id); break;

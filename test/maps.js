@@ -37,7 +37,7 @@ const ms = (f) => { const t = performance.now(); f(); return +(performance.now()
 const M = window.M = {
   R, world, fx, errors, THREE, MAPS, gl: pictures, map: null, nav: null, times: {},
   /** Bare build without the renderer: collision, data and geometry only. */
-  build(id) { world.clear(); let m; const t = { build: ms(() => { m = buildMap(id, world, materials); }), world: ms(() => world.build()) }; return { m, t }; },
+  build(id) { world.clear(); let m; const t = { build: ms(() => { m = buildMap(id, world, materials); }), world: ms(() => world.build()) }; world.ghosts(true); return { m, t }; },
   load(id, light = true) {
     if (M.map) { R.scene.remove(M.map.group); M.map.group.traverse((o) => o.geometry && o.geometry.dispose()); }
     const { m, t } = M.build(id);
@@ -143,7 +143,7 @@ const M = window.M = {
           const l = Math.hypot(vx, vz) || 1, hit = {};
           if (world.raycast(b.x, b.y + 0.5, b.z, vx / l, 0, vz / l, 0.85, hit, 'walk')) {
             const x = b.x + (vx / l) * (hit.t + 0.34), z = b.z + (vz / l) * (hit.t + 0.34), top = world.floorBelow(x, b.y + 1.38, z, 1), up = top - b.y;
-            if (up > 0.42 && up < 1.3 && world.canStand(x, top + 0.02, z, RAD * 0.95, 1.15) && world.canStand(b.x, b.y + up + 0.05, b.z, RAD * 0.9, 1.15)) { b.x = x; b.y = top; b.z = z; b.vy = 0; b.height = 1.15; }
+            if (up > 0.42 && up < 1.3 && world.canStand(x, top + 0.02, z, RAD * 0.95, 1.15) && world.canStand(b.x, b.y + up + 0.05, b.z, RAD * 0.9, 1.15) && world.canStand((b.x + x) / 2, top + 0.04, (b.z + z) / 2, RAD * 0.8, 1.15)) { b.x = x; b.y = top; b.z = z; b.vy = 0; b.height = 1.15; }
           }
         }
         if (b.height < STAND && world.canStand(b.x, b.y + 0.02, b.z, RAD * 0.95, STAND)) b.height = STAND;
@@ -157,7 +157,7 @@ const M = window.M = {
     }
     if (escapes) fail.push(`${escapes} walks left the bounds`); if (stuck) warn.push(`${stuck} times confined for 50 s`);
     const st = nav.debugStats();
-    let tris = 0, meshes = 0; m.group.traverse((o) => { if (o.isMesh) { meshes++; tris += o.geometry.index.count / 3; } });
+    let tris = 0, meshes = 0; m.group.traverse((o) => { if (o.isMesh && o.name !== 'doors') { meshes++; tris += o.geometry.index.count / 3; } });
     if (meshes > 25) fail.push(`${meshes} meshes`); if (tris > 100000) fail.push(`${tris} triangles`); else if (tris > 90000) warn.push(`${tris} triangles (budget in view: 90000, see M.cost)`);
     m.group.traverse((o) => o.geometry && o.geometry.dispose());
     return { id, ok: !fail.length, fail, warn, worst, meshes, tris, boxes: world.count, times: t, nav: { nodes: st.nodes, comps: st.components, main: st.mainSize, crouch: st.crouchNodes, ms: +st.buildMs.toFixed(0) }, duelPaths: dist, y: [+low.toFixed(2), +high.toFixed(2)], spawns: all.length, pois: m.pois.length, errors: errors.slice(0, 3) };
@@ -270,7 +270,7 @@ M.reach = (spawns = M.map.spawns, bounds = M.map.bounds) => {
       if (up) { start(p, 1.15); link(i, run(dx * 1.5, dz * 1.5, 0, 19)); start(p, STAND); link(i, run(dx * 5.7, dz * 5.7, 3.45, 90)); start(p, STAND); link(i, run(dx * 2.4, dz * 2.4, 3.45, 90)); }
       if (world.raycast(p[0], p[1] + 0.5, p[2], dx, 0, dz, 0.85, hit, 'walk')) {
         const x = p[0] + dx * (hit.t + 0.34), z = p[2] + dz * (hit.t + 0.34), top = world.floorBelow(x, p[1] + 1.38, z, 1), rise = top - p[1];
-        if (rise > 0.42 && rise < 1.3 && world.canStand(x, top + 0.02, z, RAD * 0.95, 1.15) && world.canStand(p[0], p[1] + rise + 0.05, p[2], RAD * 0.9, 1.15)) link(i, add(x, top, z));
+        if (rise > 0.42 && rise < 1.3 && world.canStand(x, top + 0.02, z, RAD * 0.95, 1.15) && world.canStand(p[0], p[1] + rise + 0.05, p[2], RAD * 0.9, 1.15) && world.canStand((p[0] + x) / 2, top + 0.04, (p[2] + z) / 2, RAD * 0.8, 1.15)) link(i, add(x, top, z));
       }
     }
   }
@@ -516,3 +516,111 @@ M.pictures = (hash) => {
 };
 M.ready = true;
 if (location.hash.length > 1) { try { const r = M.pictures(location.hash.slice(1)); cx.fillStyle = '#c00'; cx.fillText(JSON.stringify([r.r.stats, r.s.calls, R.stats.tris, r.s.errors]).slice(0, 220), 6, 28); } catch (err) { document.title = 'error'; document.body.append(String(err.stack)); } }
+
+// ---------------------------------------------------------------------------------- what cannot be seen
+
+/** Every drawn triangle in a hash of 25 cm cells. near(x, y, z, r) -> distance to the closest one, or r. */
+function visibleMesh(group) {
+  const S = 0.25, H = new Map(), P = [], key = (i, j, k) => (i + 512) * 1048576 + (j + 512) * 1024 + (k + 512);
+  group.updateMatrixWorld(true);
+  group.traverse((o) => {
+    if (!o.isMesh || o.name === 'shafts' || o.name === 'doors' || o.userData.noShadow) return;
+    const p = o.geometry.attributes.position, x = o.geometry.index.array, v = new THREE.Vector3(), W = new Float32Array(p.count * 3);
+    for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).applyMatrix4(o.matrixWorld); W[i * 3] = v.x; W[i * 3 + 1] = v.y; W[i * 3 + 2] = v.z; }
+    for (let i = 0; i < x.length; i += 3) {
+      const t = P.length / 9, lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+      for (let e = 0; e < 3; e++) for (let k = 0; k < 3; k++) { const q = W[x[i + e] * 3 + k]; P.push(q); lo[k] = Math.min(lo[k], q); hi[k] = Math.max(hi[k], q); }
+      const n = [P[t * 9 + 4] - P[t * 9 + 1], 0, 0], a = P.slice(t * 9, t * 9 + 9), e1 = [a[3] - a[0], a[4] - a[1], a[5] - a[2]], e2 = [a[6] - a[0], a[7] - a[1], a[8] - a[2]];
+      const N = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]], l = Math.hypot(...N) || 1, d = (N[0] * a[0] + N[1] * a[1] + N[2] * a[2]) / l; n.length = 0;
+      for (let c0 = Math.floor(lo[0] / S); c0 <= Math.floor(hi[0] / S); c0++) for (let c1 = Math.floor(lo[1] / S); c1 <= Math.floor(hi[1] / S); c1++) for (let c2 = Math.floor(lo[2] / S); c2 <= Math.floor(hi[2] / S); c2++) {
+        if (Math.abs(((c0 + 0.5) * N[0] + (c1 + 0.5) * N[1] + (c2 + 0.5) * N[2]) * S / l - d) > S * 0.87) continue;      // the plane misses this cell
+        const k = key(c0, c1, c2), h = H.get(k); if (h) h.push(t); else H.set(k, [t]);
+      }
+    }
+  });
+  const T = new Float32Array(P);
+  const dist2 = (t, x, y, z) => {                 // Ericson, closest point on a triangle
+    const o = t * 9, ax = T[o], ay = T[o + 1], az = T[o + 2], ux = T[o + 3] - ax, uy = T[o + 4] - ay, uz = T[o + 5] - az, wx = T[o + 6] - ax, wy = T[o + 7] - ay, wz = T[o + 8] - az, px = x - ax, py = y - ay, pz = z - az;
+    const d1 = ux * px + uy * py + uz * pz, d2 = wx * px + wy * py + wz * pz, at = (s, q) => (px - ux * s - wx * q) ** 2 + (py - uy * s - wy * q) ** 2 + (pz - uz * s - wz * q) ** 2;
+    if (d1 <= 0 && d2 <= 0) return at(0, 0);
+    const uu = ux * ux + uy * uy + uz * uz, uw = ux * wx + uy * wy + uz * wz, ww = wx * wx + wy * wy + wz * wz, d3 = d1 - uu, d4 = d2 - uw; if (d3 >= 0 && d4 <= d3) return at(1, 0);
+    const vc = d1 * d4 - d3 * d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) return at(d1 / (d1 - d3), 0);
+    const d5 = d1 - uw, d6 = d2 - ww; if (d6 >= 0 && d5 <= d6) return at(0, 1);
+    const vb = d5 * d2 - d1 * d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) return at(0, d2 / (d2 - d6));
+    const va = d3 * d6 - d5 * d4; if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const q = (d4 - d3) / (d4 - d3 + d5 - d6); return at(1 - q, q); }
+    const n = va + vb + vc || 1; return at(vb / n, vc / n);
+  };
+  return (x, y, z, r) => {
+    let best = r * r;
+    for (let a = Math.floor((x - r) / S); a <= Math.floor((x + r) / S); a++) for (let b = Math.floor((y - r) / S); b <= Math.floor((y + r) / S); b++) for (let c = Math.floor((z - r) / S); c <= Math.floor((z + r) / S); c++) {
+      const h = H.get(key(a, b, c)); if (!h) continue; for (let i = 0; i < h.length; i++) { const d = dist2(h[i], x, y, z); if (d < best) best = d; }
+    }
+    return Math.sqrt(best);
+  };
+}
+
+/**
+ * Invisible walls. Three questions, asked wherever a body can really get to (M.reach):
+ *   walls    columns on the sides of 'walk' colliders where a body is stopped although nothing is drawn within tol of it,
+ *            anywhere between shin and head;   floors: places where one stands on air;   shots: the same for bullets
+ *   snags    a body that slides over the floor and stops at something lower than a step, or at nothing at all
+ * Grouped by the prop (or box) that owns the collider, worst first.
+ */
+M.unseen = (id, { tol = 0.06, limit = 30, light = false } = {}) => {
+  const t0 = performance.now(); if (id) M.map = M.build(id).m; const m = M.map;
+  M.reach(m.spawns, m.bounds); const near = visibleMesh(m.group), B = world.box, F = world.flags, ground = new Map(), pk = (x, z) => Math.floor(x / 0.42) * 4096 + Math.floor(z / 0.42);
+  for (const p of M.places) { const k = pk(p[0], p[2]), l = ground.get(k); if (l) l.push(p); else ground.set(k, [p]); }
+  const levels = (x, z) => { const r = []; for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (const p of ground.get(pk(x + i * 0.42, z + j * 0.42)) || []) if (Math.hypot(p[0] - x, p[2] - z) < 0.34) { const y = p[1]; if (!r.some((q) => Math.abs(q - y) < 0.1)) r.push(y); } return r; };
+  const owner = (i) => { const p = seen.props.find((q) => i >= q.first && i < q.last); return p ? `${p.name}@${at3((p.lo[0] + p.hi[0]) / 2, p.lo[1], (p.lo[2] + p.hi[2]) / 2)}` : `box ${at3(B[i * 6], B[i * 6 + 1], B[i * 6 + 2])}..${at3(B[i * 6 + 3], B[i * 6 + 4], B[i * 6 + 5])}`; };
+  const out = { walls: new Map(), shots: new Map(), floors: new Map(), snags: new Map() }, note = (k, who, d, x, y, z) => { const e = out[k].get(who); if (!e) out[k].set(who, { n: 1, d, at: at3(x, y, z) }); else { e.n++; if (d > e.d) { e.d = d; e.at = at3(x, y, z); } } };
+  let columns = 0, points = 0;
+  const inside = (x, y, z, me, bit) => { const g = world, c = Math.floor((z - g.gz0) * g.inv) * g.nx + Math.floor((x - g.gx0) * g.inv); for (let s = g.start[c]; s < g.start[c + 1]; s++) { const i = g.items[s], o = i * 6; if (i !== me && F[i] & bit && x > B[o] && x < B[o + 3] && y > B[o + 1] && y < B[o + 4] && z > B[o + 2] && z < B[o + 5]) return true; } return false; };
+  for (let i = 0; i < world.count; i++) {
+    const o = i * 6, body = (F[i] & 1) !== 0, shot = (F[i] & 2) !== 0; if (!body && !shot) continue;
+    for (let f = 0; f < 4; f++) {
+      const X = f < 2, s = f & 1 ? 1 : -1, at = X ? B[o + (s > 0 ? 3 : 0)] : B[o + (s > 0 ? 5 : 2)], a0 = X ? B[o + 2] : B[o], a1 = X ? B[o + 5] : B[o + 3], n = Math.max(1, Math.ceil((a1 - a0) / 0.12));
+      for (let q = 0; q < n; q++) {
+        const u = a0 + ((a1 - a0) * (q + 0.5)) / n, x = X ? at : u, z = X ? u : at, nx = X ? s : 0, nz = X ? 0 : s;
+        for (const y of levels(x + nx * 0.3, z + nz * 0.3)) {
+          const lo = Math.max(y + 0.42, B[o + 1]), hi = Math.min(y + 1.78, B[o + 4]); if (hi - lo < 0.02) continue;
+          if (body && world.canStand(x + nx * 0.285, y + 0.01, z + nz * 0.285, RAD - 0.005, 1.15) && !inside(x + nx * 0.004, (lo + hi) / 2, z + nz * 0.004, i, 1)) {
+            columns++; let d = 0.4; for (let h = Math.max(y + 0.12, B[o + 1]); h <= hi + 0.06 && d > tol; h += 0.09) d = Math.min(d, near(x, h, z, 0.4)); d = Math.min(d, near(x, hi, z, 0.4));
+            if (d > tol) note('walls', owner(i), d, x, (lo + hi) / 2, z);
+          }
+          if (shot && q % 2 === 0) for (let h = lo + 0.02; h < hi; h += 0.24) { if (inside(x + nx * 0.004, h, z + nz * 0.004, i, 2)) continue; points++; const d = near(x, h, z, 0.3); if (d > tol + 0.03) note('shots', owner(i), d, x, h, z); }
+        }
+      }
+    }
+  }
+  // Standing on air, and sliding along everything.
+  const b = { radius: RAD, step: 0.42, height: STAND }; let slides = 0;
+  for (const p of M.places) {
+    let d = 0.4; for (let a = 0; a < 25 && d > 0.07; a++) { const q = a > 16 ? 0.27 : a > 8 ? 0.2 : a ? 0.1 : 0; d = Math.min(d, near(p[0] + Math.cos(a * 0.785) * q, p[1], p[2] + Math.sin(a * 0.785) * q, 0.4)); }
+    if (d > 0.07) { const w = {}; world.raycast(p[0], p[1] + 0.1, p[2], 0, -1, 0, 0.3, w, 'walk'); note('floors', w.box >= 0 ? owner(w.box) : 'edge', d, ...p); }
+    if (!world.canStand(p[0], p[1] + 0.02, p[2], RAD * 0.95, STAND)) continue;
+    for (let a = 0; a < 8; a++) {
+      const vx = Math.cos(a * 0.785 + 0.05) * 3.7, vz = Math.sin(a * 0.785 + 0.05) * 3.7; b.x = p[0]; b.y = p[1]; b.z = p[2]; b.vy = 0; b.grounded = true; slides++;
+      for (let s = 0; s < 8; s++) { const x0 = b.x, z0 = b.z; b.vx = vx; b.vz = vz; b.vy = -0.2; world.moveBody(b, 1 / 60); if (Math.hypot(b.x - x0, b.z - z0) > 0.012) continue;
+        // Stopped dead. By what, and does one see it?
+        const x = b.x + (vx / 3.7) * 0.3, z = b.z + (vz / 3.7) * 0.3; let e = 0.4; for (let h = b.y + 0.05; h < b.y + 1.8 && e > 0.13; h += 0.1) for (const k of [-0.6, 0, 0.6]) e = Math.min(e, near(b.x + Math.cos(a * 0.785 + 0.05 + k) * 0.29, h, b.z + Math.sin(a * 0.785 + 0.05 + k) * 0.29, 0.4));
+        let free = true; for (let f = 1; f < 5 && free; f++) free = world.canStand(b.x + (vx / 3.7) * f * 0.08, b.y + 0.42, b.z + (vz / 3.7) * f * 0.08, RAD, STAND); if (world.supportAt(b.x, b.y, b.z, 0.14, 0.02, 0.42) < -1e8) break;             // hanging on by the edge of a shoe: no snag
+        if (e > 0.13 || free) note('snags', free ? 'step ' + at3(Math.round(b.x * 2) / 2, b.y, Math.round(b.z * 2) / 2) : 'nothing ' + at3(Math.round(b.x * 2) / 2, b.y, Math.round(b.z * 2) / 2), e, b.x, b.y, b.z); break; }
+    }
+  }
+  const r = { id: m.id, columns, points, slides, places: M.places.length, ms: Math.round(performance.now() - t0) };
+  for (const k in out) { const l = [...out[k]].sort((p, q) => q[1].n - p[1].n); r[k] = { n: l.reduce((s, e) => s + e[1].n, 0), owners: l.length, list: l.slice(0, limit).map(([w, e]) => `${w}: ${e.n}, ${f2(e.d)} m at ${e.at}`) }; }
+  return r;
+};
+
+/** Doors: how many, how far they swing, which openings stayed without, spawns that a leaf could hit; ladders: do they arrive somewhere? */
+M.moving = (id) => {
+  const { m } = M.build(id), D = m.doors, lad = [];
+  for (const l of m.ladders) {
+    const x = l.x + l.nx * 0.34, z = l.z + l.nz * 0.34, foot = world.standAt(x, l.y0 + 0.02, z, RAD, STAND, 0.3, 0.5); let way = 0; for (let y = l.y0 + 0.05; y < l.y1 - 0.9; y += 0.1) if (!world.canStand(x, y, z, RAD - 0.01, 1.15)) way = way || f2(y);
+    const top = [0.36, 0.5, 0.65, 0.8].map((e) => { const X = l.x - l.nx * e, Z = l.z - l.nz * e, y = world.floorBelow(X, l.y1 + 0.35, Z, 0.7); return Math.abs(y - l.y1) < 0.4 && world.canStand(X, y + 0.02, Z, RAD * 0.95, 1.15) ? e : 0; }).find((e) => e) || 0;
+    lad.push(`${at3(l.x, l.y0, l.z)} up to ${f2(l.y1)}: foot ${foot > -1e9 ? 'ok' : 'BLOCKED'}, ${way ? 'BLOCKED at ' + way : 'way free'}, ${top ? 'exit ' + top : 'NO EXIT'}`);
+  }
+  const hits = []; const S = m.spawns, all = [...S.a, ...S.b, ...S.ffa, ...S.duel.flat()];
+  D.list.forEach((d, i) => d.leaves.forEach((l) => all.forEach((s) => { if (Math.abs(s.y - d.y) < 1 && Math.hypot(s.x - l.x, s.z - l.z) < l.w + 0.35) hits.push(`${i}@${at3(d.x, d.y, d.z)} spawn ${at3(s.x, s.y, s.z)}`); })));
+  return { id, doors: D.n, leaves: D.list.reduce((s, d) => s + d.leaves.length, 0), double: D.list.filter((d) => d.leaves.length > 1).length, shut: D.goal.filter((g) => g === 0).length, oneWay: D.list.filter((d) => Math.min(...d.lim) < 60).length, skipped: D.skipped.map((q) => at3(q.x, q.y, q.z)), nearSpawn: [...new Set(hits)].length, ladders: lad, errors: errors.slice(0, 3) };
+};

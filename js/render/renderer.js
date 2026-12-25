@@ -1,13 +1,16 @@
-// GRAFIT renderer: one G-buffer pass at a dynamic resolution, a tracing pass that finds the outlines and the contact
-// shade at the same resolution, then one fullscreen pass that inks the lines, lays everything on paper and looks at
-// it through the chest camera. On 'high' the drawing is finer than the canvas (scale up to 1.4) when the GPU allows.
+// GRAFIT renderer: one G-buffer pass at a dynamic resolution (the map lays down its depth first, so nothing is shaded
+// twice), a tracing pass that finds the outlines and the contact shade at the same resolution, then one fullscreen pass
+// that inks thin steady contours, adds sky and light in the air, sets the palette and looks at it all through the chest
+// camera. The look: an ink drawing with believable light. Tone comes from the light, a fine print grain that lies on the
+// surfaces breaks up the half-shadows, black stays clean. On 'high' the drawing is finer than the canvas (scale up to
+// 1.4) when the GPU allows.
 //
 // Beyond the contract (docs/ARCHITECTURE.md):
 //   setEnvironment(map, world)   sun strength, ambient, lamps and a baked light volume from MapData. Call after
-//                                buildMap() and bakeShadows(); `world` (optional) lets walls block the lamps, tells the
-//                                pencil what each wall is made of and where torches end.
-//                                map.dark 0..1: unlit places sink into near-black graphite, only faint pale contours
-//                                remain close by, and the eye needs some seconds to get used to it.
+//                                buildMap() and bakeShadows(); `world` (optional) lets walls block the lamps, tells
+//                                it what each wall is made of and where torches end.
+//                                map.dark 0..1: unlit places sink into black, only what is close still shows its shape,
+//                                and the eye needs some seconds to get used to it.
 //   setSpot(i, on, pos, dir, range, cosOuter, intensity)   torches. Slot 0 is the local player's: real shadows, dust in
 //                                the beam, a glow round the spot it hits. Slots 1..3 are other people's: shadows a few
 //                                frames old, a glare when they look at you. pos and dir are only read, never kept.
@@ -26,7 +29,7 @@ import * as THREE from 'three';
 import { Rng, clamp, clamp01, damp } from '../core/math.js';
 import { lampLevel } from '../world/lamps.js';
 import {
-  sketch, sketchMaterial, sketchMaterials, hatchTexture, noiseTexture, paperTexture, voidVolume,
+  sketch, sketchMaterial, sketchMaterials, hatchTexture, noiseTexture, voidVolume,
   LIMB_GLSL, LAMP_GLSL, LAMP_UNIFORMS, GLOW, MAX_FLICKER, MAX_POINTS, MAX_SPOTS, POINT_SHADOWS, SURFACES, grainTexture, inkMaterial, inkQuads,
 } from './materials.js';
 
@@ -45,14 +48,14 @@ const SHADOW_SIZE = 2048;
 const DYN_SIZE = 1024;
 const DYN_SPAN = 26;             // metres covered by the moving shadow map
 
-// dpr: cap of the output pixel ratio; pixels: cap of the canvas size; hatch: stroke size; taps: static shadow taps.
+// dpr: cap of the output pixel ratio; pixels: cap of the canvas size; hatch: size of the print grain; taps: static shadow taps.
 // ss: the drawing may be rendered this much finer than the canvas, up to 'inner' pixels; ao: samples of contact shade.
 // torch: unit of the torch shadow atlas (6 x 4 units); flashes: how many may cast shadows; motes: specks of dust;
-// beam: steps of light in the air for the own torch, for the others.
+// beam: steps of light in the air for the own torch, for the others, for sun and moon through windows.
 const TIERS = [
-  { dpr: 1, hatch: 1.4, taps: 1, dyn: false, minPx: 1.35, aniso: 1, pixels: 0.9216e6, ss: 1, inner: 0.9216e6, ao: 0, torch: 256, flashes: 1, motes: 90, beam: [4, 3] },
-  { dpr: 1.25, hatch: 1.12, taps: 1, dyn: false, minPx: 1.5, aniso: 2, pixels: 2.6e6, ss: 1, inner: 2.6e6, ao: 4, torch: 384, flashes: 1, motes: 200, beam: [7, 4] },
-  { dpr: 1.5, hatch: 1.0, taps: 4, dyn: true, minPx: 1.5, aniso: 4, pixels: 4.2e6, ss: 1.4, inner: 6.4e6, ao: 8, torch: 512, flashes: 2, motes: 340, beam: [10, 6] },
+  { dpr: 1, hatch: 1.05, taps: 1, dyn: false, minPx: 1.35, aniso: 1, pixels: 0.9216e6, ss: 1, inner: 0.9216e6, ao: 0, torch: 256, flashes: 1, motes: 90, beam: [4, 3, 5] },
+  { dpr: 1.25, hatch: 0.92, taps: 1, dyn: false, minPx: 1.5, aniso: 2, pixels: 2.6e6, ss: 1, inner: 2.6e6, ao: 4, torch: 384, flashes: 1, motes: 200, beam: [7, 4, 9] },
+  { dpr: 1.5, hatch: 0.84, taps: 4, dyn: true, minPx: 1.5, aniso: 4, pixels: 4.2e6, ss: 1.4, inner: 6.4e6, ao: 8, torch: 512, flashes: 2, motes: 340, beam: [10, 6, 14] },
 ];
 // The six views of a flash: right and up of each tile, matching pointOpen() in materials.js.
 const FACES = [[0, 0, 1, 0, 1, 0], [0, 0, -1, 0, 1, 0], [1, 0, 0, 0, 0, 1], [-1, 0, 0, 0, 0, 1], [-1, 0, 0, 0, 1, 0], [1, 0, 0, 0, 1, 0]];
@@ -62,8 +65,7 @@ const TIER_NAMES = { low: 0, medium: 1, high: 2 };
 
 // ------------------------------------------------------------------------------------------- pencil pass
 
-// Finds the outlines once per internal pixel and leaves a soft field that the final pass can cut anywhere between
-// thin and bold, so lines stay smooth however the hand wobbles.
+// Finds the outlines once per internal pixel and leaves a soft field that the final pass cuts at the width it wants.
 //   r  line field: 1 on a contour, falling to 0 over about a texel; weaker for creases than for silhouettes
 //   g  contact shade: how much nearby geometry closes this spot in
 //   b  share of the neighbourhood that belongs to a figure      a  share that is open sky
@@ -111,6 +113,9 @@ void main() {
 #if Q == 0
   // The four texels round a corner of the grid; the final pass shifts its lookups by half a texel to match.
   vec4 a = surface(0, 0), b = surface(1, 0), c = surface(0, 1), d = surface(1, 1);
+  // Most of the picture is the inside of some surface: nothing to trace there.
+  vec4 odd = abs(b - a) + abs(c - a) + abs(d - a);
+  if (dot(odd, vec4(0.2, 0.2, 0.2, 1.0)) < 0.0015) { oOut = vec4(0.0, 0.0, isFigure(a), isVoid(a)); return; }
   vec2 g = 0.5 * vec2(parts(a, b) + parts(c, d), parts(a, c) + parts(b, d));
   float line = min(1.0, length(g));
   float da = depthAt(ip), db = depthAt(ip + ivec2(1, 1));
@@ -204,15 +209,16 @@ void main() {
 // ------------------------------------------------------------------------------------------ light in the air
 
 // A quarter of the resolution in each direction. r own torch, g other torches, b flashes: how much light dust and
-// damp send back along the line of sight. The final pass turns it into pencil marks.
+// damp send back along the line of sight. a sun or moon that falls in through windows.
 const BEAM_FRAG = /* glsl */`
 precision highp float;
 precision highp int;
+precision highp sampler3D;
 precision highp sampler2D;
 precision highp sampler2DShadow;
 in vec2 vUv;
 out vec4 oOut;
-uniform sampler2D tDepth;
+uniform highp sampler2D tDepth;
 uniform sampler2D uNoise;
 uniform vec2 uSub;
 uniform vec2 uInvZ;
@@ -222,6 +228,27 @@ uniform vec3 uRayZ;
 uniform vec3 uCamPos;
 uniform float uTime;
 ${LAMP_GLSL}
+uniform sampler2DShadow uShadowMap;
+uniform mat4 uShadowMat;
+uniform vec4 uShadowCfg;
+uniform vec3 uSunDir;
+uniform float uSunStrength;
+uniform sampler3D uVol;
+uniform vec3 uVolMin;
+uniform vec3 uVolInv;
+/** Sun or moon that falls in through windows and holes: the air indoors shows it, the open air does not. */
+float shaft(vec3 D, float tm, float j) {
+  float T = min(tm, 15.0), s = 0.0, at = T / float(SHAFT);
+  for (int k = 0; k < SHAFT; k++) {
+    vec3 p = uCamPos + D * (at * (float(k) + j));
+    vec3 m = (uShadowMat * vec4(p, 1.0)).xyz;
+    vec3 seat = (p - uVolMin) * uVolInv, rim = abs(seat - 0.5);
+    float open = textureLod(uVol, seat, 0.0).a, house = step(max(rim.x, max(rim.y, rim.z)), 0.485);      // beyond the map there is only open air
+    s += textureLod(uShadowMap, clamp(m, 0.0, 1.0), 0.0) * (1.0 - smoothstep(0.42, 0.80, open)) * house;
+  }
+  float face = max(dot(D, uSunDir), 0.0);
+  return s * at * uSunStrength * (0.050 + 0.11 * face * face * face);
+}
 float torch(int i, int steps, vec3 D, float tm, float j) {
   vec3 O = uSpotPos[i].xyz - uCamPos;
   float b = dot(O, D), h = sqrt(max(dot(O, O) - b * b, 0.05));
@@ -252,7 +279,8 @@ void main() {
     float b = dot(O, D), h = sqrt(max(dot(O, O) - b * b, 0.02));
     if (h < uPointPos[i].w) o.b += uPointCol[i].r * (atan((tm - b) / h) + atan(b / h)) / h * 0.016 * (1.0 - h / uPointPos[i].w);
   }
-  oOut = vec4(min(o, 1.0), 1.0);
+  float a = uSunStrength > 0.0 && uShadowCfg.x > 0.5 ? shaft(D, tm, j) : 0.0;
+  oOut = min(vec4(o, a), 1.0);
 }
 `;
 
@@ -353,28 +381,30 @@ uniform sampler2D tDepth;
 uniform sampler2D tEdge;
 uniform sampler2D tAfter;
 uniform sampler2D tBeam;
-uniform sampler2D uPaper;
 uniform sampler2D uNoise;
 uniform sampler2D uHatch;
 uniform vec2 uSub;        // used share of the targets
 uniform vec2 uTexel;      // one texel of the targets
 uniform vec2 uOut;        // canvas size in pixels
-uniform vec4 uScale;      // canvas height / 1080, internal px per canvas px, paper px scale, aspect
+uniform vec4 uScale;      // canvas height / 1080, internal px per canvas px, dot scale on the canvas, aspect
 uniform vec4 uLens;       // k1, k2, 1 / (1 + k1 + k2), fringe
 uniform vec2 uInvZ;       // 1 / z = x - y * depth
-uniform vec2 uScroll;     // how far the drawing has moved under the lens, in noise units
 uniform vec3 uRayX;       // camera axes scaled by the half extents of the view
 uniform vec3 uRayY;
 uniform vec3 uRayZ;
+uniform vec3 uVoid;       // what the colour target holds where nothing was drawn
+uniform vec3 uSunDir;
 uniform float uBeat;      // time * 8
 uniform vec4 uFx1;        // exposure, flash, hurt, dead
 uniform vec4 uFx2;        // suppress, aim, scope, grain
-uniform vec4 uGrain;      // offset xy, block artefacts, wobble
-uniform vec2 uTone;       // pencil density and paper brightness that follow from the exposure
+uniform vec4 uGrain;      // offset xy, block artefacts, -
+uniform vec2 uTone;       // density and brightness that follow from the exposure
 uniform vec2 uBlind;      // the torch that dazzles, on the picture before the lens
 uniform vec4 uNight;      // MapData.dark, how used to the dark the eye is, glare over everything, 1 = light in the air
 
-const vec3 LEAD = vec3(0.115, 0.115, 0.145);
+const vec3 INK = vec3(0.020, 0.017, 0.016);        // the contour
+const vec3 IVORY = vec3(1.0, 0.962, 0.885);        // the brightest light there is
+const vec3 LUM = vec3(0.30, 0.55, 0.15);
 
 vec2 inside(vec2 p) { return clamp(p, uTexel * 0.5, uSub - uTexel * 0.5); }
 
@@ -411,6 +441,9 @@ float pencil(vec2 p, float e, float wide) {
   return clamp((e - lo) / min(slope * max(uScale.y, 0.55), lo * 1.9) + 0.5, 0.0, 1.0);
 }
 
+/** The grain of the print for what has no surface of its own: sky, pain, the tube of a scope. */
+float dots(vec2 at, float cover) { float s = textureLod(uHatch, at, 0.0).r; return smoothstep(1.0 - cover - 0.16, 1.0 - cover + 0.16, s); }
+
 void main() {
   float px = uScale.x;
   vec2 q = vUv * 2.0 - 1.0;
@@ -418,245 +451,177 @@ void main() {
   float r2 = dot(aq, aq) / (uScale.w * uScale.w + 1.0);
   vec2 src = 0.5 + 0.5 * q * (1.0 + r2 * (uLens.x + uLens.y * r2)) * uLens.z;
 
-  // ---- the hand: a slow wobble that rides on the world, and a redraw 8 times per second that is not in step
-  // across the page. The weapon keeps its own steady wobble, and nothing trembles around the sights.
-  float d0 = textureLod(tDepth, inside(src * uSub), 0.0).r;
-  float near = step(d0, SPLIT);
-  vec2 pagePx = src * uOut / px;
-  vec2 pageUv = pagePx / 760.0 + uScroll * (1.0 - near);
-  vec4 nz = textureLod(uNoise, pageUv, 0.0);
-  float beat = floor(uBeat + nz.z * 1.6) * 2.399;
-  vec2 bn = nz.yx - 0.5;
-  float calm = 1.0 - uFx2.y * (1.0 - smoothstep(0.02, 0.22, r2)) * (0.45 + 0.55 * near);
-  calm *= 1.0 - uFx2.z;
-  vec2 warp = (nz.xy - 0.5) * mix(5.2, 2.2, near);
-  vec2 redraw = mat2(cos(beat), sin(beat), -sin(beat), cos(beat)) * bn * 2.4 * uGrain.w;
+  // The hand is steady: lines and tones lie exactly where the things are.
   vec2 unit = px * uSub / uOut;           // one 1080p pixel in target uv
-  vec2 uvFill = src * uSub + warp * calm * unit;                 // fills and hatching never redraw
-  vec2 uv = uvFill + redraw * calm * unit;
-
-  // ---- fills: slightly out of register
-  vec2 fillUv = inside(uvFill + ((nz.zx - 0.5) * 3.2 + vec2(0.6, -0.5)) * unit * (1.0 - 0.6 * near));
-  vec4 col = textureLod(tColor, fillUv, 0.0);
-#if Q > 0
-  d0 = textureLod(tDepth, fillUv, 0.0).r;
-#endif
+  vec2 uv = inside(src * uSub);
+  vec4 col = textureLod(tColor, uv, 0.0);
+  float d0 = textureLod(tDepth, uv, 0.0).r;
   float isView = step(d0, SPLIT);
   float dist = isView > 0.5 ? 0.5 : 1.0 / max(uInvZ.x - uInvZ.y * d0, 1e-4);
 
-  // ---- outlines
-  float press = smoothstep(0.22, 0.78, nz.z);                    // how hard the pencil is pushed here
+  // ---- outlines: thin, dark, of even weight; silhouettes and figures a little heavier than folds
   vec4 E = field(uv);
-  float figure = smoothstep(0.30, 0.70, E.b);
-  float sky = smoothstep(0.30, 0.70, E.a);
-  float away = smoothstep(3.0, 45.0, dist) * (1.0 - figure);
-  // Four looks around: open paper beside a contour, the light rim of a figure, and how crowded the drawing is.
-  vec2 g = unit * mix(3.4, 4.8, press);
+  float figure = smoothstep(0.30, 0.70, E.b), sky = smoothstep(0.30, 0.70, E.a);
+  float away = smoothstep(4.0, 40.0, dist) * (1.0 - 0.75 * figure);
 #if Q == 0
-  vec4 ring = 4.0 * field(uv + vec2(0.6, -0.8) * g);          // one look has to do: figures get their light rim on one side
+  float crowd = 0.0;
 #else
+  // Four looks around: how closed in this spot is, and how crowded the drawing.
+  vec2 g = unit * 3.0;
   vec4 ring = field(uv + vec2(1.0, 0.25) * g) + field(uv + vec2(-0.25, 1.0) * g) + field(uv + vec2(-1.0, -0.25) * g) + field(uv + vec2(0.25, -1.0) * g);
+  float crowd = smoothstep(1.4, 3.2, ring.r) * smoothstep(3.0, 12.0, dist) * (1.0 - figure);
 #endif
-  float crowd = smoothstep(1.5, 3.4, ring.r) * smoothstep(2.0, 12.0, dist) * (1.0 - figure);
-  float shade = max(0.0, 0.34 * E.g + 0.165 * ring.g);
+  float wide = mix(1.75, 1.15, away) * (1.0 - 0.35 * crowd) * (1.0 + 0.06 * figure);
+  #if Q == 0
+  float seen = E.r;
+#else
+  float seen = E.r + ring.r;
+#endif
+  float ink = (seen > 0.01 ? pencil(uv, E.r, wide) : 0.0) * (1.0 - 0.28 * away) * (1.0 - 0.25 * crowd);
 
-  // Width in 1080p pixels: heavy and light passages, thinner far away and where lines huddle together.
-  float wide = mix(1.35, 2.75, press) * (1.0 - 0.34 * away) * (1.0 - 0.38 * crowd) * mix(1.0, 0.86, isView);
-  float ink = E.r + ring.r > 0.02 ? pencil(uv, E.r, wide) : 0.0;
-  // Light passages are paler as well as thinner; the tip never quite leaves the paper.
-  float hard = mix(0.74, 1.0, press) * (1.0 - 0.38 * away) * (1.0 - 0.25 * crowd);
-  ink *= max(hard, figure * 0.95);
-  vec3 inkRgb = vec3(ink);
-  float halo = min(1.0, ring.b * 0.42) * (1.0 - figure);
-#if Q > 0
-  // A second, lighter pass of the hand that wanders off the first one: outlines cross and part again.
-  vec2 uv2 = src * uSub + (vec2(0.5 - nz.y, nz.x - 0.5) * mix(9.5, 3.0, near) + vec2(0.7, 0.5)) * calm * unit;
-  float again = smoothstep(0.35, 0.80, field(uv2).r) * mix(0.62, 0.20, press) * (1.0 - 0.75 * away) * (1.0 - crowd) * (1.0 - figure) * (1.0 - halo) * calm;
-  inkRgb = max(inkRgb, vec3(again));
-#endif
 #if Q == 2
-  // Lens fringes: red and blue see the drawing at a slightly different size.
+  // Lens fringes, a trace of them towards the corners.
   float fringe = uLens.w * r2;
-  if (fringe > 0.03) {
-    vec2 fo = q * fringe * 0.0011 * uSub;
-    col.r = mix(col.r, textureLod(tColor, inside(fillUv - fo), 0.0).r, 0.8);
-    col.b = mix(col.b, textureLod(tColor, inside(fillUv + fo), 0.0).b, 0.8);
-    float red = smoothstep(0.25, 0.65, field(uv - fo * 1.6).r), blue = smoothstep(0.25, 0.65, field(uv + fo * 1.6).r), mid = smoothstep(0.25, 0.65, E.r);
-    inkRgb.r = clamp(inkRgb.r + (red - mid) * 0.35, 0.0, 1.0);
-    inkRgb.b = clamp(inkRgb.b + (blue - mid) * 0.35, 0.0, 1.0);
+  if (fringe > 0.12) {
+    vec2 fo = q * fringe * 0.0007 * uSub;
+    col.r = mix(col.r, textureLod(tColor, inside(uv - fo), 0.0).r, 0.7);
+    col.b = mix(col.b, textureLod(tColor, inside(uv + fo), 0.0).b, 0.7);
   }
 #endif
-  // Colour stops a little short of the lines.
-  float bare = clamp(max(ring.r * 0.10 * (1.0 - crowd), halo * 0.62), 0.0, 0.7) * (1.0 - figure) * (1.0 - 0.6 * isView);
-  col.rgb = mix(col.rgb, vec3(1.0), bare * mix(1.0, col.a, uNight.x));
-  // The world has gone grey; paint has not. Pigment that is still strong here is pressed on harder.
-  float hi = max(col.r, max(col.g, col.b)), rich = smoothstep(0.26, 0.46, hi - min(col.r, min(col.g, col.b)));
-  col.rgb = max(mix(vec3(dot(col.rgb, vec3(0.3, 0.55, 0.15))), col.rgb, 1.0 + 0.32 * rich), 0.0);
 
   // Suppression: the rim of the picture smears outwards, the centre stays usable.
   if (uFx2.x > 0.01) {
     float s = uFx2.x * smoothstep(0.08, 0.75, r2);
     vec2 so = q * uSub * 0.020 * s;
-    vec3 sm = textureLod(tColor, inside(fillUv - so), 0.0).rgb + textureLod(tColor, inside(fillUv + so), 0.0).rgb
-            + textureLod(tColor, inside(fillUv - so * 2.2), 0.0).rgb + textureLod(tColor, inside(fillUv + so * 2.2), 0.0).rgb;
+    vec3 sm = textureLod(tColor, inside(uv - so), 0.0).rgb + textureLod(tColor, inside(uv + so), 0.0).rgb
+            + textureLod(tColor, inside(uv - so * 2.2), 0.0).rgb + textureLod(tColor, inside(uv + so * 2.2), 0.0).rgb;
     col.rgb = mix(col.rgb, sm * 0.25, min(1.0, s * 1.6)) * (1.0 - 0.22 * s);
-    inkRgb *= 1.0 - 0.65 * s;
+    ink *= 1.0 - 0.65 * s;
   }
+  vec3 o = col.rgb;
 
-  // ---- paper: fixed to the screen, its tooth breaks up both fills and lines
-  vec2 pp = gl_FragCoord.xy * uScale.z / 512.0;
-  vec2 paper = textureLod(uPaper, pp, 0.0).rg;
-  float tooth = paper.r - 0.5;
-
-  // ---- sky: bare paper, a few loose strokes for the clouds. Smoke in front of it hides the strokes (col.a).
-  vec3 T = col.rgb;
+  // ---- sky: heavy cloud in soft greys, a pale break here and there; at night the moon behind it
   if (sky > 0.0) {
     vec3 ray = normalize(uRayZ + uRayX * (src.x * 2.0 - 1.0) + uRayY * (src.y * 2.0 - 1.0));
-    float up = max(ray.y, 0.0);
-    vec2 sp = ray.xz / (up + 0.32);
-    // Low November cloud, two banks deep: every bank has a torn, drawn rim, a pale crown and a belly of heavy graphite.
-    vec4 n1 = textureLod(uNoise, sp * vec2(0.058, 0.090) + 0.2, 0.0), n2 = textureLod(uNoise, sp * vec2(0.19, 0.27) + 0.6, 0.0);
-    float cl1 = n1.x * 0.66 + n2.y * 0.34, cl2 = n1.y * 0.62 + n2.x * 0.38;
-    float w = length(uRayY) * 0.0021 / (up + 0.32);
-    float o1 = abs(cl1 - 0.50), o2 = abs(cl2 - 0.56);
-    float rim = (1.0 - smoothstep(w * (0.35 + 0.8 * press), w * (1.1 + 0.9 * press), o1)) * (0.40 + 0.60 * press) + 0.32 * (1.0 - smoothstep(0.0, 0.018, o1));
-    rim += (0.55 * (1.0 - smoothstep(w * 0.5, w * 1.6, o2)) + 0.20 * (1.0 - smoothstep(0.0, 0.016, o2))) * step(cl1, 0.50);
-    float b1 = smoothstep(0.50, 0.74, cl1), b2 = smoothstep(0.56, 0.76, cl2) * step(cl1, 0.50);
-    vec4 hs = textureLod(uHatch, sp * 1.15, 0.0), hb = textureLod(uHatch, sp * 0.52 + 0.4, 0.0);
-    float fade = 0.62 + 0.38 * smoothstep(0.0, 0.30, ray.y);
-    float grey = 0.18 + 0.26 * n2.z * hs.a + b1 * (0.26 + 0.38 * hs.r + 0.34 * hb.g * smoothstep(0.2, 0.7, b1)) + b2 * (0.18 + 0.32 * hs.g) + 0.60 * rim * (0.5 + 0.5 * hs.g);
-    vec3 cloud = mix(vec3(1.0), vec3(0.34, 0.37, 0.43), min(1.0, grey * fade));
-    // At night only the torn edges are left.
-    cloud *= mix(1.0, 0.075 + 0.05 * b1, uNight.x);
-    T *= mix(vec3(1.0), cloud, sky * mix(col.a, 1.0, uNight.x));
+    vec2 sp = ray.xz / (max(ray.y, 0.0) + 0.32);
+    vec4 n1 = textureLod(uNoise, sp * vec2(0.046, 0.072) + 0.2, 0.0), n2 = textureLod(uNoise, sp * vec2(0.15, 0.22) + 0.6, 0.0);
+    float heap = n1.x * 0.62 + n2.y * 0.38, thin_ = smoothstep(0.62, 0.34, heap), low = smoothstep(0.02, 0.45, ray.y);
+    float belly = smoothstep(0.44, 0.60, heap) * (0.55 + 0.45 * n2.z);
+    vec3 day = mix(vec3(0.86, 0.85, 0.81), vec3(0.64, 0.65, 0.655), low);
+    day = day * (1.0 - 0.40 * belly) + vec3(0.22, 0.205, 0.17) * thin_;
+    float sun = max(dot(ray, uSunDir), 0.0), sun4 = sun * sun; sun4 *= sun4;
+    day += vec3(0.16, 0.145, 0.11) * sun4 * sun4;
+    float moon = smoothstep(0.99925, 0.99945, sun), halo = 0.0009 / (1.0012 - sun);
+    vec3 night = vec3(0.036, 0.040, 0.047) * (0.45 + 1.4 * thin_ + 0.5 * belly) + vec3(1.0, 0.95, 0.84) * (moon * 0.85 + halo * 0.16 * (0.5 + thin_)) * (1.0 - 0.7 * belly);
+    vec3 S = mix(day, night, uNight.x);
+    float ls = dot(S, LUM);
+    S *= mix(1.0, 0.80 + 0.40 * dots(sp * 1.6, 0.5), 0.5 * smoothstep(0.03, 0.12, ls) * (1.0 - smoothstep(0.35, 0.75, ls)));
+    // The empty picture is a plain grey (uVoid); smoke in front of the sky has already covered its share of it (col.a).
+    o = max(o + (S - uVoid) * sky * col.a, 0.0);
   }
-  // Air between the eye and far walls: drawn with less pressure, so figures stand out in front of them.
-  T = mix(T, vec3(0.86, 0.88, 0.91), smoothstep(9.0, 65.0, dist) * 0.50 * (1.0 - figure) * (1.0 - sky) * col.a * (1.0 - uNight.x));
+  // Air between the eye and far walls: a pale grey, so that figures stand out in front of them.
+  o = mix(o, vec3(0.60, 0.60, 0.585), smoothstep(10.0, 70.0, dist) * 0.46 * (1.0 - figure) * (1.0 - sky) * col.a * (1.0 - uNight.x));
 
 #if Q > 0
-  // Contact shade: the strokes that are there get heavier, and a soft pencil scribbles over them.
-  shade *= (1.0 - figure) * (1.0 - sky) * (1.0 - isView) * col.a;
-  if (shade > 0.01) {
-    vec4 sh = textureLod(uHatch, pageUv * 1.48, 0.0);
-    T = pow(max(T, vec3(0.01)), vec3(1.0 + 1.1 * shade));
-    // Corners are where the pencil goes back to: first a smudge, then strokes, then strokes across them, then the soft lead.
-    float rub = shade * (0.50 + 0.40 * tooth) + 0.74 * sh.g * smoothstep(0.08, 0.40, shade) * shade + 0.66 * sh.r * smoothstep(0.30, 0.7, shade) * shade + 0.60 * sh.b * smoothstep(0.55, 0.95, shade);
-    T *= mix(vec3(1.0), vec3(0.25, 0.25, 0.30), clamp(rub, 0.0, 0.90));
-  }
+  // Contact shade: corners and undersides sink softly.
+  float shade = max(0.0, 0.24 * E.g + 0.19 * ring.g) * (1.0 - figure) * (1.0 - sky) * (1.0 - isView) * col.a;
+  o *= mix(vec3(1.0), vec3(0.20, 0.185, 0.18), min(0.85, shade * 1.05));
 #endif
 
-  float density = uTone.x;
-  // Where the graphite lies thick it has filled the tooth of the paper.
-  float open = mix(1.0, smoothstep(0.0, 0.30, dot(T, vec3(0.3, 0.55, 0.15))), uNight.x);
-  T = pow(max(T, vec3(0.004)), vec3(density * (1.0 + 0.95 * tooth * open)));
-  vec3 bite = clamp(inkRgb * col.a * (1.0 - 0.9 * tooth * (1.35 - inkRgb)) * min(1.0, 0.45 + 0.55 * density), 0.0, 1.0);
-  T *= mix(vec3(1.0), LEAD, bite);
-  vec3 page = vec3(0.948, 0.940, 0.912) * (1.0 + 0.085 * (paper.g - 0.5) + 0.03 * tooth);
-#if Q == 2
-  // Light falls on the sheet from the top left: the tooth has a lit and a shaded side.
-  page *= 1.0 + 0.055 * (paper.r - textureLod(uPaper, pp + vec2(1.0, -1.0) / 512.0, 0.0).r);
-#endif
-  vec3 o = page * T * uTone.y;
-  o = min(o, 1.0 - 0.06 * exp(-max(o - 0.94, 0.0) * 12.0) * step(0.94, o));
+  // ---- the palette: greys and browns, ivory light; what is strongly coloured keeps its fire
+  float lum = dot(o, LUM), hi = max(o.r, max(o.g, o.b)), sat = (hi - min(o.r, min(o.g, o.b))) / max(hi, 0.04);
+  float rich = smoothstep(0.30, 0.58, sat);
+  o = mix(vec3(lum), o, mix(0.62, 1.10, rich));
+  o *= mix(vec3(1.02, 0.985, 0.95), IVORY, smoothstep(0.1, 0.7, lum) * (1.0 - 0.6 * rich));
+  o = max(o, 0.0);
+  // Exposure, then a gentle S: blacks close, lights open.
+  o = pow(o, vec3(uTone.x)) * uTone.y;
+  o = min(o, 1.3);
+  o = mix(o, o * o * (3.0 - 2.0 * min(o, 1.0)), 0.30);
 
-  if (uNight.x > 0.001) {
-    // Black on black cannot be drawn: in the dark the lines near you are what the eraser left, and soon not even that.
-    float reach = mix(1.1, 2.6, uNight.y);
-    float black = 1.0 - smoothstep(0.05, 0.20, dot(o, vec3(0.3, 0.55, 0.15)));
-    float faint = max(ink, 0.35 * E.r) * (0.45 + 0.55 * press) * exp(-max(dist - 0.5, 0.0) / reach) * (1.0 - sky) * mix(1.0, 0.55, figure);
-    o += vec3(0.125, 0.135, 0.155) * uNight.x * black * faint * (1.0 + 0.9 * tooth) * mix(0.45, 1.0, uNight.y);
-    // Graphite laid on this thick has a dull shine of its own, stroke by stroke.
-  #if Q == 0
-    o += vec3(0.012, 0.013, 0.017) * uNight.x * black * (0.25 + 0.9 * paper.r);
-  #else
-    vec4 gs = textureLod(uHatch, pageUv * 1.31 + 0.11, 0.0);
-    o += vec3(0.012, 0.013, 0.017) * uNight.x * black * (0.35 + 1.1 * gs.r * paper.r + 0.5 * gs.b);
-  #endif
-  }
+  // Black on black cannot be seen: there, and only close by, the contour is what little light an edge catches.
+  float under = dot(o, LUM), dark = 1.0 - smoothstep(0.018, 0.050, under);
+  float reach = exp(-max(dist - 0.6, 0.0) / mix(2.2, 5.0, uNight.y)) * (1.0 - sky);
+  o = mix(o, INK, ink * col.a * (1.0 - dark) * (1.0 - 0.35 * sky * uNight.x));
+  o += vec3(0.082, 0.077, 0.070) * ink * dark * reach * mix(0.5, 1.0, uNight.y) * col.a;
+
   if (uNight.w > 0.5) {
   #if Q == 0
-    vec3 air = textureLod(tBeam, src, 0.0).rgb * (0.95 + 0.9 * tooth);
+    vec4 air = textureLod(tBeam, src, 0.0);
   #else
-    vec2 bt = 0.75 / vec2(textureSize(tBeam, 0));
-    vec3 air = 0.25 * (textureLod(tBeam, src + bt, 0.0).rgb + textureLod(tBeam, src - bt, 0.0).rgb + textureLod(tBeam, src + vec2(bt.x, -bt.y), 0.0).rgb + textureLod(tBeam, src + vec2(-bt.x, bt.y), 0.0).rgb);
-    vec4 as = textureLod(uHatch, pageUv * 1.9 + 0.23, 0.0);
-    air *= (0.70 + 0.55 * as.a) * (1.0 + 0.9 * tooth);
+    vec2 bt = 0.9 / vec2(textureSize(tBeam, 0));
+    vec4 air = 0.25 * (textureLod(tBeam, src + bt, 0.0) + textureLod(tBeam, src - bt, 0.0) + textureLod(tBeam, src + vec2(bt.x, -bt.y), 0.0) + textureLod(tBeam, src + vec2(-bt.x, bt.y), 0.0));
   #endif
-    vec3 beam = (air.r + air.g) * vec3(0.90, 0.90, 0.86) + air.b * vec3(1.0, 0.70, 0.36);
-    o = 1.0 - (1.0 - min(o, 1.0)) * (1.0 - min(beam * mix(0.35, 1.0, uNight.x), 0.8));
+    vec3 beam = ((air.r + air.g) * vec3(0.92, 0.90, 0.83) + air.b * vec3(1.0, 0.70, 0.36)) * mix(0.35, 1.0, uNight.x) + air.a * vec3(0.98, 0.93, 0.80);
+    o = 1.0 - (1.0 - min(o, 1.0)) * (1.0 - min(beam * (1.0 - 0.75 * isView), 0.8));
   }
   // Dazzled: a torch in the face lays a veil over the picture, heaviest round the lamp itself.
   if (uNight.z > 0.004) {
     float near_ = exp(-length((src - uBlind) * vec2(uScale.w, 1.0)) * 4.2);
-    vec4 vs = textureLod(uHatch, (gl_FragCoord.xy / px - uBlind) / 420.0, 0.0);
-    o = 1.0 - (1.0 - min(o, 1.0)) * (1.0 - uNight.z * (0.07 + 0.93 * near_) * (0.72 + 0.45 * vs.a) * (1.0 + 0.7 * tooth));
+    o = 1.0 - (1.0 - min(o, 1.0)) * (1.0 - uNight.z * (0.06 + 0.94 * near_) * IVORY);
   }
 
   // ---- lens and body
-  float vig = smoothstep(0.25, 1.15, r2);
-  o *= 1.0 - vec3(0.27, 0.28, 0.27) * vig;
+  o *= 1.0 - 0.30 * smoothstep(0.22, 1.15, r2);
+  vec2 page = gl_FragCoord.xy * uScale.z / 512.0;
 
   if (uFx1.z > 0.003) {
-    // Pain: red pencil scribbled in from the rim, stroke over stroke.
-    float seed = floor(uBeat * 0.75) * 0.37;
-    vec2 hp = pagePx / 620.0;
-    vec4 hn = textureLod(uNoise, hp * 0.35 + seed * 0.06, 0.0);
-    float reach = sqrt(r2) + 0.34 * (hn.x - 0.5) + 0.16 * (hn.y - 0.5);
-    float m = smoothstep(1.08 - 0.72 * uFx1.z, 1.36 - 0.62 * uFx1.z, reach);
-    vec4 hs = textureLod(uHatch, hp * mat2(0.94, 0.34, -0.34, 0.94) + seed, 0.0);
-    float s = max(hs.r, max(hs.g * smoothstep(0.2, 0.6, m), hs.a * 0.85 * smoothstep(0.45, 1.0, m)));
-    o = mix(o, o * vec3(0.90, 0.20, 0.17), clamp(m * 3.0, 0.0, 1.0) * s * 0.92 + 0.22 * m);
+    // Pain: crimson closes in from the rim, first as single dots, then solid.
+    float beat = 0.5 + 0.5 * sin(uBeat * 0.55);
+    vec4 hn = textureLod(uNoise, q * 0.21 + 0.3, 0.0);
+    float m = smoothstep(1.02 - 0.72 * uFx1.z - 0.05 * beat, 1.42 - 0.62 * uFx1.z, sqrt(r2) + 0.30 * (hn.x - 0.5));
+    o = mix(o, vec3(0.42, 0.035, 0.040) * (0.35 + 1.1 * dot(o, LUM)), dots(page, m * 1.1 - 0.12) * 0.88);
+    o *= mix(vec3(1.0), vec3(0.95, 0.66, 0.62), m);
   }
 
   if (uFx1.w > 0.003) {
-    float lum = dot(o, vec3(0.3, 0.55, 0.15));
-    o = mix(o, vec3(0.97, 0.985, 1.0) * pow(lum, 1.18) * 0.82, uFx1.w * 0.92);
+    float lm = dot(o, LUM);
+    o = mix(o, vec3(0.97, 0.985, 1.0) * pow(lm, 1.18) * 0.82, uFx1.w * 0.92);
     o *= 1.0 - 0.35 * uFx1.w * smoothstep(0.15, 1.0, r2);
   }
 
   if (uFx2.z > 0.003) {
-    // Scope: everything outside the tube is scribbled over, the glass in the middle is left alone.
-    float wob = (textureLod(uNoise, vec2(atan(aq.y, aq.x) * 0.63662, 0.7), 0.0).x - 0.5) * 0.016;
+    // Scope: everything outside the tube is black, the glass in the middle is left alone.
     float R = mix(2.6, 0.87, smoothstep(0.0, 1.0, uFx2.z));
-    float d = length(aq) + wob - R;
+    float d = length(aq) - R;
     float pix = 2.0 / uOut.y;
-    vec4 hs = textureLod(uHatch, pagePx / 512.0, 0.0);
-    vec3 tube = page * mix(0.20, 0.055, clamp(hs.r + hs.g + hs.a * 0.5, 0.0, 1.0));
+    vec3 tube = vec3(0.018, 0.017, 0.017) + vec3(0.050, 0.047, 0.042) * dots(page, 0.42) * exp(-max(d, 0.0) * 7.0);
     o *= 1.0 - 0.55 * smoothstep(-0.20, 0.0, d);
     o = mix(o, tube, smoothstep(-pix, pix, d));
-    float ring = max(1.0 - smoothstep(1.4, 3.2, abs(d + 0.010) / (pix * px)), 0.55 * (1.0 - smoothstep(0.5, 1.8, abs(d + 0.030) / (pix * px))));
-    o = mix(o, LEAD * 0.7, ring);
+    float ring_ = max(1.0 - smoothstep(1.4, 3.2, abs(d + 0.010) / (pix * px)), 0.55 * (1.0 - smoothstep(0.5, 1.8, abs(d + 0.030) / (pix * px))));
+    o = mix(o, INK, ring_);
     // Reticle: thin cross open in the middle, heavy posts, ticks that get longer downwards.
     vec2 a = abs(aq);
     float w = pix * px;
-    float reach = step(max(a.x, a.y), R - 0.02);
+    float reach_ = step(max(a.x, a.y), R - 0.02);
     float thin = max((1.0 - smoothstep(0.35, 1.25, a.y / w)) * step(0.022, a.x), (1.0 - smoothstep(0.35, 1.25, a.x / w)) * step(0.022, a.y));
     float post = max((1.0 - smoothstep(2.4, 3.4, a.y / w)) * step(0.46, a.x), (1.0 - smoothstep(2.4, 3.4, a.x / w)) * step(0.46, a.y) * step(aq.y, 0.0));
     vec2 cell = abs(fract(a / 0.08 + 0.5) - 0.5) * 0.08 / w;
     float tick = max((1.0 - smoothstep(0.35, 1.25, cell.x)) * step(a.y, 0.012) * step(0.05, a.x) * step(a.x, 0.45),
                      (1.0 - smoothstep(0.35, 1.25, cell.y)) * step(a.x, 0.012 + 0.03 * a.y * step(aq.y, 0.0)) * step(0.05, a.y) * step(a.y, 0.45));
     float dotc = 1.0 - smoothstep(0.8, 1.8, length(aq) / w);
-    o = mix(o, LEAD * 0.5, max(max(thin * 0.85, post), max(tick * 0.8, dotc)) * reach * smoothstep(0.75, 1.0, uFx2.z));
+    // On black the cross would be lost: it is etched and catches the light.
+    vec3 etched = mix(INK, vec3(0.42, 0.10, 0.08), 1.0 - smoothstep(0.05, 0.16, dot(o, LUM)));
+    o = mix(o, etched, max(max(thin * 0.85, post), max(tick * 0.8, dotc)) * reach_ * smoothstep(0.75, 1.0, uFx2.z));
   }
 
-  // ---- sensor: grain at 30 Hz, faint blocks while the camera whips round
-  float gr = hash(floor(gl_FragCoord.xy * uScale.z) + uGrain.xy * 977.0) - 0.5;
-  float lumo = dot(o, vec3(0.3, 0.6, 0.1));
-  float amp = uFx2.w * (0.030 + 0.045 * (1.0 - lumo) * mix(1.0, 0.10 + 0.90 * smoothstep(0.0, 0.25, lumo), uNight.x)) * (1.0 + uFx1.w) + 0.004;
+  // ---- sensor: a breath of grain at 30 Hz, faint blocks while the camera whips round
+  float gr = hash(floor(gl_FragCoord.xy) + uGrain.xy * 977.0) - 0.5;
+  float amp = uFx2.w * (0.008 + 0.020 * smoothstep(0.02, 0.30, dot(o, LUM))) * (1.0 + uFx1.w) + 0.004;
 #if Q == 2
   if (uGrain.z > 0.01) {
     vec2 blk = floor(gl_FragCoord.xy / (16.0 * px));
-    gr += (hash(blk + uGrain.yx * 613.0) - 0.5) * uGrain.z * 0.8;
+    gr += (hash(blk + uGrain.yx * 613.0) - 0.5) * uGrain.z * 0.6;
   }
 #endif
-  o += gr * amp * 1.6;
+  o += gr * amp;
 
   if (uFx1.y > 0.003) {
-    // Flash: the page burns out; what was there a moment ago hangs in the eye as a tinted ghost.
+    // Flash: the picture burns out; what was there a moment ago hangs in the eye as a tinted ghost.
     float fl = uFx1.y;
     vec3 ghost = textureLod(tAfter, vUv * 0.985 + 0.0075, 0.0).rgb;
     float glow = 1.0 - smoothstep(0.0, 0.9, length(aq) * 0.8);
-    o = mix(o, vec3(1.0, 0.996, 0.975), clamp(fl * 1.9 + 0.25 * glow * fl, 0.0, 1.0));
+    o = mix(o, vec3(1.0, 0.992, 0.96), clamp(fl * 1.9 + 0.25 * glow * fl, 0.0, 1.0));
     float hold = smoothstep(0.0, 0.35, fl) * (1.0 - 0.94 * smoothstep(0.50, 0.88, fl));
     o *= mix(vec3(1.0), mix(ghost, ghost * vec3(0.80, 0.97, 0.86), 0.7), hold * 0.55);
     o *= 1.0 - vec3(0.07, 0.025, 0.07) * glow * hold;
@@ -671,7 +636,11 @@ uniform sampler2D tColor;
 uniform vec2 uSub;
 in vec2 vUv;
 out vec4 oOut;
-void main() { oOut = vec4(textureLod(tColor, vUv * uSub, 0.0).rgb, 1.0); }
+void main() {
+  // Four soft looks per pixel, or the print grain would leave rings in the small copy.
+  vec2 p = vUv * uSub, h = 0.25 * vec2(dFdx(p.x), dFdy(p.y)), k = vec2(h.x, -h.y);
+  oOut = vec4(0.25 * (textureLod(tColor, p + h, 0.0).rgb + textureLod(tColor, p - h, 0.0).rgb + textureLod(tColor, p + k, 0.0).rgb + textureLod(tColor, p - k, 0.0).rgb), 1.0);
+}
 `;
 
 const SHADOW_VERT = /* glsl */`
@@ -687,6 +656,20 @@ void main() {
 #endif
 }
 `;
+// Same arithmetic as the vertex shader of the materials, or the two depths would not match.
+const DEPTH_VERT = /* glsl */`
+precision highp float;
+precision highp int;
+in vec3 position;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+invariant gl_Position;
+void main() {
+  vec4 w = modelMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * (viewMatrix * w);
+}
+`;
 const SHADOW_FRAG = /* glsl */`
 out vec4 oOut;
 void main() { oOut = vec4(1.0); }
@@ -694,7 +677,7 @@ void main() { oOut = vec4(1.0); }
 
 // -------------------------------------------------------------------------------------------- renderer
 
-const ONE = new Float32Array([1, 1, 1, 1]);
+const VOID_COLOR = new Float32Array([1, 1, 1, 1]);
 const VOID_NORMAL = new Float32Array([0.5, 0.5, 0.5, 0]);
 const FAR_DEPTH = new Float32Array([1]);
 const NO_FX = { time: 0, exposure: 1, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0.7, grain: 0.6, indoor: 0 };
@@ -752,7 +735,6 @@ export class SketchRenderer {
     this._tw = 0; this._th = 0; this._top = 0;                // allocated targets, largest allowed scale
     this._dirty = true;
     this._fov = 0; this._aspect = 0;
-    this._yaw = 0; this._pitch = 0; this._sx = 0; this._sy = 0; this._hasYaw = false;
     this._lens = -1; this._k1 = 0; this._k2 = 0;
     this._flash = 0;
     this._grainT = 0;
@@ -849,6 +831,8 @@ export class SketchRenderer {
       side: THREE.DoubleSide, colorWrite: false, polygonOffset: true, polygonOffsetFactor: 1.5, polygonOffsetUnits: 2,
     });
     this.shadowMaterial.defaultAttributeValues = { aCap: [0, 0], normal: [0, 1, 0] };
+    this.layDepth = true;
+    this.depthMaterial = new THREE.RawShaderMaterial({ name: 'map-depth', glslVersion: THREE.GLSL3, vertexShader: DEPTH_VERT, fragmentShader: 'precision mediump float;\n' + SHADOW_FRAG.replace(/^\s*/, 'layout(location = 0) '), side: THREE.FrontSide, colorWrite: false });
     sketch.uShadowMap.value = sketch.uDynMap.value = this.shadow.depthTexture;
     this._clearDepth(this.shadow);
 
@@ -933,13 +917,13 @@ export class SketchRenderer {
     const u = this.u = {
       tColor: { value: this.rt.textures[0] }, tNormal: { value: this.rt.textures[1] }, tDepth: { value: this.rt.depthTexture }, tEdge: { value: this.edge.texture },
       uSize: { value: new THREE.Vector2(1, 1) }, uAo: { value: new THREE.Vector2(0.55, 1000) },
-      tAfter: { value: this.after.texture }, tBeam: { value: this.beam.texture }, uBlind: { value: new THREE.Vector2(0.5, 0.5) }, uNight: { value: new THREE.Vector4() }, uPaper: { value: paperTexture }, uNoise: { value: noiseTexture }, uHatch: { value: hatchTexture },
+      tAfter: { value: this.after.texture }, tBeam: { value: this.beam.texture }, uBlind: { value: new THREE.Vector2(0.5, 0.5) }, uNight: { value: new THREE.Vector4() }, uNoise: { value: noiseTexture }, uHatch: { value: hatchTexture },
       uSub: { value: new THREE.Vector2(1, 1) }, uTexel: { value: new THREE.Vector2(1, 1) }, uOut: { value: new THREE.Vector2(1, 1) },
       uScale: { value: new THREE.Vector4(1, 1, 1, 1.78) }, uLens: { value: new THREE.Vector4(0, 0, 1, 0) },
-      uInvZ: { value: new THREE.Vector2(20, 20) }, uScroll: { value: new THREE.Vector2() },
+      uInvZ: { value: new THREE.Vector2(20, 20) },
       uRayX: { value: new THREE.Vector3() }, uRayY: { value: new THREE.Vector3() }, uRayZ: { value: new THREE.Vector3() },
       uBeat: { value: 0 }, uFx1: { value: new THREE.Vector4(1, 0, 0, 0) }, uFx2: { value: new THREE.Vector4() },
-      uGrain: { value: new THREE.Vector4(0, 0, 0, 1) }, uTone: { value: new THREE.Vector2(1, 1) },
+      uSunDir: sketch.uSunDir, uVoid: { value: new THREE.Vector3(1, 1, 1) }, uGrain: { value: new THREE.Vector4(0, 0, 0, 1) }, uTone: { value: new THREE.Vector2(1, 1) },
     };
     const make = (name, frag, uniforms, defines) => new THREE.RawShaderMaterial({
       name, glslVersion: THREE.GLSL3, vertexShader: POST_VERT, fragmentShader: frag, uniforms, defines,
@@ -949,8 +933,8 @@ export class SketchRenderer {
     this.post = [0, 1, 2].map((q) => make('page-' + q, POST_FRAG, u, { Q: q, SPLIT: split }));
     this.trace = [0, 1, 2].map((q) => make('trace-' + q, EDGE_FRAG, u, { Q: q, SPLIT: split, AO: TIERS[q].ao }));
     const lamp = { tDepth: u.tDepth, uNoise: u.uNoise, uSub: u.uSub, uInvZ: u.uInvZ, uRayX: u.uRayX, uRayY: u.uRayY, uRayZ: u.uRayZ, uCamPos: sketch.uCamPos, uTime: sketch.uTime };
-    for (const n of LAMP_UNIFORMS) lamp[n] = sketch[n];
-    this.air = TIERS.map((T, q) => make('air-' + q, BEAM_FRAG, lamp, { SPLIT: split, BEAM0: T.beam[0], BEAM1: T.beam[1] }));
+    for (const n of [...LAMP_UNIFORMS, 'uShadowMap', 'uShadowMat', 'uShadowCfg', 'uSunDir', 'uSunStrength', 'uVol', 'uVolMin', 'uVolInv']) lamp[n] = sketch[n];
+    this.air = TIERS.map((T, q) => make('air-' + q, BEAM_FRAG, lamp, { SPLIT: split, BEAM0: T.beam[0], BEAM1: T.beam[1], SHAFT: T.beam[2] }));
     this.copy = make('copy', COPY_FRAG, { tColor: u.tColor, uSub: u.uSub }, {});
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
@@ -973,7 +957,6 @@ export class SketchRenderer {
 
   _restore() {
     this._acquire();
-    this._hasYaw = false;
     this._gov.ema = 0; this._gov.skip = 20;
     this._clearDepth(this.shadow);
     if (this.dyn) this._clearDepth(this.dyn);
@@ -1160,7 +1143,7 @@ export class SketchRenderer {
     const sun = map.sun || {};
     const dark = map.dark === true ? 1 : clamp01(num(map.dark, 0));
     // Overcast: the sun only hints at a direction, most of the light comes from the whole sky.
-    sketch.uSunStrength.value = 0.40 * clamp(num(sun.strength, 1), 0, 2) * (1 - 0.72 * dark);
+    sketch.uSunStrength.value = 0.52 * clamp(num(sun.strength, 1), 0, 2) * (1 - 0.32 * dark);
     sketch.uAmbient.value = clamp(num(map.ambient, 0.6), 0.05, 1.2) * 1.14;
     sketch.uDark.value = dark;
     this._adapt = 0; this._veil = 0; this._vol = null; this._glare.fill(0);
@@ -1637,7 +1620,7 @@ export class SketchRenderer {
     const used = 1 - clamp01((lum + this._veil * 2 - 0.06) / 0.34);
     // Losing it takes a blink, getting it back takes the better part of ten seconds.
     this._adapt = damp(this._adapt, used, used > this._adapt ? 0.30 : 2.6, dt);
-    sketch.uFloor.value = 0.006 + 0.030 * this._adapt;
+    sketch.uFloor.value = 0.021 + 0.049 * this._adapt;
     this.u.uNight.value.set(dark, this._adapt, this._veil, 0);
   }
 
@@ -1699,11 +1682,15 @@ export class SketchRenderer {
     gl.setRenderTarget(this.rt);
     gl.state.buffers.color.setMask(true);
     gl.state.buffers.depth.setMask(true);
-    c.clearBufferfv(c.COLOR, 0, ONE);
+    const dk = sketch.uDark.value;
+    VOID_COLOR[0] = u.uVoid.value.x = 0.64 - 0.61 * dk; VOID_COLOR[1] = u.uVoid.value.y = 0.64 - 0.607 * dk; VOID_COLOR[2] = u.uVoid.value.z = 0.63 - 0.594 * dk;
+    c.clearBufferfv(c.COLOR, 0, VOID_COLOR);
     c.clearBufferfv(c.COLOR, 1, VOID_NORMAL);
     c.clearBufferfv(c.DEPTH, 0, FAR_DEPTH);
     c.depthRange(SPLIT, 1);
+    this._layDepth(cam);
     gl.render(this.scene, cam);
+    this.scene.matrixWorldAutoUpdate = true;
     if (this.viewRoot.visible && this.viewRoot.children.length) {
       c.depthRange(0, SPLIT - 0.0005);
       gl.render(this.viewScene, this.viewCamera);
@@ -1721,7 +1708,6 @@ export class SketchRenderer {
     u.uRayX.value.set(e[0], e[1], e[2]).multiplyScalar(th * aspect);
     u.uRayY.value.set(e[4], e[5], e[6]).multiplyScalar(th);
     u.uRayZ.value.set(-e[8], -e[9], -e[10]);
-    this._scrollWobble(e, th);
     const yv = num(fx.camYawVel, 0), pv = num(fx.camPitchVel, 0), spin = Math.sqrt(yv * yv + pv * pv);
     const expo = clamp(num(fx.exposure, 1), 0.05, 2);
     u.uTone.value.set(Math.pow(expo, -0.75), Math.pow(expo, 0.55));
@@ -1732,12 +1718,10 @@ export class SketchRenderer {
       this._grainT = tick;
       u.uGrain.value.x = Math.random(); u.uGrain.value.y = Math.random();
     }
-    // Fast turns calm the redraw: jittering lines on top of motion would be noise, not character.
     u.uGrain.value.z = clamp01((spin - 2.6) / 5) * clamp01(num(fx.grain, 0.6));
-    u.uGrain.value.w = 1 - 0.7 * clamp01((spin - 0.6) / 3);
     u.uAo.value.y = this._ih / (2 * th);
     // Light in the air matters where there is little of it anywhere else.
-    const air = sketch.uDark.value > 0.02 ? sketch.uSpotCount.value > 0 || this._flashes > 0 : sketch.uSpotCount.value > 0;
+    const air = sketch.uSpotCount.value > 0 || (sketch.uDark.value > 0.02 && this._flashes > 0) || (sketch.uSunStrength.value > 0 && sketch.uShadowCfg.value.x > 0 && sketch.uVolInv.value.x > 0);
     u.uNight.value.w = air ? 1 : 0;
     if (air) this._quad(this.air[this.tier], this.beam);
     this._quad(this.trace[this.tier], this.edge);
@@ -1748,24 +1732,22 @@ export class SketchRenderer {
     this.stats.tris = gl.info.render.triangles;
   }
 
+  /** Depth of the map first, so that every pixel is shaded once however many rooms lie behind each other. */
+  _layDepth(cam) {
+    if (!this.layDepth) return;
+    const sc = this.scene, over = sc.overrideMaterial, mask = cam.layers.mask;
+    sc.overrideMaterial = this.depthMaterial;
+    cam.layers.set(LAYER_TORCH);
+    this.gl.render(sc, cam);
+    cam.layers.mask = mask;
+    sc.overrideMaterial = over;
+    sc.matrixWorldAutoUpdate = false;
+  }
+
   _quad(material, target) {
     this.quad.material = material;
     this.gl.setRenderTarget(target);
     this.gl.render(this.quadScene, this.quadCam);
-  }
-
-  /** The hand wobble lives in page space; it is carried along with the picture when the camera turns. */
-  _scrollWobble(e, th) {
-    const yaw = Math.atan2(e[8], e[10]), pitch = Math.asin(clamp(-e[9], -1, 1));
-    if (this._hasYaw) {
-      let dy = yaw - this._yaw;
-      if (dy > Math.PI) dy -= 2 * Math.PI; else if (dy < -Math.PI) dy += 2 * Math.PI;
-      const f = 540 / th / 760;                    // page pixels per radian, in noise units
-      this._sx = (this._sx - dy * f * Math.cos(pitch)) % 64;
-      this._sy = (this._sy + (pitch - this._pitch) * f) % 64;
-    }
-    this._yaw = yaw; this._pitch = pitch; this._hasYaw = true;
-    this.u.uScroll.value.set(this._sx, this._sy);
   }
 
   _dynamicShadow(x, y, z) {
@@ -1945,7 +1927,7 @@ export class SketchRenderer {
   async warmup() {
     if (this.lost) return;
     const gl = this.gl;
-    for (const t of [hatchTexture, noiseTexture, paperTexture, grainTexture]) gl.initTexture(t);
+    for (const t of [hatchTexture, noiseTexture, grainTexture]) gl.initTexture(t);
     for (const k of ['static', 'instanced', 'object', 'view']) sketchMaterial(k);
 
     // One tiny triangle per material that is not in the scene yet.
@@ -2013,7 +1995,7 @@ export class SketchRenderer {
     tri.dispose();
     this.fixedScale = fixed;
     this._applyScale(fixed > 0 ? fixed : scale);      // what the governor learned in the last match still holds
-    this._flash = 0; this._hasYaw = false;
+    this._flash = 0;
     this.render(1 / 60, NO_FX);
     this._resetGovernor();
   }

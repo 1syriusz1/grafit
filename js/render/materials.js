@@ -1,12 +1,12 @@
-// GRAFIT pencil materials. Everything that is drawn into the G-buffer is made here.
+// GRAFIT ink materials: smooth light on real surfaces, broken up by the fine grain of a print.
+// Everything that is drawn into the G-buffer is made here.
 //
 // G-BUFFER (two RGBA8 targets + depth)
-//   location 0  oColor   rgb = what the pencils did to the paper, as transmittance (1 = bare paper, 0 = solid graphite)
-//                        a   = how much of the outline underneath survives (opaque surfaces 1, smoke lowers it; on
-//                              dark maps also how much light falls there: dark lines do not show on black)
+//   location 0  oColor   rgb = the lit colour of the surface, display space
+//                        a   = how much of the outline underneath survives (opaque surfaces 1, smoke lowers it)
 //   location 1  oNormal  rgb = world normal * k * 0.5 + 0.5, a = object id / 255
 //                        k = 1 world, 0.75 view model, 0.5 figures ('instanced'): the final pass uses it to give
-//                        figures a bolder contour and a halo of bare paper.
+//                        figures a bolder contour.
 //
 // sketchMaterial(kind, side = 'front' | 'double')      cached, never dispose or clone it
 //   Attributes common to all kinds (missing ones fall back to the value in brackets):
@@ -14,9 +14,9 @@
 //     color may be an RGBA8 attribute: for 'static' its fourth byte names the material (255 = unknown, 240 = glass,
 //     else 2 * index in SURFACES + 1 if the grain of the wood stands upright). SketchRenderer.setEnvironment() fills
 //     it in from the colliders, so map code only has to leave it at 255.
-//   'static'     map geometry. Hatching sticks to world space. Casts the baked sun shadow
+//   'static'     map geometry. The grain sticks to world space. Casts the baked sun shadow
 //                (mesh.castShadow is ignored; set mesh.userData.noShadow = true to opt out).
-//   'object'     a moving Mesh (props, grenades, dropped weapons). Hatching sticks to the object.
+//   'object'     a moving Mesh (props, grenades, dropped weapons). The grain sticks to the object.
 //   'instanced'  InstancedMesh. Uses instanceMatrix, instanceColor vec3 [1,1,1] (multiplied with color) and
 //                aInstId float [0] (InstancedBufferAttribute, added to aId). Normals are right under any
 //                non-uniform scale. The shape is never thinner than about 3 px around its local Y axis.
@@ -40,7 +40,7 @@
 //     shape: 'puff' | 'burst' | 'splat' | 'hole' | 'blob' | 'dash' | 'ring' | 'glass' | 'solid'
 //            or GLSL: 'vec4 ink(vec2 uv, vec4 color, vec4 data) { ... }' -> rgb pigment (1 = paper white), a coverage.
 //            uv is 0..1, data = iData. Helpers in scope: uTime, uBoil (seed that changes 8x per second),
-//            vec4 noiseTex(vec2 uv) smooth tiling noise 0..1, vec4 hatchTex(vec2 uv) strokes, float hash1(float).
+//            vec4 noiseTex(vec2 uv) smooth tiling noise 0..1, vec4 hatchTex(vec2 uv) print grain, 0.1..0.7, float hash1(float).
 //     map: THREE.Texture (its red channel multiplies the coverage), cols: 1, rows: 1 (atlas cell = floor(iData.w)),
 //     opacity: 1 (uniform uOpacity), depthTest: true, side: 'double',
 //     minPx: 0 (billboard/streak never thinner than this many pixels),
@@ -50,7 +50,7 @@
 //           it is saturated). A shape may also decide per pixel: write the global float gGlow (0..1) in ink().
 //     wet: false turns off the sheen that saturated decals (paint) get by themselves
 //   }
-//   On maps with MapData.dark every mark that does not shine is lit like the surfaces around it.
+//   Every mark that does not shine is lit like the surfaces around it.
 // inkQuads(max) -> InstancedBufferGeometry with the per-instance attributes of the three instanced modes
 //   (all DynamicDrawUsage; set geometry.instanceCount and attribute.needsUpdate = true yourself):
 //     iPos   vec4  centre xyz, size in metres (width of a streak)
@@ -87,7 +87,7 @@ function addNoise(out, size, cells, w, r) {
   }
 }
 
-/** Soft round pencil tip dragged along a wrapped path; combines like ink on ink. */
+/** Soft round tip dragged along a wrapped path; combines like ink on ink. */
 function stamp(buf, size, x, y, radius, alpha) {
   const m = size - 1;
   const x0 = Math.floor(x - radius - 0.5), x1 = Math.ceil(x + radius + 0.5);
@@ -105,68 +105,37 @@ function stamp(buf, size, x, y, radius, alpha) {
 }
 
 /**
- * One family of parallel strokes that closes on the torus: lines along direction (dx, dy) with small integer
- * components, `count` lines, each broken into strokes with tapered ends and uneven pressure.
+ * R8 512x512, tiling: the grain of the print. A slightly shaken honeycomb of dots, stored as a height whose values are
+ * spread evenly over 0..1: whoever cuts it at h gets dots that cover exactly 1 - h of the surface.
  */
-function strokeFamily(buf, size, dx, dy, count, o, r) {
-  const len = Math.hypot(dx, dy);
-  const ux = dx / len, uy = dy / len;
-  const total = size * len;
-  const pitch = size / (count * len);
-  for (let i = 0; i < count; i++) {
-    // Start points stepped along the axis that crosses every line once.
-    const c = ((i + 0.5 + r.range(-o.jitter, o.jitter)) / count) * size;
-    const sx = Math.abs(dy) >= Math.abs(dx) ? c / Math.abs(dy) : 0;
-    const sy = Math.abs(dy) >= Math.abs(dx) ? 0 : c / Math.abs(dx);
-    let s = r.range(0, total);
-    const end = s + total;
-    const ph = r.range(0, TAU), ph2 = r.range(0, TAU);
-    const wob = r.range(0.4, 1) * o.wobble;
-    while (s < end) {
-      const L = Math.min(r.range(o.len[0], o.len[1]), end - s + 20);
-      const press = r.range(o.press[0], o.press[1]);
-      const off = r.range(-0.5, 0.5) * pitch * o.drift;
-      const slope = r.range(-1, 1) * o.tilt;
-      const w = r.range(o.width[0], o.width[1]) * 0.5;
-      const step = Math.max(0.5, w * 0.6);
-      for (let t = 0; t <= L; t += step) {
-        const u = t / L;
-        // Fast in, slow out: a flicked pencil lands hard and leaves light.
-        const taper = Math.min(1, u / 0.06) * Math.min(1, (1 - u) / 0.28);
-        const p = press * (0.35 + 0.65 * taper) * Math.min(1, taper * 3 + 0.05);
-        const k = off + (u - 0.5) * slope * L + Math.sin((s + t) * TAU / total * 3 + ph) * wob + Math.sin((s + t) * TAU / total * 11 + ph2) * wob * 0.35;
-        stamp(buf, size, sx + ux * (s + t) - uy * k, sy + uy * (s + t) + ux * k, w * (0.72 + 0.28 * taper), p);
-      }
-      s += L * r.range(o.gap[0], o.gap[1]);
-    }
-  }
-}
-
-/** RGBA8 512x512. R, G, B = three crossing hatch layers, A = streaky coloured-pencil fill. */
 function makeHatch() {
-  const S = 512, r = new Rng(4711);
-  const a = new Float32Array(S * S), b = new Float32Array(S * S), c = new Float32Array(S * S), d = new Float32Array(S * S);
-  const pencil = { jitter: 0.2, wobble: 0.9, len: [110, 300], press: [0.55, 1], drift: 0.25, tilt: 0.006, width: [1.25, 2.0], gap: [0.9, 1.04] };
-  strokeFamily(a, S, 1, 1, 46, pencil, r);
-  strokeFamily(b, S, 1, -2, 28, { ...pencil, press: [0.5, 0.95] }, r);
-  strokeFamily(c, S, 1, 4, 18, { ...pencil, press: [0.55, 1], width: [1.3, 2.2] }, r);
-  strokeFamily(d, S, 2, 1, 86, { jitter: 0.3, wobble: 1.1, len: [60, 240], press: [0.45, 1], drift: 0.6, tilt: 0.01, width: [2.0, 3.8], gap: [0.8, 1.0] }, r);
-  const n = new Float32Array(S * S);
-  addNoise(n, S, 128, 0.5, r); addNoise(n, S, 256, 0.5, r);
-  const big = new Float32Array(S * S);
-  addNoise(big, S, 6, 0.7, r); addNoise(big, S, 17, 0.3, r);
-  const out = new Uint8Array(S * S * 4);
-  for (let i = 0; i < S * S; i++) {
-    const g = 0.9 + 0.22 * n[i];
-    out[i * 4] = Math.min(255, Math.max(0, a[i] * g * 255));
-    out[i * 4 + 1] = Math.min(255, Math.max(0, b[i] * g * 255));
-    out[i * 4 + 2] = Math.min(255, Math.max(0, c[i] * g * 255));
-    out[i * 4 + 3] = Math.min(255, Math.max(0, (0.12 + d[i] * (0.8 + 0.22 * big[i])) * (0.93 + 0.12 * n[i]) * 255));
+  const S = 512, NX = 140, NY = 160, r = new Rng(4711), px = S / NX, py = S / NY;
+  const X = new Float32Array(NX * NY), Y = new Float32Array(NX * NY), W = new Float32Array(NX * NY);
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+    const k = j * NX + i;
+    X[k] = (i + 0.25 + (j & 1) * 0.5 + r.range(-0.18, 0.18)) * px; Y[k] = (j + 0.5 + r.range(-0.18, 0.18)) * py; W[k] = r.range(-0.07, 0.07);
   }
-  const t = new THREE.DataTexture(out, S, S, THREE.RGBAFormat, THREE.UnsignedByteType);
+  const h = new Float32Array(S * S), bins = new Uint32Array(4097);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const j0 = Math.floor(y / py), i0 = Math.floor(x / px);
+    let best = 9;
+    for (let j = j0 - 2; j <= j0 + 2; j++) for (let i = i0 - 2; i <= i0 + 2; i++) {
+      const k = ((j + NY) % NY) * NX + ((i + NX) % NX);
+      let dx = Math.abs(X[k] - x), dy = Math.abs(Y[k] - y);
+      if (dx > S / 2) dx = S - dx; if (dy > S / 2) dy = S - dy;
+      const d = Math.sqrt(dx * dx + dy * dy) / px + W[k];
+      if (d < best) best = d;
+    }
+    const v = Math.min(1, Math.max(0, 1 - (best + 0.07) / 1.05));
+    h[y * S + x] = v; bins[Math.floor(v * 4095) + 1]++;
+  }
+  for (let i = 1; i < 4097; i++) bins[i] += bins[i - 1];
+  const out = new Uint8Array(S * S);
+  for (let i = 0; i < S * S; i++) { const b = Math.floor(h[i] * 4095); out[i] = 255 * (bins[b] + bins[b + 1]) / (2 * S * S); }
+  const t = new THREE.DataTexture(out, S, S, THREE.RedFormat, THREE.UnsignedByteType);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
-  t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+  t.generateMipmaps = true; t.unpackAlignment = 1; t.needsUpdate = true;
   return t;
 }
 
@@ -176,7 +145,7 @@ export const SURFACES = ['concrete', 'brick', 'plaster', 'wood', 'metal', 'dirt'
 const SURFACE_SPAN = [[1.7, 1.7], [1.0, 1.02], [2.3, 2.3], [1.3, 0.42], [0.8, 0.8], [1.5, 1.5], [0.34, 0.34], [1.2, 1.2]];
 
 /**
- * What a pencil makes of each material: RG8 512x512x8. R = marks pressed into the paper, G = marks lifted with an eraser.
+ * What each material looks like close by: RG8 512x512x8. R = darker marks (joints, grain, cracks), G = paler ones.
  * Drawn once at start; one fetch per pixel whatever the material.
  */
 function makeGrain() {
@@ -205,86 +174,77 @@ function makeGrain() {
   };
   const dots = (buf, n, r0, r1, p0, p1) => { for (let i = 0; i < n; i++) stamp(buf, S, r.range(0, S), r.range(0, S), r.range(r0, r1), r.range(p0, p1)); };
 
-  layer(0, () => {                                   // concrete: pores, form-board seams, a crack or two
-    addNoise(F, S, 90, 0.10, r); addNoise(F, S, 11, 0.12, r);
-    dots(D, 1500, 0.35, 0.8, 0.2, 0.6); dots(D, 130, 0.9, 2.1, 0.35, 0.75);
-    for (let i = 0; i < 3; i++) for (let k = 0; k < 7; k++) crack(D, r.range(0, S), S * (i + 0.5) / 3 + r.range(-1.5, 1.5), r.range(-0.012, 0.012), r.range(40, 170), 0.7, r.range(0.2, 0.55), 0.01);
-    for (let i = 0; i < 5; i++) crack(D, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(60, 210), 0.65, 0.75, 0.22);
-    dots(L, 420, 0.5, 1.5, 0.2, 0.55);
+  layer(0, () => {                                   // concrete: form-board seams, a few pores, a crack or two
+    addNoise(F, S, 11, 0.10, r); addNoise(F, S, 5, 0.10, r);
+    dots(D, 170, 0.5, 1.5, 0.25, 0.6);
+    for (let i = 0; i < 3; i++) { const y = S * (i + 0.5) / 3; for (let x = 0; x < S; x += 0.7) stamp(D, S, x, y, 0.8, 0.5); }
+    for (let i = 0; i < 4; i++) crack(D, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(60, 190), 0.65, 0.8, 0.16);
+    dots(L, 60, 0.7, 1.6, 0.2, 0.5);
   });
-  layer(1, () => {                                   // brick: courses pressed unevenly, pitted faces
-    addNoise(F, S, 60, 0.12, r); addNoise(F, S, 170, 0.12, r);
+  layer(1, () => {                                   // brick: even joints, some bricks burnt darker, a chipped corner here and there
+    addNoise(F, S, 24, 0.08, r);
     const H = S / 12, W = S / 4;
     for (let j = 0; j < 12; j++) {
       const y = j * H;
-      for (let x = r.range(0, 60), end = x + S; x < end;) { const len = r.range(50, 150); crack(D, x, y + r.range(-1, 1), r.range(-0.012, 0.012), len, r.range(0.8, 1.5), r.range(0.45, 0.95), 0.012); x += len * r.range(0.9, 1.15); }
       for (let i = 0; i < 4; i++) {
-        const x = (i + (j & 1) * 0.5) * W + r.range(-2, 2);
-        if (r.next() < 0.93) crack(D, x, y, Math.PI / 2 + r.range(-0.04, 0.04), H, r.range(0.8, 1.4), r.range(0.45, 0.95), 0.03);
-        // Every few bricks one is burnt darker, or has a chipped corner.
-        const q = r.next(), n = q < 0.22 ? 15 : q < 0.6 ? 6 : 2;
-        for (let k = 0; k < n; k++) crack(D, x + r.range(4, W * 0.45), y + 4 + (k + r.range(0, 1)) * (H - 8) / n, r.range(-0.10, 0.02), r.range(W * 0.25, W * 0.52), r.range(0.6, 1.1), r.range(0.22, 0.5), 0.03);
-        if (r.next() < 0.28) for (let k = 0; k < 5; k++) stamp(L, S, x + r.range(2, 13), y + r.range(1, 9), r.range(1.5, 4), 0.7);
+        const x = (i + (j & 1) * 0.5) * W, q = r.next(), p = q < 0.2 ? 0.34 : q < 0.5 ? 0.14 : 0.02;
+        for (let b = 2; b < H - 1; b++) for (let a = 2; a < W - 1; a++) F[((y + b) & 511) * S + ((x + a) & 511)] += p;
+        for (let k = 0; k < H; k += 0.7) stamp(D, S, x, y + k, 1.25, 0.9);
+        if (r.next() < 0.2) for (let k = 0; k < 4; k++) stamp(L, S, x + r.range(3, 12), y + r.range(3, 9), r.range(1.5, 3.5), 0.6);
       }
+      for (let x = 0; x < S; x += 0.7) stamp(D, S, x, y, 1.25, 0.9);
     }
-    dots(D, 700, 0.4, 1.2, 0.3, 0.7); dots(L, 260, 0.5, 1.6, 0.2, 0.55);
+    dots(D, 160, 0.4, 1.1, 0.3, 0.6);
   });
-  layer(2, () => {                                   // plaster: trowel arcs, hairline cracks that branch, blisters
-    addNoise(F, S, 7, 0.10, r); addNoise(F, S, 120, 0.08, r);
-    for (let i = 0; i < 90; i++) { const a = r.range(0, TAU), n = 90, R = r.range(26, 70), x = r.range(0, S), y = r.range(0, S), da = r.range(0.5, 1.3), p = r.range(0.07, 0.2); for (let k = 0; k < n; k++) { const t = a + da * k / n; stamp(D, S, x + Math.cos(t) * R, y + Math.sin(t) * R, 0.8, p * Math.sin(Math.PI * k / n)); } }
-    for (let i = 0; i < 6; i++) {
-      const x = r.range(0, S), y = r.range(0, S), a = r.range(0, TAU), len = r.range(90, 240);
-      crack(D, x, y, a, len, 0.75, 0.85, 0.20);
-      for (let k = 0; k < 3; k++) crack(D, x + Math.cos(a) * len * 0.22 * k, y + Math.sin(a) * len * 0.22 * k, a + r.range(-1.3, 1.3), r.range(20, 70), 0.6, 0.6, 0.25);
+  layer(2, () => {                                   // plaster: smooth, faint clouds, hairline cracks that branch
+    addNoise(F, S, 5, 0.13, r); addNoise(F, S, 13, 0.07, r);
+    for (let i = 0; i < 4; i++) {
+      const x = r.range(0, S), y = r.range(0, S), a = r.range(0, TAU), len = r.range(90, 230);
+      crack(D, x, y, a, len, 0.7, 0.9, 0.16);
+      for (let k = 0; k < 3; k++) crack(D, x + Math.cos(a) * len * 0.22 * k, y + Math.sin(a) * len * 0.22 * k, a + r.range(-1.3, 1.3), r.range(20, 60), 0.6, 0.6, 0.2);
     }
-    dots(D, 420, 0.4, 0.9, 0.15, 0.5); dots(L, 90, 1.2, 3.4, 0.15, 0.4);
+    dots(D, 40, 0.5, 1.2, 0.2, 0.5); dots(L, 26, 1.2, 3.0, 0.15, 0.35);
   });
-  layer(3, () => {                                   // wood: grain along u that swims round the knots
-    addNoise(F, S, 5, 0.08, r);
-    const knots = []; for (let i = 0; i < 3; i++) knots.push([r.range(0, S), (i + r.range(0.25, 0.75)) * S / 3, r.range(9, 20)]);
-    for (let i = 0; i < 64; i++) {
-      const y0 = (i + r.range(-0.35, 0.35)) * S / 64, ph = r.range(0, TAU), amp = r.range(1, 3.5), w = r.range(0.7, 1.7), p = r.range(0.25, 0.8), cut = r.range(0.2, 0.5), cp = r.range(0, TAU);
+  layer(3, () => {                                   // wood: fine grain along u that swims round the knots
+    addNoise(F, S, 5, 0.12, r);
+    const knots = []; for (let i = 0; i < 2; i++) knots.push([r.range(0, S), (i + r.range(0.25, 0.75)) * S / 2, r.range(9, 18)]);
+    for (let i = 0; i < 40; i++) {
+      const y0 = (i + r.range(-0.35, 0.35)) * S / 40, ph = r.range(0, TAU), amp = r.range(1, 3.5), w = r.range(0.6, 1.2), p = r.range(0.2, 0.7), cp = r.range(0, TAU);
       for (let x = 0; x < S; x += 0.8) {
         let y = y0 + Math.sin(x / S * TAU + ph) * amp + Math.sin(x / S * TAU * 3 + ph * 2) * amp * 0.4;
         for (const k of knots) { let dx = x - k[0]; dx -= Math.round(dx / S) * S; let dy = y - k[1]; dy -= Math.round(dy / S) * S; const g = Math.exp(-(dx * dx) / (k[2] * k[2] * 5) - (dy * dy) / (k[2] * k[2] * 2.2)); y += (dy < 0 ? -1 : 1) * g * k[2] * 0.95; }
         const lift = Math.sin(x / S * TAU * 2 + cp) * 0.5 + 0.5;
-        stamp(D, S, x, y, w * (0.6 + 0.4 * lift), p * (lift < cut ? 0.25 : 1));
+        stamp(D, S, x, y, w * (0.7 + 0.3 * lift), p * (0.35 + 0.65 * lift));
       }
     }
-    for (const k of knots) for (let q = 0; q < 3; q++) for (let t = 0; t < TAU; t += 0.06) stamp(D, S, k[0] + Math.cos(t) * k[2] * (0.2 + q * 0.22) * 1.5, k[1] + Math.sin(t) * k[2] * (0.2 + q * 0.22) * 0.7, 0.8, 0.75);
-    for (let i = 0; i < 26; i++) crack(L, r.range(0, S), r.range(0, S), r.range(-0.02, 0.02), r.range(20, 90), 0.8, 0.5, 0.01);
+    for (const k of knots) for (let q = 0; q < 2; q++) for (let t = 0; t < TAU; t += 0.06) stamp(D, S, k[0] + Math.cos(t) * k[2] * (0.2 + q * 0.3) * 1.5, k[1] + Math.sin(t) * k[2] * (0.2 + q * 0.3) * 0.7, 0.8, 0.7);
   });
-  layer(4, () => {                                   // metal: brushed, scratched, rust creeping in from the seams
-    for (let i = 0; i < 330; i++) crack(D, r.range(0, S), r.range(0, S), Math.PI / 2 + r.range(-0.03, 0.03), r.range(40, 240), r.range(0.5, 0.9), r.range(0.06, 0.28), 0.004);
-    for (let i = 0; i < 9; i++) { const x = r.range(0, S), y = r.range(0, S), R = r.range(8, 26); for (let k = 0; k < 90; k++) { const a = r.range(0, TAU), d = R * Math.sqrt(r.next()); stamp(D, S, x + Math.cos(a) * d, y + Math.sin(a) * d * 1.5, r.range(0.5, 1.6), r.range(0.25, 0.7)); } }
-    for (let i = 0; i < 46; i++) crack(L, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(14, 90), 0.6, r.range(0.35, 0.9), 0.015);
+  layer(4, () => {                                   // metal: smooth, a few long scratches, rust creeping in
+    addNoise(F, S, 6, 0.10, r);
+    for (let i = 0; i < 7; i++) { const x = r.range(0, S), y = r.range(0, S), R = r.range(8, 24); for (let k = 0; k < 60; k++) { const a = r.range(0, TAU), d = R * Math.sqrt(r.next()); stamp(D, S, x + Math.cos(a) * d, y + Math.sin(a) * d * 1.5, r.range(0.8, 2.4), r.range(0.2, 0.5)); } }
+    for (let i = 0; i < 16; i++) crack(L, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(20, 90), 0.55, r.range(0.35, 0.8), 0.01);
   });
-  layer(5, () => {                                   // ground: grit, wet leaves, blades of dead grass
-    addNoise(F, S, 40, 0.14, r); addNoise(F, S, 9, 0.14, r);
-    dots(D, 1700, 0.5, 1.7, 0.25, 0.75);
-    for (let i = 0; i < 260; i++) crack(D, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(5, 18), 0.8, r.range(0.35, 0.85), 0.12);
-    for (let i = 0; i < 90; i++) { const x = r.range(0, S), y = r.range(0, S), R = r.range(3, 7), e = r.range(0.5, 1), t0 = r.range(0, TAU); for (let t = 0; t < 4.6; t += 0.14) stamp(D, S, x + Math.cos(t + t0) * R, y + Math.sin(t + t0) * R * e, 0.7, 0.7); }
-    dots(L, 380, 0.7, 2.2, 0.25, 0.6);
+  layer(5, () => {                                   // ground: grit, a few leaves, blades of dead grass
+    addNoise(F, S, 26, 0.10, r); addNoise(F, S, 8, 0.16, r);
+    dots(D, 420, 0.6, 1.8, 0.25, 0.65);
+    for (let i = 0; i < 90; i++) crack(D, r.range(0, S), r.range(0, S), r.range(0, TAU), r.range(6, 18), 0.8, r.range(0.35, 0.8), 0.10);
+    for (let i = 0; i < 34; i++) { const x = r.range(0, S), y = r.range(0, S), R = r.range(3, 7), e = r.range(0.5, 1), t0 = r.range(0, TAU); for (let t = 0; t < 4.6; t += 0.14) stamp(D, S, x + Math.cos(t + t0) * R, y + Math.sin(t + t0) * R * e, 0.7, 0.7); }
+    dots(L, 90, 0.8, 2.2, 0.25, 0.5);
   });
-  layer(6, () => {                                   // cloth: over one, under one
-    for (let j = 0; j < 32; j++) for (let i = 0; i < 32; i++) {
-      const x = (i + 0.5) * 16, y = (j + 0.5) * 16, a = (i + j) & 1 ? 0 : Math.PI / 2;
-      for (let k = -1; k <= 1; k++) crack(D, x - Math.cos(a) * 7 - Math.sin(a) * k * 4 + r.range(-1, 1), y - Math.sin(a) * 7 + Math.cos(a) * k * 4 + r.range(-1, 1), a + r.range(-0.12, 0.12), r.range(9, 15), 0.9, r.range(0.25, 0.75), 0.02);
-    }
+  layer(6, () => {                                   // cloth: a faint even weave
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { const i = x >> 4, j = y >> 4, a = (i + j) & 1 ? (y & 15) : (x & 15); F[y * S + x] += 0.10 + 0.34 * Math.pow(Math.abs(a - 7.5) / 7.5, 3); }
     addNoise(F, S, 8, 0.12, r);
   });
-  layer(7, () => {                                   // tiles: 15 cm grid, dirty joints, crazed glaze, a gleam
+  layer(7, () => {                                   // tiles: 15 cm grid with clean joints, a few crazed or darker, a gleam
     const n = 8, W = S / n;
+    addNoise(F, S, 7, 0.06, r);
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-      const x = i * W, y = j * W;
-      crack(D, x, y + r.range(-0.6, 0.6), 0, W, r.range(0.9, 1.6), r.range(0.45, 0.95), 0.008); crack(D, x + r.range(-0.6, 0.6), y, Math.PI / 2, W, r.range(0.9, 1.6), r.range(0.45, 0.95), 0.008);
-      const q = r.next();
-      if (q < 0.24) for (let k = 0; k < 4; k++) crack(D, x + r.range(6, W - 6), y + r.range(6, W - 6), r.range(0, TAU), r.range(12, 34), 0.55, 0.55, 0.3);
-      else if (q < 0.34) for (let k = 0; k < 9; k++) crack(D, x + 5, y + 5 + k * (W - 10) / 9, r.range(-0.05, 0.05), W - 10, 0.9, r.range(0.2, 0.42), 0.02);
-      else if (q < 0.75) for (let k = 0; k < 3; k++) crack(L, x + W * 0.25 + k * 6, y + W * 0.3 + k * 2, 0.8, r.range(12, 26), 1.0, 0.8, 0.02);
-      if (r.next() < 0.3) for (let k = 0; k < 12; k++) stamp(D, S, x + r.range(-3, 5), y + r.range(-3, 5), r.range(0.7, 2.1), 0.6);
+      const x = i * W, y = j * W, q = r.next(), p = r.range(0, 0.10) + (q > 0.9 ? 0.14 : 0);
+      for (let b = 0; b < W; b++) for (let a = 0; a < W; a++) F[(y + b) * S + x + a] += p;
+      for (let k = 0; k < W; k += 0.7) { stamp(D, S, x + k, y, 1.15, 0.95); stamp(D, S, x, y + k, 1.15, 0.95); }
+      if (q < 0.10) for (let k = 0; k < 3; k++) crack(D, x + r.range(8, W - 8), y + r.range(8, W - 8), r.range(0, TAU), r.range(12, 34), 0.55, 0.6, 0.2);
+      if (r.next() < 0.10) for (let k = 0; k < 8; k++) stamp(D, S, x + r.range(-2, 4), y + r.range(-2, 4), r.range(0.8, 2.1), 0.6);
     }
-    addNoise(F, S, 9, 0.10, r);
   });
 
   const t = new THREE.DataArrayTexture(out, S, S, N);
@@ -472,6 +432,9 @@ out vec3 vPN;
 #endif
 flat out vec3 vI;
 flat out vec4 vS;            // layer of the material texture, 1 = its u axis stands upright, strength, how much is dirt
+#ifdef K_STATIC
+invariant gl_Position;
+#endif
 vec3 scaledNormal(mat3 m, vec3 n) {
   return normalize(m * (n / max(vec3(dot(m[0], m[0]), dot(m[1], m[1]), dot(m[2], m[2])), vec3(1e-9))));
 }
@@ -520,7 +483,7 @@ void main() {
   #endif
   gl_Position = projectionMatrix * (viewMatrix * w);
 #endif
-  // Every object is hatched in its own direction, as if the page had been turned a little.
+  // Every object gets its own piece of the material.
   float a = (fract(id * 0.61803) - 0.5) * 0.9;
   vI = vec3(mod(id, 256.0) / 255.0, cos(a), sin(a));
 }
@@ -620,6 +583,7 @@ float sunlight(vec3 w, vec3 n, vec2 jitter) {
     vec3 s = (uShadowMat * vec4(w + n * uShadowCfg.z * (1.0 + 1.6 * (1.0 - ndl)), 1.0)).xyz;
     if (all(greaterThan(s, vec3(0.001))) && all(lessThan(s, vec3(0.999)))) {
       float e = uShadowCfg.y;
+      s.z += 0.00055;                                                    // or light creeps in under the foot of every wall
       s.xy += jitter * e;
       if (uShadowCfg.w > 1.5) {
         lit = 0.25 * (textureLod(uShadowMap, vec3(s.xy + vec2(0.9, 0.35) * e, s.z), 0.0)
@@ -640,12 +604,16 @@ float sunlight(vec3 w, vec3 n, vec2 jitter) {
   return lit * smoothstep(0.0, 0.35, ndl) * (0.55 + 0.45 * ndl) * uSunStrength;
 }
 #endif
+float gBeam = 0.0;             // how much of the own torch, and of the sun, arrives here: for highlights
+float gSun = 0.0;
 #ifdef NO_SHADOW
 vec3 gTorch = vec3(0.0);     // light of the own torch, left for the fragment shader to shadow
 #endif
 
-/** Tone of the graphite where hardly any light falls: layer over layer, never quite an even black. */
-float night(float t, float stroke) { return mix(1.0, mix(0.10 + 0.11 * stroke, 1.0, smoothstep(0.0, 0.40, t)), uDark); }
+/** Light 0..1 -> brightness of a white surface on the page: soft shoulder, and the deepest shadow really closes. */
+float tone(float t) { t = clamp(t, 0.0, 1.0); return t * (2.0 - t) * t / (t + 0.012); }
+/** What marks in the air and on walls keep of their colour under light t. */
+float night(float t, float stroke) { return tone(t); }
 
 /** Light of torch i on a surface before shadows; at = where to look that up. The rim is drawn by hand, it bulges a little. */
 float torchOn(int i, vec3 w, vec3 n, float shake, float wrap, out vec3 at) {
@@ -674,11 +642,13 @@ vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
   }
   // Flat faces of a box must never share a tone, or the drawing loses its volume.
   float face = 0.80 + 0.20 * n.y + 0.10 * n.x + 0.05 * n.z;
-  float sky = mix(0.62 + 0.38 * vol.a, uFloor + 0.42 * vol.a * vol.a, uDark);
+  float sky = mix(0.36 + 0.68 * vol.a, uFloor + 0.42 * vol.a * vol.a, uDark);
 #ifdef SIMPLE
-  vec3 L = vec3(uAmbient * face * sky) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+  // No shadow map here: under the open sky a mark takes the sun for granted, or paint would be darker than its wall.
+  vec3 L = vec3(uAmbient * face * sky + (1.0 - uDark) * 0.5 * uSunStrength * smoothstep(0.55, 1.0, vol.a) * max(dot(n, uSunDir), 0.0)) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
 #else
-  vec3 L = vec3(uAmbient * face * sky + sunlight(w, n, jitter)) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+  gSun = sunlight(w, n, jitter);
+  vec3 L = vec3(uAmbient * face * sky) + gSun * vec3(1.06, 1.0, 0.86) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
 #endif
   vec3 hot = vec3(0.0);
   for (int i = 0; i < ${MAX_POINTS}; i++) {
@@ -702,8 +672,6 @@ vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
       float open = 1.0;
       if (at.z > 0.0) {
   #if !defined(SIMPLE)
-        // The strokes themselves fray the edge of the shadow.
-        at.xy += jitter * uTorchTexel * 0.8;
         if (uSpotSoft > 0.5) {
           vec2 a = uTorchTexel * vec2(1.4, 0.55), b = vec2(-a.y, a.x);
           open = 0.2 * (seen(at) + seen(vec3(at.xy + a, at.z)) + seen(vec3(at.xy - a, at.z)) + seen(vec3(at.xy + b, at.z)) + seen(vec3(at.xy - b, at.z)));
@@ -711,7 +679,8 @@ vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
   #endif
           open = seen(at);
       }
-      hot += uSpotCol[0].rgb * (k * open);
+      gBeam = k * open;
+      hot += uSpotCol[0].rgb * gBeam;
     }
   #endif
   }
@@ -726,7 +695,7 @@ vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
     if (k > 0.0) hot += uSpotCol[i].rgb * (at.z < 0.0 ? k : k * seen(at));
   #endif
   }
-  // A lamp held close makes the paper bright, not blank.
+  // A lamp held close makes a wall bright, not blank.
   return L + hot / (1.0 + 0.42 * max(hot.r, hot.g));
 }
 `;
@@ -748,9 +717,11 @@ uniform sampler2D uNoise;
 uniform highp sampler2DArray uGrain;
 uniform float uHatchK;
 uniform float uDetail;
+uniform vec3 uCamPos;
 const vec2 SPAN[8] = vec2[8](${SURFACE_SPAN.map((v) => `vec2(${(1 / v[0]).toFixed(4)}, ${(1 / v[1]).toFixed(4)})`).join(', ')});
-// How hard each material's own marks are pressed, how much the eraser took back, and how rough its shading is.
-const vec3 PRESS[8] = vec3[8](vec3(0.50, 0.34, 0.0), vec3(0.62, 0.40, 0.0), vec3(0.46, 0.24, 0.0), vec3(0.52, 0.30, 0.0), vec3(0.50, 0.50, 0.0), vec3(0.58, 0.34, 0.0), vec3(0.42, 0.0, 0.0), vec3(0.46, 0.62, 0.0));
+// How dark each material's own marks are, how pale its scratches, how much it shines, how tight the highlight is.
+const vec4 PRESS[8] = vec4[8](vec4(0.42, 0.25, 0.05, 12.0), vec4(0.55, 0.30, 0.05, 12.0), vec4(0.40, 0.18, 0.16, 26.0), vec4(0.46, 0.0, 0.22, 34.0),
+  vec4(0.42, 0.40, 0.50, 60.0), vec4(0.50, 0.25, 0.04, 10.0), vec4(0.40, 0.0, 0.02, 8.0), vec4(0.55, 0.0, 0.60, 90.0));
 ${LIGHT_GLSL}
 void main() {
   vec3 n = normalize(vN);
@@ -762,93 +733,111 @@ void main() {
 #else
   vec3 P = vP, H = abs(vPN);
 #endif
-  // Strokes lie in the plane the surface faces most.
-  bool flat_ = H.y > H.x && H.y > H.z;
-  vec2 p = flat_ ? P.xz : (H.x > H.z ? P.zy : P.xy);
-  vec2 lay = p;
-  p = mat2(vI.y, vI.z, -vI.z, vI.y) * p;
+  vec3 V = uCamPos - vW;
+  float dist = length(V);
+  V /= max(dist, 1e-4);
+  float ndv = clamp(abs(dot(n, V)), 0.0, 1.0);
 
-  // Metres per pixel pick the stroke size, so the spacing on the page stays the same at any distance.
-  // Neighbouring sizes are cross-faded; each sample changes size only while it is invisible.
-  vec2 dx = dFdx(p), dy = dFdy(p);
-  float major = max(dot(dx, dx), dot(dy, dy));
-  float l = 0.5 * log2(max(max(abs(dx.x * dy.y - dx.y * dy.x), major * 0.07), 1e-14)) + log2(512.0 * uHatchK);
-  float oe = 2.0 * floor(l * 0.5 + 0.5);
-  float oo = 2.0 * floor(l * 0.5) + 1.0;
-  vec4 h = mix(texture(uHatch, p * exp2(-oo) + 0.37), texture(uHatch, p * exp2(-oe)), smoothstep(0.2, 0.8, 1.0 - abs(l - oe)));
-
-  vec3 L = lightAt(vW, n, (h.ga - 0.4) * 2.2, 0.0);
+  // ---- light: smooth, from real sources; everything else on the page only breaks it up
+  vec3 L = lightAt(vW, n, vec2(0.0), 0.0);
+  // Eyes used to the dark still make out what is within a few steps, by its shape and not by a haze.
+  float side = 0.55 + 0.30 * n.y + 0.20 * n.x - 0.12 * n.z;
+  L += uDark * uFloor * 2.1 * side * (0.22 + 0.78 * exp(-0.16 * dist)) * vec3(1.0, 0.98, 0.94);
+#ifdef K_VIEW
+  // The weapon and the hands always catch a little light from behind the shoulder.
+  L += (0.050 + 0.10 * max(0.0, dot(n, normalize(vec3(0.0, 0.8, 0.0) + V * 0.55)))) * vec3(1.0, 0.97, 0.90);
+#endif
+  // Daylight is that of a heavy sky: only what is really lit comes near to white.
+  L *= mix(0.74, 1.0, uDark);
   float t = dot(L, vec3(0.35, 0.45, 0.2));
-  vec3 warm = clamp(L / max(t, 0.05), 0.42, 1.45);
+  vec3 warm = mix(vec3(1.0), clamp(L / max(t, 0.02), 0.5, 1.5), 0.62);
   t = clamp(t, 0.0, 1.0);
 
-  // ---- what the thing is made of, in true size: courses of brick, grain, pores, joints
+  // ---- what the thing is made of, in true size: courses of brick, grain, joints
+  // Everything lies in the plane the surface faces most.
+  bool flat_ = H.y > H.x && H.y > H.z;
+  vec2 lay = flat_ ? P.xz : (H.x > H.z ? P.zy : P.xy), p = lay;
+  vec2 dx = dFdx(p), dy = dFdy(p);
   int kind = int(vS.x + 0.5);
   if (vS.y > 0.5) lay = lay.yx;
 #ifdef K_STATIC
   if (kind == 3 || kind == 6) lay += vI.yz * 7.31;                       // every board is cut from another tree
   vec2 cell = lay * SPAN[kind];
 #else
-  vec2 cell = (H.y > H.x && H.y > H.z ? P.zx : H.x > H.z ? P.zy : P.yx) * (kind == 6 ? 9.0 : 3.2) * vec2(1.0, kind == 3 ? 2.0 : 1.0) + vI.yz * 3.7;
+  vec2 cell = (flat_ ? P.zx : H.x > H.z ? P.zy : P.yx) * (kind == 6 ? 5.0 : 2.2) * vec2(1.0, kind == 3 ? 2.0 : 1.0) + vI.yz * 3.7;
 #endif
   vec2 mark = texture(uGrain, vec3(cell, vS.x)).rg * vS.z;
-  float soil = 0.0;
+  vec4 press = PRESS[kind];
+  vec3 pig = vC * (1.0 - mark.r * press.x);
+  pig = mix(pig, vec3(0.92), mark.g * press.y);
 #ifdef K_STATIC
   if (uDetail > 0.5) {
-    // Years of damp: broad blotches, and on walls the runs below sills and gutters.
+    // Years of damp: broad soft blotches, and on walls the runs below sills and gutters.
     vec4 b = texture(uNoise, lay * 0.043 + vI.x * 0.7);
     vec4 r = flat_ ? texture(uNoise, lay.yx * 0.19) : texture(uNoise, vec2(lay.x * 0.62, lay.y * 0.028) + 0.31);
-    float damp_ = smoothstep(0.44, 0.78, b.x);
-    soil = (damp_ * 0.45 + smoothstep(0.58, 0.80, r.y) * smoothstep(0.50, 0.72, b.z) * 0.62) * vS.w * vS.z;
-    if (kind == 7 || kind == 3) soil *= 0.55;
+    float soil = (smoothstep(0.40, 0.80, b.x) * 0.55 + smoothstep(0.55, 0.82, r.y) * smoothstep(0.48, 0.74, b.z) * 0.48) * clamp(vS.w, 0.0, 1.0) * vS.z;
+    if (kind == 7 || kind == 3) soil *= 0.5;
+    pig *= 1.0 - soil * vec3(0.36, 0.41, 0.48);
+    press.z *= 1.0 - 0.6 * soil;
   }
 #endif
-  float own = mark.r * PRESS[kind].x * (0.75 + 0.5 * h.a);
+  float shine = tone(t);
+  vec3 c = pig * shine * warm;
 
+  // ---- the grain of the print: dots that lie on the surface. Their size on the page stays the same at any distance:
+  // two neighbouring sizes are cross-faded, and each sample changes size only while it is invisible.
+  float major = max(dot(dx, dx), dot(dy, dy)), area = abs(dx.x * dy.y - dx.y * dy.x);
+  float l = 0.5 * log2(max(area, 1e-14)) + 0.2 * log2(clamp(major / max(area, 1e-14), 1.0, 16.0)) + log2(512.0 * uHatchK);
+  l *= 2.0;                                                              // sizes half an octave apart: dots hardly differ
+  float oe = 2.0 * floor(l * 0.5 + 0.5), oo = 2.0 * floor(l * 0.5) + 1.0, k = smoothstep(0.25, 0.75, 1.0 - abs(l - oe));
+  float s = mix(textureLod(uHatch, p * exp2(-0.5 * oo) + 0.37, 0.0).r, textureLod(uHatch, p * exp2(-0.5 * oe), 0.0).r, k);
+  s = 0.5 + (s - 0.5) * inversesqrt(k * k + (1.0 - k) * (1.0 - k));
+  // The darker it gets the smaller the specks of light. Full light and full black stay clean, and so does what is seen
+  // so flatly that the dots would run into lines.
+  float body = dot(c, vec3(0.30, 0.55, 0.15));
+  float cut = mix(0.66, 0.24, smoothstep(0.02, 0.55, body));
+  float on = smoothstep(cut - 0.26, cut + 0.26, s), low = 0.79;
+  float grain = smoothstep(0.012, 0.07, body) * (1.0 - 0.94 * smoothstep(0.24, 0.62, body)) * (1.0 - smoothstep(2.5, 6.5, major / max(area, 1e-14)));
 #ifdef K_INSTANCED
-  // Figures: pressed hard, only the lit side lets a little paper through.
-  float cover = 0.90 + 0.10 * h.a;
-  vec3 pig = mix(vec3(1.0), vC, cover);
-  float g = (h.r * 0.5 + h.b * 0.35) * (1.0 - 0.55 * t) + 0.18 * (1.0 - t) + 0.20 * own;
-  vec3 c = pig * (1.0 - 0.75 * min(g, 1.0)) * mix(vec3(1.0), warm, 0.5 * t);
-  // In the dark a figure is a hole in the drawing until light finds it.
-  oColor = vec4(c * night(t, h.r * 0.6), mix(1.0, smoothstep(0.02, 0.22, t), uDark));
-  oNormal = vec4(n * 0.25 + 0.5, vI.x);
+  grain *= 0.45;
+#endif
+#ifdef K_VIEW
+  grain *= 0.42;
+#endif
+  c *= mix(1.0, mix(low, (1.0 - low * cut) / (1.0 - cut), on), grain);
+
+  // ---- highlights
+  float edge = 1.0 - ndv, gloss = press.z * vS.z * (1.0 - 0.8 * mark.r);
+#if defined(K_VIEW)
+  gloss = 0.40;
+  edge *= edge * edge;
+  c += vec3(1.0, 0.95, 0.85) * (0.10 + 0.5 * shine) * edge * 0.55;
+#elif defined(K_INSTANCED)
+  // A thin rim keeps figures apart from what is behind them.
+  c += vec3(1.0, 0.95, 0.86) * edge * edge * edge * (0.03 + 0.34 * shine);
 #else
-  // Coloured pencil: streaky, light where the light is strong, with bare paper between the strokes.
-  float cover = clamp((0.34 + 0.62 * h.a) * (1.06 - 0.34 * t), 0.0, 1.0);
-  vec3 pig = mix(vec3(1.0), vC, cover);
-  pig *= 1.0 - own * vec3(0.80, 0.80, 0.76);
-  pig = mix(pig, vec3(0.97), mark.g * PRESS[kind].y * (0.35 + 0.65 * t));
-  // Graphite: more layers of crossing strokes the darker it gets, over a faint smudge.
-  float g1 = h.r * (1.0 - smoothstep(0.54, 0.86, t));
-  float g2 = h.g * (1.0 - smoothstep(0.34, 0.64, t));
-  float g3 = h.b * (1.0 - smoothstep(0.10, 0.34, t));
-  float dirt = soil * (0.30 + 0.70 * h.g);
-  float g = 1.0 - (1.0 - 0.56 * g1) * (1.0 - 0.47 * g2) * (1.0 - 0.66 * g3) * (1.0 - 0.40 * dirt);
-  if (uDetail > 0.5) {
-    // A sharper pencil between the broad strokes: half as wide, laid across them, denser in the shade.
-    float even = smoothstep(0.2, 0.8, 1.0 - abs(l - oe));
-    vec2 s = vec2(p.y, -p.x) * 2.17 + 0.19;
-    float fine = uDetail > 1.5 ? mix(texture(uHatch, s * exp2(-oo)).r, texture(uHatch, s * exp2(-oe)).r, even) : mix(0.26, texture(uHatch, s * exp2(-oe)).r, even);
-    g = 1.0 - (1.0 - g) * (1.0 - fine * mix(0.30, 0.13, t));
+  edge *= edge; edge *= edge;
+  c += L * edge * gloss * 0.55;
+#endif
+#ifndef SIMPLE
+  if (gBeam > 0.002) {
+    vec3 h = normalize(normalize(uSpotPos[0].xyz - vW) + V);
+    c += uSpotCol[0].rgb * (min(gBeam, 1.5) * gloss * 0.55 * pow(max(dot(n, h), 0.0), press.w));
   }
-  g = 1.0 - (1.0 - g) * (1.0 - 0.34 * (1.0 - t) * (1.0 - t));
-  vec3 lead = mix(vec3(1.0), vec3(0.20, 0.20, 0.235), g);
-  // A blue pencil laid over the shadows, so sunlit paper looks warm next to them. Strong colours keep their hue.
-  float grey = 1.0 - min(1.0, 1.6 * (max(vC.r, max(vC.g, vC.b)) - min(vC.r, min(vC.g, vC.b))));
-  lead *= mix(vec3(1.0), vec3(0.880, 0.915, 0.970), (1.0 - smoothstep(0.38, 0.90, t)) * grey);
-  vec3 c = pig * lead * mix(vec3(1.0), warm, mix(0.55, 0.46, uDark) * t) * night(t, max(h.r, h.b));
-  oColor = vec4(c, mix(1.0, smoothstep(0.02, 0.22, t), uDark));
-  #ifdef K_STATIC
-  // The glass of a lamp shines by itself: bare paper while it burns, grey glass when it is out.
-  if (vS.w < 0.0) oColor = vec4(mix(c, vec3(1.0, 0.995, 0.955), smoothstep(0.0, 0.5, -vS.w)), max(oColor.a, min(1.0, -vS.w * 2.0)));
-  #endif
-  #ifdef K_VIEW
+  if (gSun > 0.002) c += vec3(1.0, 0.95, 0.82) * (gSun * gloss * 1.4 * pow(max(dot(n, normalize(uSunDir + V)), 0.0), press.w));
+#endif
+
+#ifdef K_STATIC
+  // The glass of a lamp shines by itself; when it is out it is grey glass.
+  if (vS.w < 0.0) c = mix(c, vec3(1.0, 0.985, 0.92), smoothstep(0.0, 0.5, -vS.w));
+#endif
+  oColor = vec4(c, 1.0);
+#if defined(K_INSTANCED)
+  oNormal = vec4(n * 0.25 + 0.5, vI.x);
+#elif defined(K_VIEW)
   oNormal = vec4(n * 0.375 + 0.5, vI.x);
-  #else
+#else
   oNormal = vec4(n * 0.5 + 0.5, vI.x);
-  #endif
 #endif
 }
 `;
@@ -889,20 +878,21 @@ export const sketchMaterials = () => [...cache.values()];
 
 const SHAPES = {
   solid: 'vec4 ink(vec2 uv, vec4 color, vec4 data) { return color; }',
-  // Pencil-dust cloud: scribbled loops, a loose contour and paper-coloured body. data.x = life.
+  // Cloud: soft rounded lobes, darker towards the ground, a thin contour. data.x = life.
   puff: `vec4 ink(vec2 uv, vec4 color, vec4 data) {
     vec2 q = uv * 2.0 - 1.0;
     float a = atan(q.y, q.x);
     vec4 n = noiseTex(vec2(cos(a), sin(a)) * 0.045 + data.y * 7.3 + data.x * 0.05);
-    vec4 m = noiseTex(q * 0.09 + data.y * 3.1 + vec2(0.0, uBoil * 0.013));
+    vec4 m = noiseTex(q * 0.09 + data.y * 3.1);
     // Rounded lobes that meet in sharp notches, like a cloud drawn in one go.
     float lobes = abs(sin(a * 3.0 + data.y * 20.0 + 3.0 * n.y)) * 0.65 + abs(sin(a * 5.0 - data.y * 31.0 + 4.0 * n.x)) * 0.35;
     float edge = 0.60 + 0.24 * lobes + 0.24 * (n.x - 0.5) + 0.05 * (m.x - 0.5);
     float r = length(q);
     float body = 1.0 - smoothstep(edge - 0.10, edge, r);
-    float line = 1.0 - smoothstep(0.02, 0.06, abs(r - edge + 0.05));
-    float s = hatchTex(q * 0.42 + data.y * 5.0).r * smoothstep(-0.5, 0.7, dot(q, vec2(0.5, -0.75)) + 0.5 * (m.y - 0.5));
-    return vec4(mix(color.rgb, color.rgb * 0.28, max(line * 0.75, s * 0.6)), color.a * body);
+    float line = 1.0 - smoothstep(0.012, 0.034, abs(r - edge + 0.04));
+    float s = smoothstep(-0.7, 0.8, dot(q, vec2(0.5, -0.75)) + 0.6 * (m.y - 0.5));
+    s *= 0.75 + 0.5 * smoothstep(0.35, 0.65, hatchTex(q * 0.42 + data.y * 5.0).r);
+    return vec4(mix(color.rgb, color.rgb * 0.30, max(line * 0.7, s * 0.55)), color.a * body);
   }`,
   // Star-shaped scribble flash, redrawn at the boil rate.
   burst: `vec4 ink(vec2 uv, vec4 color, vec4 data) {
@@ -936,12 +926,11 @@ const SHAPES = {
     float ring = (1.0 - smoothstep(0.015, 0.05, abs(r - 0.42 - 0.16 * (n - 0.5)))) * step(0.42, noiseTex(vec2(a * 0.31831, data.y)).y);
     return vec4(color.rgb, max(hole, max(ray, ring * 0.7)) * color.a);
   }`,
-  // Scribbled contact shadow.
+  // Soft contact shadow.
   blob: `vec4 ink(vec2 uv, vec4 color, vec4 data) {
     vec2 q = uv * 2.0 - 1.0;
     float k = 1.0 - smoothstep(0.35, 1.0, length(q) + 0.3 * (noiseTex(q * 0.1 + data.y).x - 0.5));
-    float s = hatchTex(q * 0.16 + data.y * 3.0).r;
-    return vec4(color.rgb, color.a * k * (0.35 + 0.65 * s));
+    return vec4(color.rgb * 0.5, color.a * k * k * 0.85);
   }`,
   // Broken speed line, brightest at the head (uv.x = 1).
   dash: `vec4 ink(vec2 uv, vec4 color, vec4 data) {
@@ -961,8 +950,7 @@ const SHAPES = {
     vec2 q = abs(vN.x) > abs(vN.z) ? vW.zy : vW.xy;
     float d = (q.x + q.y) * 0.9;
     float band = smoothstep(0.60, 0.64, noiseTex(vec2(d * 0.11, 0.3)).x);
-    float s = hatchTex(q * 0.7).r;
-    return vec4(mix(color.rgb, vec3(1.0), band * 0.7), color.a * (0.16 + 0.34 * band + 0.42 * s * (1.0 - band)));
+    return vec4(mix(color.rgb * 0.8, vec3(1.0), band * 0.6), color.a * (0.14 + 0.22 * band));
   }`,
 };
 
@@ -1042,7 +1030,7 @@ void main() {
   vEye = uCamPos - w;
 #if defined(I_BILLBOARD) || defined(I_STREAK)
   vLit = vTorch = vec3(0.0);
-  if (uDark > 0.001) { vLit = lightAt(w, normalize(vEye), vec2(0.0), 1.0); vTorch = gTorch; }
+  { vLit = lightAt(w, normalize(vEye), vec2(0.0), 1.0); vTorch = gTorch; }
 #endif
   gl_Position = projectionMatrix * (viewMatrix * vec4(w, 1.0));
 #ifdef I_DECAL
@@ -1078,7 +1066,7 @@ uniform sampler2D uMap;
 uniform vec2 uCells;
 #endif
 vec4 noiseTex(vec2 p) { return textureLod(uNoise, p, 0.0); }
-vec4 hatchTex(vec2 p) { return texture(uHatch, p); }
+vec4 hatchTex(vec2 p) { return vec4(0.12 + 0.6 * texture(uHatch, p).r); }
 float hash1(float x) { return fract(sin(x * 91.345) * 47453.545); }
 ${shape}
 void main() {
@@ -1106,13 +1094,13 @@ void main() {
 #if defined(I_BILLBOARD) || defined(I_STREAK)
   // Fire shines, dust and smoke only show what falls on them.
   if (glow < 0.0) glow = smoothstep(0.30, 0.55, c.r - c.b);
-  if (uDark > 0.001 && glow < 1.0) {
+  if (glow < 1.0) {
     vec3 L = vLit + vTorch * spotOpen(0, vW);
     float t = dot(L, vec3(0.35, 0.45, 0.2));
-    c.rgb *= mix(mix(vec3(1.0), clamp(L / max(t, 0.05), 0.42, 1.45), 0.7 * uDark) * night(t, 0.5), vec3(1.0), glow);
+    c.rgb *= mix(mix(vec3(1.0), clamp(L / max(t, 0.05), 0.42, 1.45), 0.6) * night(t, 0.5), vec3(1.0), glow);
   }
 #else
-  if (uDark > 0.001) {
+  {
     if (glow < 0.0) glow = smoothstep(0.30, 0.45, sat);
     vec3 n = normalize(vN);
   #ifdef I_PALE
@@ -1121,8 +1109,8 @@ void main() {
   #else
     vec3 L = lightAt(vW, dot(n, vEye) < 0.0 ? -n : n, vec2(0.0), 0.0);
     float t = dot(L, vec3(0.35, 0.45, 0.2));
-    vec3 tint = mix(vec3(1.0), clamp(L / max(t, 0.05), 0.42, 1.45), 0.7 * uDark);
-    c.rgb *= mix(tint * night(t, 0.5) * mix(1.0, 0.45 + 0.55 * min(t * 1.6, 1.0), uDark), vec3(1.0), glow);
+    vec3 tint = mix(vec3(1.0), clamp(L / max(t, 0.05), 0.42, 1.45), 0.6);
+    c.rgb *= mix(tint * night(t, 0.5), vec3(1.0), glow);
   #endif
   }
 #endif

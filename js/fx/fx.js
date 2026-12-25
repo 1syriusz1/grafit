@@ -505,7 +505,7 @@ vec4 ink(vec2 uv, vec4 color, vec4 data) {
   } else {
     vec2 boil = noiseTex(q * 0.13 + data.y * 7.1 + uBoil * 0.0371).xy - 0.5;
     vec4 t = cellTex(uv + boil * 0.06, cell);
-    float gone = data.x, h = t.g, th = 0.16, lead = t.r * press;
+    float gone = data.x, h = t.g, th = 0.16, lead = t.r * press * 0.4;
     if (gone > 0.002) {
       h *= 1.0 - 0.45 * smoothstep(0.12, 0.5, length(q)) * min(1.0, gone * 2.0);
       th += gone * (0.32 + 1.55 * noiseTex(q * 0.21 + data.y * 3.3).y);

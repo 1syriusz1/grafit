@@ -1,11 +1,14 @@
 // The way round for networks that refuse direct connections (mobile data, offices, schools): both sides talk to a public
-// message broker (MQTT 3.1.1 over a secure WebSocket) and it passes the packets on. Slower than a direct link, but it
-// needs nothing except an ordinary web connection. RelayConn looks to net.js like a PeerJS connection.
+// server and it passes the packets on. Slower than a direct link, but it needs nothing except an ordinary web connection.
+// First choice is our own room server (worker/index.js on Cloudflare), the spare one a public message broker (MQTT 3.1.1
+// over a secure WebSocket). RelayConn looks to net.js like a PeerJS connection.
 //
 // Topics: <base>h is read by the host, <base><guest id> by one guest. The base is a hash of the room code.
 // Frame to the host: 8 characters guest id, 1 byte kind, payload. Frame to a guest: 1 byte kind, payload.
 
+const SERVER = '';                       // wss://<worker>.workers.dev/relay/  empty: only the broker is used
 const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const SPARE_MS = 3500;                   // a guest who hears nothing from our server by then also asks at the broker
 const HELLO = 0, TEXT = 1, STATE = 2, BYE = 3, OK = 4, ACK = 5;
 const RESEND = 350, STATE_MS = 32, MAX_AHEAD = 200;
 
@@ -18,10 +21,41 @@ export async function relayBase(code) {
   return 'grafit-p/' + Array.from(h.subarray(0, 10), (v) => v.toString(16).padStart(2, '0')).join('') + '/';
 }
 
+/** Our own room server. send(to, frame): the host names a guest, for a guest `to` is null. */
+class Server {
+  constructor(room, id, onMessage) {
+    this.url = SERVER + room + (id ? '?role=g&id=' + id : '?role=h'); this.host = !id; this.onMessage = onMessage;
+    this.ready = false; this.dead = false; this.tries = 0; this.onReady = null;
+    this._open();
+    this.ping = setInterval(() => { if (this.ready) this.ws.send('ping'); }, 25000);
+  }
+  _open() {
+    if (this.dead) return;
+    const ws = this.ws = new WebSocket(this.url);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { this.ready = true; this.tries = 0; if (this.onReady) this.onReady(); };
+    ws.onclose = (e) => {
+      if (this.ws !== ws) return;
+      this.ready = false;
+      if (!this.dead && e.code !== 4000) setTimeout(() => this._open(), Math.min(8000, 500 << Math.min(4, this.tries++)));
+    };
+    ws.onmessage = (e) => { if (e.data instanceof ArrayBuffer) this.onMessage(new Uint8Array(e.data)); };
+  }
+  send(to, f) {
+    if (!this.ready || this.ws.readyState !== 1) return;
+    if (!to) { this.ws.send(f); return; }
+    const out = new Uint8Array(8 + f.length);
+    out.set(enc.encode(to)); out.set(f, 8);
+    this.ws.send(out);
+  }
+  get backlog() { return this.ws ? this.ws.bufferedAmount : 0; }
+  close() { this.dead = true; this.ready = false; clearInterval(this.ping); const ws = this.ws; setTimeout(() => { try { ws.close(); } catch { /* already closed */ } }, 200); }
+}
+
 /** The little of MQTT that is needed: connect, subscribe, publish without receipt, keep alive, come back after a break. */
 class Broker {
-  constructor(topic, onMessage) {
-    this.topic = topic; this.onMessage = onMessage; this.ready = false; this.dead = false; this.tries = 0;
+  constructor(base, id, onMessage) {
+    this.base = base; this.id = id; this.topic = base + (id || 'h'); this.onMessage = onMessage; this.ready = false; this.dead = false; this.tries = 0;
     this.onReady = null;
     this._open();
     this.ping = setInterval(() => { if (this.ready) this.ws.send(new Uint8Array([0xc0, 0])); }, 20000);
@@ -60,6 +94,12 @@ class Broker {
       }
       i = j + len;
     }
+  }
+  send(to, f) {
+    if (to) { this.publish(this.base + to, f); return; }
+    const out = new Uint8Array(8 + f.length);
+    out.set(enc.encode(this.id)); out.set(f, 8);
+    this.publish(this.base + 'h', out);
   }
   publish(topic, payload) {
     if (!this.ready || this.ws.readyState !== 1) return false;
@@ -116,55 +156,66 @@ export class RelayConn {
   close() { if (this.open) { this.post(BYE, new Uint8Array(0)); this._end(); } }
 }
 
-const frame = (head, kind, body) => { const f = new Uint8Array(head.length + 1 + body.length); f.set(head); f[head.length] = kind; f.set(body, head.length + 1); return f; };
+const NONE = new Uint8Array(0);
+const frame = (kind, body) => { const f = new Uint8Array(1 + body.length); f[0] = kind; f.set(body, 1); return f; };
+const roomOf = (base) => base.slice(9, -1);          // 'grafit-p/<20 hex digits>/'
 
-/** Host side: answers everybody who knocks. onConn(conn) returns false to refuse. */
+/** Host side: answers everybody who knocks, at both servers. onConn(conn) returns false to refuse. */
 export class RelayHost {
-  constructor(onConn) { this.onConn = onConn; this.conns = new Map(); this.closed = false; }
+  constructor(onConn) { this.onConn = onConn; this.conns = new Map(); this.lines = []; this.closed = false; }
   async start(code) {
     const base = await relayBase(code);
     if (this.closed) return;
-    const none = new Uint8Array(0);
-    this.broker = new Broker(base + 'h', (d) => {
+    if (SERVER) this._line((read) => new Server(roomOf(base), '', read));
+    this._line((read) => new Broker(base, '', read));
+  }
+  _line(make) {
+    const line = make((d) => {
       if (d.length < 9) return;
       const id = dec.decode(d.subarray(0, 8)), kind = d[8];
       if (!/^[a-z2-7]{8}$/.test(id)) return;
-      let c = this.conns.get(id);
-      if (kind === HELLO) {
-        const topic = base + id, post = (k, b) => this.broker.publish(topic, frame(none, k, b));
-        if (!c) {
-          c = new RelayConn(post, () => this.broker.backlog, () => this.conns.delete(id));
-          this.conns.set(id, c);
-          post(OK, none);
-          if (this.onConn(c) === false) c.close();
-        } else post(OK, none);
-      } else if (c) c.receive(kind, d.subarray(9));
+      const c = this.conns.get(id);
+      if (kind !== HELLO) { if (c && c.line === line) c.receive(kind, d.subarray(9)); return; }
+      if (c) { if (c.line === line) line.send(id, frame(OK, NONE)); return; }
+      const n = new RelayConn((k, b) => line.send(id, frame(k, b)), () => line.backlog, () => this.conns.delete(id));
+      n.line = line;
+      this.conns.set(id, n);
+      line.send(id, frame(OK, NONE));
+      if (this.onConn(n) === false) n.close();
     });
+    this.lines.push(line);
   }
-  close() { this.closed = true; const b = this.broker; for (const c of [...this.conns.values()]) c.close(); if (b) b.close(); }
+  close() { this.closed = true; for (const c of [...this.conns.values()]) c.close(); for (const l of this.lines) l.close(); }
 }
 
 /** Guest side: resolves with an open RelayConn. abort() gives up. */
 export function relayJoin(code) {
-  let broker = null, timer = 0, over = false;
+  const lines = [];
+  let timer = 0, spare = 0, over = false;
+  const stop = () => { clearInterval(timer); clearTimeout(spare); };
   const promise = new Promise((ok) => {
     relayBase(code).then((base) => {
       if (over) return;
-      const id = newId(8), head = enc.encode(id), none = new Uint8Array(0);
       let conn = null;
-      const post = (k, b) => broker.publish(base + 'h', frame(head, k, b));
-      broker = new Broker(base + id, (d) => {
-        if (!d.length) return;
-        if (d[0] === OK) {
-          if (conn || over) return;
-          clearInterval(timer);
-          conn = new RelayConn(post, () => broker.backlog, () => broker.close());
+      const line = (make) => {
+        // An id of its own for every line, so that the host can never mix the two up.
+        const id = newId(8), l = make(id, (d) => {
+          if (!d.length) return;
+          if (conn) { if (conn.line === l) conn.receive(d[0], d.subarray(1)); return; }
+          if (d[0] !== OK || over) return;
+          stop();
+          conn = new RelayConn((k, b) => l.send(null, frame(k, b)), () => l.backlog, () => l.close());
+          conn.line = l;
+          for (const o of lines) if (o !== l) { o.send(null, frame(BYE, NONE)); o.close(); }
           ok(conn);
-        } else if (conn) conn.receive(d[0], d.subarray(1));
-      });
-      broker.onReady = () => { if (!conn) post(HELLO, none); };
-      timer = setInterval(() => { if (!conn && broker.ready) post(HELLO, none); }, 1500);
+        });
+        l.onReady = () => { if (!conn) l.send(null, frame(HELLO, NONE)); };
+        lines.push(l);
+      };
+      const broker = () => line((id, read) => new Broker(base, id, read));
+      if (SERVER) { line((id, read) => new Server(roomOf(base), id, read)); spare = setTimeout(broker, SPARE_MS); } else broker();
+      timer = setInterval(() => { for (const l of lines) if (!conn && l.ready) l.send(null, frame(HELLO, NONE)); }, 1500);
     });
   });
-  return { promise, abort() { over = true; clearInterval(timer); if (broker) broker.close(); } };
+  return { promise, abort() { over = true; stop(); for (const l of lines) l.close(); } };
 }

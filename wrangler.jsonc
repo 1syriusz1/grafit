@@ -1,0 +1,9 @@
+{
+  // Cloudflare: the relay for difficult networks (worker/index.js) plus a second copy of the game itself.
+  "name": "grafit",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": ".", "binding": "ASSETS", "run_worker_first": ["/relay/*"] },
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+}

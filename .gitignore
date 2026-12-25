@@ -2,3 +2,5 @@
 *.log
 Thumbs.db
 desktop.ini
+.wrangler/
+node_modules/

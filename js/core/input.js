@@ -21,7 +21,7 @@ export class Input {
       if (!this.enabled || isTyping()) return;
       // The game uses these; the browser must not scroll, change focus or open menus.
       if (this.locked || e.code === 'Tab' || e.code === 'Space') {
-        if (!(e.ctrlKey && (e.code === 'KeyR' || e.code === 'KeyW')) && !/^F\d+$/.test(e.code)) e.preventDefault();
+        if (!/^F\d+$/.test(e.code)) e.preventDefault();
       }
       if (e.repeat) return;
       this.keys.add(e.code);
@@ -38,7 +38,7 @@ export class Input {
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('mousedown', (e) => {
       if (!this.enabled) return;
-      if (!this.locked) { this.lock(); return; }
+      if (!this.locked) { this.immerse(); this.lock(); return; }
       e.preventDefault();
       const code = 'Mouse' + e.button;
       this.keys.add(code); this.hits.add(code);
@@ -75,6 +75,18 @@ export class Input {
       }
     }
   }
+  /**
+   * Fullscreen with the keyboard captured. Crouching sits on Ctrl, and Ctrl+W would close the tab: only in fullscreen
+   * does the browser hand such keys to the page. Needs a click; without it (or in Firefox and Safari) the page still asks before closing.
+   */
+  async immerse() {
+    if (!this.settings.fullscreen || window !== window.top) return;
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+      if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock(['ControlLeft', 'ControlRight', 'KeyW', 'KeyT', 'KeyN', 'KeyQ', 'Tab']);
+    } catch { /* refused: the match goes on in the window */ }
+  }
+
   unlock() { clearTimeout(this._retry); this._retry = 0; if (document.pointerLockElement) document.exitPointerLock(); }
 
   down(action) { return this.keys.has(this.settings.binds[action]); }

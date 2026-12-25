@@ -42,7 +42,7 @@ const near = (a, b, e) => Math.abs(a - b) <= e;
 let a = make(); run(a, 1, {});
 check('stoi na podłodze', near(a.body.y, 0, 0.01) && a.body.grounded, a.body.y.toFixed(3));
 a = make(); run(a, 1.2, { mz: 1 }); check('trucht do przodu idzie w -Z', a.body.z < -2.5 && near(a.body.x, 0, 0.01), a.speed2d().toFixed(2) + ' m/s');
-a = make(); a.body.x = -6; a.body.z = 15; run(a, 1.6, { mz: 1, sprint: true }); check('sprint', a.speed2d() > 5 && a.speed2d() < 6.2, a.speed2d().toFixed(2) + ' m/s');
+a = make(); a.body.x = -6; a.body.z = 15; run(a, 1.6, { mz: 1, sprint: true }); check("biegania nie ma", a.speed2d() > 3.3 && a.speed2d() < 4 && a.sprint === 0, a.speed2d().toFixed(2) + ' m/s');
 a = make(); run(a, 1, { mx: 1 }); check('strafe w prawo idzie w +X', a.body.x > 2, a.body.x.toFixed(2));
 let top = 0; a = make(); run(a, 0.9, { jump: true, each: (q) => { top = Math.max(top, q.body.y); } }); check('skok', top > 0.4 && top < 0.6, top.toFixed(2) + ' m');
 for (const hz of [30, 60, 240]) { top = 0; a = make(); run(a, 0.9, { jump: true, each: (q) => { top = Math.max(top, q.body.y); } }, hz); check(`skok przy ${hz} Hz`, top > 0.38 && top < 0.62, top.toFixed(2) + ' m'); }
@@ -76,7 +76,7 @@ for (const id of WEAPON_IDS) {
 const steps = (cmd) => { const heard = []; const q = new Actor(1, 'local', { name: 'T', color: '#000', team: 1, loadout }, w, new Proxy({}, { get: (_, k) => (...x) => { if (k === 'onStep') heard.push(x[1]); } })); q.spawn(-6, 0, 15, 0); run(q, 2.2, cmd); return heard.slice(2).reduce((m, v) => Math.max(m, v), 0); };
 {
   const sprint = steps({ mz: 1, sprint: true }), jog = steps({ mz: 1 }), aim = steps({ mz: 1, ads: true }), walk = steps({ mz: 1, walk: true }), low = steps({ mz: 1, crouch: true });
-  check('głośność kroków: bieg > trucht > celowanie > kucanie > cichy chód', sprint > 0.95 && jog < 0.72 && jog > 0.5 && aim < 0.25 && low < aim && walk < 0.115 && walk < low, [sprint, jog, aim, low, walk].map((v) => v.toFixed(2)).join(' '));
+  check('głośność kroków: chód > celowanie > kucanie > skradanie', Math.abs(sprint - jog) < 0.02 && jog < 0.8 && jog > 0.5 && aim < 0.25 && low < aim && walk < 0.115 && walk < low, [sprint, jog, aim, low, walk].map((v) => v.toFixed(2)).join(' '));
   check('prawo głośności: ciągłe, rosnące, znane z samej prędkości', stepLoudness(9, 0) === 1 && stepLoudness(0.9, 1) < 0.08 && Array.from({ length: 80 }, (_, i) => i * 0.1).every((v) => { const d = stepLoudness(v + 0.1, 0) - stepLoudness(v, 0); return d >= 0 && d < 0.05; }));
 }
 {

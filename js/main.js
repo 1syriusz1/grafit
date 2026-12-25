@@ -171,14 +171,14 @@ async function boot() {
   };
 
   let lastSolo = null;
-  bus.on('ui:play', (c) => { audio.unlock(); lastSolo = c; startSolo(c); });
+  bus.on('ui:play', (c) => { audio.unlock(); input.immerse(); lastSolo = c; startSolo(c); });
   bus.on('ui:host', (c) => enter(() => lobby.host(c || {})));
   bus.on('ui:join', (c) => enter(() => lobby.join(c && c.code)));
   bus.on('ui:config', (c) => lobby.setCfg(c));
-  bus.on('ui:ready', (on) => lobby.setReady(on));
+  bus.on('ui:ready', (on) => { if (on) input.immerse(); lobby.setReady(on); });
   bus.on('ui:kick', (id) => lobby.kick(id));
-  bus.on('ui:start', (c) => { lobby.setCfg(c); lobby.start(); });
-  bus.on('ui:resume', () => { if (menu || game.phase === 'matchEnd') return; paused = false; ui.showPause(false); input.enabled = true; input.lock(); });
+  bus.on('ui:start', (c) => { input.immerse(); lobby.setCfg(c); lobby.start(); });
+  bus.on('ui:resume', () => { if (menu || game.phase === 'matchEnd') return; paused = false; ui.showPause(false); input.enabled = true; input.immerse(); input.lock(); });
   // From a match: back to the main menu. From the room or a pending connection: only the network closes.
   bus.on('ui:leave', () => { if (menu) { lobby.leave(); guardOff(); } else toMenu(); });
   bus.on('ui:rematch', () => { if (!lobby.active) { if (lastSolo) startSolo(lastSolo); } else if (lobby.isHost()) lobby.end(); });
@@ -202,7 +202,7 @@ async function boot() {
   // Esc without a captured mouse: the interface calls preventDefault() whenever it uses the key itself.
   addEventListener('keydown', (e) => { if (e.code === 'Escape' && !e.defaultPrevented && !input.locked) pause(); });
   addEventListener('resize', () => renderer.resize());
-  addEventListener('beforeunload', (e) => { if (lobby.busy) e.preventDefault(); });
+  addEventListener('beforeunload', (e) => { if (lobby.busy || (!menu && game.running && game.phase !== 'matchEnd')) e.preventDefault(); });
   // Say goodbye on the way out, so nobody has to wait for a timeout.
   addEventListener('pagehide', () => { if (lobby.active) lobby.leave(); });
   addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });

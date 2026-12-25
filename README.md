@@ -59,16 +59,17 @@ dodatków. Każda część coś daje i coś zabiera, więc żadna nie jest obowi
 - Strzelacie farbą. Kulka zostawia plamę w kolorze strzelca na ścianach i na ludziach.
 - W ciemności boty widzą tylko to, co oświetlone, bliskie albo głośne. Twoja latarka działa w obie strony:
   pokazuje drogę i pokazuje ciebie. Zdradza cię też błysk strzału, chyba że masz tłumik.
-- Cichy chód (Alt) słychać dopiero z paru kroków. Trucht niesie się na pół piętra, bieg jeszcze dalej.
+- Skradanie (Shift) jest całkiem bezgłośne, ale wolne. Zwykły chód niesie się na pół piętra. Biegania nie ma.
+- Mecz włącza pełny ekran, żeby Ctrl+W (kucanie i krok w przód) nie zamknęło karty w Chromie i Edge'u.
 - Seria trzyma się celu tylko wtedy, gdy broń jest pewnie złożona: celujesz, stoisz albo kucasz. W biegu lufa ucieka.
 
 ## Sterowanie
 
 | Klawisz | Działanie |
 | --- | --- |
-| WASD, Shift, Alt | ruch, bieg, cichy chód |
+| WASD, Shift | chodzenie, bezgłośne skradanie |
 | Spacja | skok, a przy przeszkodzie wspinanie |
-| C | kucanie |
+| Ctrl | kucanie |
 | Q / E | wychylenie w lewo / w prawo |
 | Myszka: lewy, prawy | strzał, celowanie |
 | R, T | przeładowanie, sprawdzenie magazynka |

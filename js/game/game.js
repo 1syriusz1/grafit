@@ -563,6 +563,7 @@ export class Game {
     if (!m || !a.alive) return;
     const b = a.body, was = b.grounded;
     b.x = pose[0]; b.y = pose[1]; b.z = pose[2]; a.yaw = wrapAngle(pose[3]); a.pitch = pose[4];
+    a.sneak = !!m.sneak;
     b.vx = pose[5]; b.vy = pose[6]; b.vz = pose[7]; a.crouch = pose[8]; a.lean = pose[9]; a.ads = pose[10]; a.sprint = pose[11];
     b.grounded = m.grounded; b.height = lerp(1.78, 1.15, a.crouch);
     const id = WEAPON_IDS[m.weapon] || 'szpak';
@@ -613,6 +614,8 @@ export class Game {
   /** loud: stepLoudness(). A sneak stays a sneak: what the ear gets falls off as steeply as what the bots get. */
   onStep(a, loud) {
     const b = a.body, own = a === this.local, mat = b.groundMat || 'concrete';
+    // Sneaking makes no sound at all, neither for headphones nor for bots; only the body still feels the step.
+    if (a.sneak) { if (own) { this.player.onStep(loud); this.viewmodel.footstep(loud); } return; }
     STEP.reach = earReach(loud) * (FLOOR_LOUD[mat] || 1); STEP.id = a.id;
     STEP.gait = a.crouch > 0.5 ? 1 : loud < 0.12 ? 0 : loud < 0.62 ? 2 : 3;
     this.audio.footstep(mat, b.x, b.y, b.z, loud, own, STEP);

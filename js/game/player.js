@@ -109,11 +109,9 @@ export class Player {
     c.mz = live ? (i.down('forward') ? 1 : 0) - (i.down('back') ? 1 : 0) : 0;
     c.jump = live && (i.down('jump') || i.pressed('jump'));
     c.walk = live && i.down('walk');
-    c.sprint = live && i.down('sprint');
     this._tread(dt, a, c);
     if (s.toggleCrouch) {
       if (live && i.pressed('crouch')) this.crouchOn = !this.crouchOn;
-      if (this.crouchOn && live && c.sprint && c.mz > 0) this.crouchOn = false;
       if (this.crouchOn && live && i.pressed('jump')) { this.crouchOn = false; c.jump = false; }
       c.crouch = this.crouchOn;
     } else c.crouch = live && i.down('crouch');
@@ -122,7 +120,6 @@ export class Player {
     if (s.toggleLean) {
       if (live && i.pressed('leanL')) this.leanOn = this.leanOn === -1 ? 0 : -1;
       if (live && i.pressed('leanR')) this.leanOn = this.leanOn === 1 ? 0 : 1;
-      if (c.sprint && c.mz > 0) this.leanOn = 0;
     } else this.leanOn = (r ? 1 : 0) - (l ? 1 : 0);
     // Weight has to shift before the torso can follow: a short ramp takes the jerk out of both ends of a lean.
     // Holding the walk key, the body goes round the corner a hand's breadth at a time.
@@ -153,7 +150,7 @@ export class Player {
     }
     c.yaw = this.aimYaw; c.pitch = this.aimPitch;
     // Holding breath: steadier sights for a moment while standing still.
-    const hold = live && a.ads > 0.8 && c.sprint && this.holdBreath > 0 && a.speed2d() < 0.6;
+    const hold = live && a.ads > 0.8 && c.walk && this.holdBreath > 0 && a.speed2d() < 0.6;
     this.steady = damp(this.steady, hold ? 1 : 0, 6, dt);
     this.holdBreath = clamp(this.holdBreath + (hold ? -dt : dt * 0.5), 0, 3);
     return live;

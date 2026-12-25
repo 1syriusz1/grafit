@@ -309,7 +309,7 @@ export class Packer {
     if (a.kind === 'remote') return;
     const d = this.dv, o = HEAD + REC * this.n++, b = a.body, w = a.weapon;
     d.setUint8(o, a.id);
-    d.setUint8(o + 1, (a.alive ? 1 : 0) | (b.grounded ? 2 : 0) | (w.light ? 4 : 0) | (w.laser ? 8 : 0) | (w.suppressor ? 16 : 0) | (SIGHTS.indexOf(w.sight) << 5));
+    d.setUint8(o + 1, (a.alive ? 1 : 0) | (b.grounded ? 2 : 0) | (w.light ? 4 : 0) | (w.laser ? 8 : 0) | (w.suppressor ? 16 : 0) | (SIGHTS.indexOf(w.sight) << 5) | (a.sneak ? 128 : 0));
     d.setUint8(o + 2, weaponIds.indexOf(w.id));
     d.setUint8(o + 3, ACTIONS.indexOf(a.action()));
     d.setUint8(o + 4, u8(a.actionT() * 255));
@@ -339,7 +339,7 @@ export function unpack(buffer, fn) {
   const time = d.getUint32(1);
   for (let k = 0; k < n; k++) {
     const o = HEAD + REC * k, f = d.getUint8(o + 1);
-    rec.id = d.getUint8(o); rec.alive = !!(f & 1); rec.grounded = !!(f & 2); rec.light = !!(f & 4); rec.laser = !!(f & 8);
+    rec.id = d.getUint8(o); rec.alive = !!(f & 1); rec.grounded = !!(f & 2); rec.light = !!(f & 4); rec.sneak = !!(f & 128); rec.laser = !!(f & 8);
     rec.suppressor = !!(f & 16); rec.sight = SIGHTS[(f >> 5) & 3];
     rec.weapon = d.getUint8(o + 2); rec.action = ACTIONS[d.getUint8(o + 3)] || 'none'; rec.actionT = d.getUint8(o + 4) / 255;
     rec.crouch = d.getUint8(o + 5) / 255; rec.lean = d.getInt8(o + 6) / 127; rec.ads = d.getUint8(o + 7) / 255;
@@ -364,7 +364,7 @@ const N = 32, W = 12;
 const before = new Float32Array(W), after = new Float32Array(W);
 const newMeta = () => ({ alive: false, grounded: true, light: false, laser: false, action: 'none', actionT: 0, weapon: 0, sight: 'iron', suppressor: false, hp: 100, mods: 0 });
 function copyMeta(m, r) {
-  m.alive = r.alive; m.grounded = r.grounded; m.light = r.light; m.laser = r.laser; m.action = r.action; m.actionT = r.actionT;
+  m.alive = r.alive; m.grounded = r.grounded; m.light = r.light; m.sneak = r.sneak; m.laser = r.laser; m.action = r.action; m.actionT = r.actionT;
   m.weapon = r.weapon; m.sight = r.sight; m.suppressor = r.suppressor; m.hp = r.hp; m.mods = r.mods;
 }
 const turn = (d) => (d > Math.PI ? d - 2 * Math.PI : d < -Math.PI ? d + 2 * Math.PI : d);

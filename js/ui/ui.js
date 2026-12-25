@@ -585,7 +585,7 @@ const SKILLS = [[0.15, 'Świeżak'], [0.35, 'Amator'], [0.55, 'Wyjadacz'], [0.75
 const PENCILS = ['#b52c1e', '#26568f', '#3f7a48', '#b8791a'];
 
 const ACTIONS = [
-  ['Ruch', [['forward', 'Do przodu'], ['back', 'Do tyłu'], ['left', 'W lewo'], ['right', 'W prawo'], ['jump', 'Skok'], ['crouch', 'Kucanie'], ['sprint', 'Bieg'], ['walk', 'Cichy chód']]],
+  ['Ruch', [['forward', 'Do przodu'], ['back', 'Do tyłu'], ['left', 'W lewo'], ['right', 'W prawo'], ['jump', 'Skok'], ['crouch', 'Kucanie'], ['walk', 'Skradanie']]],
   ['Walka', [['leanL', 'Wychylenie w lewo'], ['leanR', 'Wychylenie w prawo'], ['reload', 'Przeładowanie'], ['mode', 'Tryb ognia'], ['check', 'Sprawdzenie magazynka'], ['inspect', 'Oględziny broni'], ['melee', 'Cios ołówkiem'], ['grenade', 'Rzut']]],
   ['Sprzęt', [['slot1', 'Broń główna'], ['slot2', 'Broń boczna'], ['light', 'Latarka'], ['laser', 'Laser'], ['score', 'Tabela wyników']]],
 ];
@@ -661,7 +661,7 @@ const HINT_ART = (() => {
 })();
 const short = (code) => keyName(code).replace(/^Lewy |^Prawy /, '');
 const HINTS = [
-  { id: 'move', keys: (b) => [b.forward, b.left, b.back, b.right], text: (b) => `Tak się chodzi. ${short(b.sprint)} to bieg, ${short(b.crouch)} to kucanie.` },
+  { id: 'move', keys: (b) => [b.forward, b.left, b.back, b.right], text: (b) => `Tak się chodzi. ${short(b.walk)} to bezgłośne skradanie, ${short(b.crouch)} to kucanie.` },
   { id: 'lean', keys: (b) => [b.leanL, b.leanR], text: () => 'Wyjrzyj zza rogu. Zza ściany wystają ci tylko głowa i bark.' },
   { id: 'aim', keys: () => ['Mouse2'], text: () => 'Celujesz. Kulka leci tam, gdzie patrzy lufa, więc na środku ekranu nic nie ma.' },
   { id: 'reload', keys: (b) => [b.reload], text: () => 'Oddaj parę strzałów i przeładuj, zanim magazynek będzie pusty.' },
@@ -1546,7 +1546,7 @@ export class UI {
         slide('Czułość myszy', 'sens', 0.1, 4, 0.05, (v) => comma(v, 2)), slide('Czułość przy celowaniu', 'adsSens', 0.2, 1.5, 0.05, (v) => comma(v, 2)),
         slide('Swoboda broni', 'freeAim', 0, 1.5, 0.05, pct, 'Jak daleko lufa wyprzedza wzrok. Przy zerze patrzy zawsze na wprost.')],
       [check('Odwróć oś Y', 'invertY'), check('Celowanie na przełącznik', 'toggleAds', 'Klikasz raz, zamiast trzymać prawy przycisk'),
-        check('Kucanie na przełącznik', 'toggleCrouch'), check('Wychylanie na przełącznik', 'toggleLean')]],
+        check('Kucanie na przełącznik', 'toggleCrouch'), check('Wychylanie na przełącznik', 'toggleLean'), check('Pełny ekran w meczu', 'fullscreen', 'Dzięki temu Ctrl+W nie zamknie karty z grą')]],
       ['Kamera', [h('div', { class: 'presets' }, ...presets), slide('Bujanie i wstrząsy', 'shake', 0, 1.2, 0.05, pct), slide('Wypukłość obiektywu', 'lens', 0, 1, 0.05, pct)],
         [slide('Pole widzenia', 'fov', 80, 120, 1, (v) => Math.round(v) + '°', 'Szerzej widzisz więcej, ale dalsze postacie są mniejsze.'), slide('Ziarno', 'grain', 0, 1, 0.05, pct)]],
       ['Obraz i dźwięk', [quality, fps, h('p', { class: 'hint', text: 'Gdy klatek brakuje, gra sama obniża rozdzielczość.' })],
@@ -1664,7 +1664,7 @@ export class UI {
     const mouse = svg('0 0 120 150', `<path class="ln" d="${p.loop(60, 80, 40, 58, 2.4, 1.1)}${p.line(60, 23, 60, 66, 1)}${p.line(21, 66, 99, 66, 1.4)}${p.loop(60, 46, 4, 9, 0.8)}${p.line(60, 22, 66, 2, 2)}"/><path class="mo-l" d="${p.hatch([[[57, 26], [57, 63], [24, 63], [30, 42], [42, 29]]], -0.9, 4.2, 1.2)}"/>`, 'mouse');
     const el = h('section', { 'aria-label': 'Sterowanie' }, this._head('Sterowanie', this._btn('Zmień klawisze', 'text', () => { this.go('settings'); this.screens.settings.tab(3); }, { class: 'btn btn-text rebind' })),
       h('div', { class: 'ctls' },
-        col('Ruch', line(['forward', 'left', 'back', 'right'], 'Chodzenie'), line(['sprint'], 'Bieg, a przy lunecie wstrzymanie oddechu'), line(['walk'], 'Cichy chód'), line(['crouch'], 'Kucanie'), line(['jump'], 'Skok, a przy murku wspinanie'), line(['leanL', 'leanR'], 'Wychylenie zza rogu')),
+        col('Ruch', line(['forward', 'left', 'back', 'right'], 'Chodzenie'), line(['walk'], 'Skradanie bez dźwięku, a przy lunecie wstrzymanie oddechu'), line(['crouch'], 'Kucanie'), line(['jump'], 'Skok, a przy murku wspinanie'), line(['leanL', 'leanR'], 'Wychylenie zza rogu')),
         col('Broń', line(['reload'], 'Przeładowanie'), line(['check'], 'Ile zostało w magazynku'), line(['mode'], 'Tryb ognia'), line(['slot1', 'slot2'], 'Broń główna i boczna'), line(['melee'], 'Cios ołówkiem'), line(['grenade'], 'Rzut granatem'), line(['light', 'laser'], 'Latarka i laser'), line(['inspect'], 'Oględziny broni')),
         h('div', { class: 'ctl-side' }, h('div', { class: 'mo' }, mouse, h('ul', null, h('li', { class: 'red', text: 'Lewy: strzał' }), h('li', { text: 'Prawy: celowanie' }), h('li', { text: 'Kółko: zmiana broni' }))),
           this._f(h('div', { class: 'tips' }, h('span', { class: 'tape t1' }), h('h2', { text: 'Dobrze wiedzieć' }), h('ul', null,

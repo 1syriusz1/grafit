@@ -8,7 +8,7 @@ const EYE_STAND = 1.54;           // chest-rig camera / gun line, slightly below
 const EYE_CROUCH = 0.98;
 const GRAVITY = 12.2;
 const JUMP_V = 3.45;
-const SPEED = { jog: 3.5, sprint: 5.7, walk: 1.65, crouch: 1.5, ads: 2.05 };
+const SPEED = { jog: 3.7, walk: 1.65, crouch: 1.5, ads: 2.05 };
 export const LEAN_OFFSET = 0.34;
 
 /**
@@ -64,7 +64,7 @@ export class Actor {
 
   reset() {
     this.hp = 100; this.stamina = 1; this.exhausted = false;
-    this.crouch = this.lean = this.ads = this.sprint = 0; this.leanLimit = 1;
+    this.crouch = this.lean = this.ads = this.sprint = 0; this.leanLimit = 1; this.sneak = false;
     this.stepDist = 0; this.stepSide = 1; this.airT = 0; this.landSlow = 0;
     this.spray = 0; this.fireTimer = 0; this.burst = 0; this.trigger = false; this.pullT = 0; this.cycleWait = 0; this.sprintBlock = 0;
     this.stateT = 0; this.stateDur = 0; this.committed = false; this.reloadEmpty = false;
@@ -170,13 +170,9 @@ export class Actor {
     this.crouch = approach(this.crouch, wantCrouch ? 1 : 0, dt / (wantCrouch ? 0.28 : 0.32));
     b.height = STAND_H + (CROUCH_H - STAND_H) * this.crouch;
 
-    // Sprint and stamina.
-    const canSprint = c.sprint && mz > 0.35 && !wantCrouch && !this.exhausted && !c.ads && this.stun <= 0
-      && (w.state === 'idle' || w.state === 'draw') && !(c.fire && w.state === 'idle');
-    this.sprint = approach(this.sprint, canSprint && moving ? 1 : 0, dt / (canSprint ? 0.22 : 0.16 + w.def.mass * 0.018));
-    if (this.sprint > 0.5) this.stamina = Math.max(0, this.stamina - dt / 11);
-    else this.stamina = Math.min(1, this.stamina + dt / (moving ? 12 : 7));
-    if (this.stamina <= 0) this.exhausted = true; else if (this.stamina > 0.3) this.exhausted = false;
+    // Nobody runs here: people walk, or they sneak without a sound. Stamina goes into jumps and climbs only.
+    this.sneak = !!c.walk;
+    this.stamina = Math.min(1, this.stamina + dt / (moving ? 9 : 5));
 
     // Aim down sights.
     const canAds = c.ads && this.sprint < 0.25 && w.state !== 'melee' && w.state !== 'throw' && w.state !== 'draw'
@@ -199,7 +195,6 @@ export class Actor {
     if (c.walk) top = SPEED.walk;
     top += (SPEED.ads - top) * this.ads * (top > SPEED.ads ? 1 : 0);
     top += (SPEED.crouch - top) * this.crouch * (top > SPEED.crouch ? 1 : 0);
-    top += (SPEED.sprint - top) * this.sprint;
     top *= clamp(1.07 - w.def.mass * 0.021, 0.86, 1.05);
     if (w.state === 'reload') top *= 0.86;
     if (this.landSlow > 0) { top *= 0.62; this.landSlow -= dt; }

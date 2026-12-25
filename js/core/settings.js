@@ -1,5 +1,5 @@
 // Persistent player settings.
-const KEY = 'grafit.settings.v1';
+const KEY = 'grafit.settings.v2', OLD = 'grafit.settings.v1';
 
 export const DEFAULTS = {
   name: 'Patyczak',
@@ -19,10 +19,11 @@ export const DEFAULTS = {
   toggleCrouch: true,
   toggleLean: false,
   showFps: true,
+  fullscreen: true,     // matches run in fullscreen, where the browser lets the game keep Ctrl+W to itself
   loadout: { primary: 'sokol', secondary: 'szpak', sight: 'dot', suppressor: false, laser: true, light: true, throwable: 'frag', mods: {} },   // mods: see modsOf() in js/weapons/defs.js
   binds: {
     forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD',
-    jump: 'Space', crouch: 'KeyC', sprint: 'ShiftLeft', walk: 'AltLeft',
+    jump: 'Space', crouch: 'ControlLeft', walk: 'ShiftLeft',
     leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', mode: 'KeyB', check: 'KeyT', inspect: 'KeyI',
     melee: 'KeyV', grenade: 'KeyG', light: 'KeyF', laser: 'KeyH',
     slot1: 'Digit1', slot2: 'Digit2', score: 'Tab',
@@ -44,7 +45,11 @@ function merge(base, over) {
 
 export function loadSettings() {
   let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { /* corrupted or blocked storage */ }
+  try {
+    saved = JSON.parse(localStorage.getItem(KEY) || 'null');
+    // The keys changed with the new way of moving; everything else a player had set stays.
+    if (!saved) { saved = JSON.parse(localStorage.getItem(OLD) || 'null'); if (saved) delete saved.binds; }
+  } catch { /* corrupted or blocked storage */ }
   return merge(DEFAULTS, saved);
 }
 export function saveSettings(s) {

@@ -10,7 +10,7 @@ const PREFIX = 'grafit-patyczaki-2-';   // public id of a room = prefix + random
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const STATE_CHANNEL = 77;
 const OPEN_MS = 12000, JOIN_MS = 24000;
-const DIRECT_MS = 5000;                 // a direct link that is not up by then gets company from the relay
+const DIRECT_MS = 3000;                 // a direct link that is not up by then gets company from the relay
 const MAX_TEXT_HOST = 65536, MAX_TEXT_CLIENT = 4096;
 const SILENCE = 9;                      // seconds of our own running time without a word from the other side
 export const MAX_PLAYERS = 8;

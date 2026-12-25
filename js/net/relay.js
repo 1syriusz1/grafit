@@ -6,7 +6,7 @@
 // Topics: <base>h is read by the host, <base><guest id> by one guest. The base is a hash of the room code.
 // Frame to the host: 8 characters guest id, 1 byte kind, payload. Frame to a guest: 1 byte kind, payload.
 
-const SERVER = '';                       // wss://<worker>.workers.dev/relay/  empty: only the broker is used
+const SERVER = 'wss://grafit.grafit-gra.workers.dev/relay/';   // worker/index.js; empty: only the broker is used
 const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
 const SPARE_MS = 3500;                   // a guest who hears nothing from our server by then also asks at the broker
 const HELLO = 0, TEXT = 1, STATE = 2, BYE = 3, OK = 4, ACK = 5;

@@ -440,6 +440,7 @@ export class Player {
     p.sprint = this.climbK > 0 ? Math.max(a.sprint, smoothstep(0, 0.22, this.climbK) * (1 - smoothstep(0.66, 1, this.climbK))) : a.sprint;
     p.yawRate = dt > 0 ? -this.mouseX / dt : 0; p.pitchRate = dt > 0 ? -this.mouseY / dt : 0;
     p.aimX = this.offX + this.shakeY; p.aimY = this.offY - this.shakeP; p.wall = this.wall;
+    p.brace = a.brace();
     p.breath = (1 - 0.8 * this.steady) * (1 + 1.5 * this.exertion); p.stamina = a.stamina;
     p.dead = false; p.ammo = a.weapon.ammo; p.reloading = a.weapon.state === 'reload';
     this.vm.update(dt, p);

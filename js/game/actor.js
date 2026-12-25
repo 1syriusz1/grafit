@@ -419,6 +419,18 @@ export class Actor {
     if (this.stateT >= this.stateDur) this._endReload(false);
   }
 
+  /**
+   * How well the body holds the weapon, 0 (loose: from the hip, running, in the air) .. 1 (aimed, crouched, still).
+   * Recoil of the aim, the camera and the drawn weapon all scale with it.
+   */
+  brace() {
+    let b = 0.34 + 0.36 * this.ads + 0.2 * this.crouch - 0.3 * clamp01(this.speed2d() / 3.5) - 0.35 * this.sprint;
+    if (this.ads > 0.5 && this.speed2d() < 0.3) b += 0.1;
+    if (!this.body.grounded) b -= 0.4;
+    b -= 0.18 * (1 - this.stamina) + (this.stun > 0 ? 0.25 : 0) + 0.08 * Math.abs(this.lean);
+    return clamp01(b);
+  }
+
   /** Cone half-angle (radians) added on top of where the barrel points. */
   spread() {
     const d = this.weapon.def;

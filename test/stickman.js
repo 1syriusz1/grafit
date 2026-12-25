@@ -487,6 +487,8 @@ const SHEETS = {
   holds: () => T.poses([['sokol', 'Kuba'], ['puchacz', 'Ola'], ['orzel', 'Iga'], ['zuraw', 'Bartek'], ['kruk', 'Zenek'], ['jaskolka', 'Mietek']].flatMap(([weapon, who]) => [['ads', 'side'], ['ads', 'front'], ['ads', 'ql'], ['stand', 'q']].map(([s, view]) => ({ weapon, who, s, view, y: 1.12, dist: 3.1 }))), { cols: 8 }),
   people: () => T.poses(['Ola', 'Bartek', 'Zenek', 'Iga', 'Kuba', 'Mietek', 'Hania', 'Wiktor'].flatMap((who, i) => [{ who, s: 'stand', view: 'q', y: 0.93, dist: 4.4, weapon: WEAPON_IDS[(i * 5) % 18] }, { who, s: 'adswalk', view: 'side', t: 1.6, y: 0.93, dist: 4.4, weapon: WEAPON_IDS[(i * 7 + 3) % 18] }]), { cols: 8 }),
   close: () => T.poses([['sokol', 'Kuba', 'ql'], ['puchacz', 'Iga', 'ql'], ['kruk', 'Ola', 'ql'], ['sokol', 'Bartek', 'q'], ['orzel', 'Mietek', 'side'], ['szpak', 'Zenek', 'q']].map(([weapon, who, view]) => ({ weapon, who, view, s: 'ads', y: 1.36, dist: 1.9 })), { cols: 3 }),
+  /** Every coat from the front and from behind. */
+  cats: () => T.poses(['Ola', 'Kuba', 'Iga', 'Bartek', 'Hania', 'Wiktor', 'Mietek', 'Zenek'].flatMap((who, i) => [{ who, s: 'stand', view: 'front', y: 0.95, dist: 4.4, t: 2, weapon: WEAPON_IDS[(i * 5) % 18] }, { who, s: 'walk', view: 'bq', y: 0.95, dist: 4.4, t: 1.7 + i * 0.1, weapon: WEAPON_IDS[(i * 7) % 18] }]), { cols: 8 }),
   /** Everyday movement in the real drawing. */
   moves: () => T.poses(['walk', 'jog', 'sprint', 'strafeL', 'crouchwalk', 'peekR', 'turnfast', 'jump', 'throw', 'melee', 'hit', 'back', 'die', 'diehead', 'diejog', 'stairsup', 'stairsdown', 'mantle'].map((s, i) => ({ s, t: [1.6, 1.72, 1.7, 1.5, 1.6, 1.2, 0.62, 0.78, 0.5, 0.45, 0.47, 1.4, 0.75, 2.5, 2.4, 1.9, 2.1, 0.95][i], view: ['side', 'q', 'side', 'front', 'q', 'back'][i % 6], who: ['Ola', 'Bartek', 'Hania', 'Iga', 'Kuba', 'Wiktor', 'Zenek'][i % 7], weapon: WEAPON_IDS[(i * 7) % 18], y: i >= 12 && i < 15 ? 0.5 : 0.95, dist: 4.8, pitch: i >= 12 && i < 15 ? -0.3 : -0.05 })), { cols: 6 }),
   /** Throwing and stabbing, step by step. */
@@ -512,7 +514,9 @@ const SHEETS = {
     });
   },
 };
-R.warmup().then(() => {
+T.SHEETS = SHEETS;
+// ?plain keeps the cat that needs no file.
+(location.search.includes('plain') ? Promise.resolve() : sys.loadSculpted()).then(() => R.warmup()).then(() => {
   T.ready = true;
   const sheet = new URLSearchParams(location.search).get('sheet');
   if (SHEETS[sheet]) { SHEETS[sheet](); document.title = 'gotowe ' + errors.join(' | '); }

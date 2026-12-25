@@ -1,4 +1,4 @@
-// First-person weapon handling: two stick arms, the weapon, and everything that moves them.
+// First-person weapon handling: two furry cat arms, the weapon, and everything that moves them.
 //
 // How a frame is made (view space: camera at the origin, looking to -Z)
 //   1. The running action (reload, bolt work, inspection...) is a timeline: hand tracks, part channels, a pose
@@ -25,6 +25,7 @@ import {
 import { WEAPONS, MELEE, THROWABLES, modsOf, tunedDef, drift } from './defs.js';
 import { buildWeapon, getWeaponModel, movePart, setBeltRounds, preloadWeapons } from './models.js';
 import { sketchMaterial, inkMaterial, sketch } from '../render/materials.js';
+import { coatFor } from '../chars/cat.js';
 
 const V3 = THREE.Vector3, Q4 = THREE.Quaternion;
 const CM = 0.01;
@@ -39,12 +40,12 @@ const REACH = (UPPER + FORE) * 0.985;
 const WRIST = [0.014, -0.003, 0.056];
 const KNUCKLE = [0.012, 0.001, -0.030];
 const FINGER = [
-  { b: [0.0115, 0.0225, -0.032], l: [0.036, 0.026, 0.020] },
-  { b: [0.0115, 0.0010, -0.036], l: [0.039, 0.028, 0.021] },
-  { b: [0.0115, -0.0200, -0.031], l: [0.034, 0.025, 0.019] },
+  { b: [0.0145, 0.0235, -0.029], l: [0.031, 0.024, 0.016] },
+  { b: [0.0145, 0.0005, -0.033], l: [0.033, 0.026, 0.017] },
+  { b: [0.0145, -0.0225, -0.028], l: [0.030, 0.023, 0.016] },
 ];
-const THUMB = { b: [0.010, 0.022, 0.026], l: [0.040, 0.031] };
-const FR = 0.0091;                                   // finger radius
+const THUMB = { b: [0.013, 0.024, 0.022], l: [0.036, 0.027] };
+const FR = 0.0118;                                   // toe radius: short, round and soft
 
 // Finger shapes: index a b c, middle a b c, ring a b c, splay, thumb: opposition, abduction, flexion (radians).
 const NS = 13;
@@ -713,21 +714,31 @@ function buildTimelines(rig) {
 
 // ------------------------------------------------------------------------------------------ arm and finger mesh
 
-const HAND_COLOR = [0.20, 0.20, 0.235];
+// Colours of the coat, set by setCoat: 0 fur, 1 scarf, 2 pale toes, 3 root of a lock, 4 its tip, 5 fold of the cuff.
+const INKS = 6;
 
-/** Ring: [segment, position on it 0..1, offset along it, radius a, radius b, axial part of the normal, colour index]. */
+/** Ring: [segment, position on it 0..1, offset along it, radius a, radius b, axial part of the normal, colour index, locks: how far every
+ *  second vertex reaches out along the arm and away from it]. */
 function fingerRings(seg, r) {
-  const o = [[0, 0, -r[0], 0, 0, -1, 0], [0, 0, -r[0] * 0.7, r[0] * 0.71, r[0] * 0.71, -0.7, 0], [0, 0, 0, r[0], r[0], 0, 0]];
+  const o = [[0, 0, -r[0], 0, 0, -1, 0], [0, 0, -r[0] * 0.7, r[0] * 0.71, r[0] * 0.71, -0.7, 0], [0, 0, 0, r[0], r[0], 0, 4]];
   for (let i = 0; i < seg; i++) {
     const q = r[i + 1];
-    if (i < seg - 1) o.push([i, 1, -q * 0.5, q, q, 0, 0], [i + 1, 0, q * 0.5, q, q, 0, 0]);
-    else o.push([i, 1, 0, q, q, 0, 0], [i, 1, q * 0.7, q * 0.71, q * 0.71, 0.7, 0], [i, 1, q, 0, 0, 1, 0]);
+    if (i < seg - 1) o.push([i, 1, -q * 0.5, q, q, 0, 2], [i + 1, 0, q * 0.5, q, q, 0, 2]);
+    else o.push([i, 1, 0, q, q, 0, 2], [i, 1, q * 0.7, q * 0.71, q * 0.71, 0.7, 2], [i, 1, q, 0, 0, 1, 2]);
   }
   return o;
 }
-const ARM_RINGS = [[0, 0, 0, 0.022, 0.022, 0, 0], [0, 0.6, 0, 0.0205, 0.0205, 0, 0], [0, 1, -0.014, 0.0198, 0.0198, 0, 0], [1, 0, 0.014, 0.0198, 0.0198, 0, 0], [1, 0.45, 0, 0.0182, 0.0182, 0, 0],
-  [1, 0.800, 0, 0.0158, 0.0158, 0, 0], [1, 0.802, 0, 0.0186, 0.0186, 0, 1], [1, 0.868, 0, 0.0182, 0.0182, 0, 1], [1, 0.870, 0, 0.0152, 0.0152, 0, 0], [1, 1, 0, 0.0146, 0.0146, 0, 0], [1, 1, 0.010, 0.0104, 0.0104, 0.7, 0], [1, 1, 0.0145, 0, 0, 1, 0]];
-const PALM_RINGS = [[0, 0, -0.013, 0, 0, -1, 0], [0, 0, -0.009, 0.0135, 0.0105, -0.7, 0], [0, 0, 0.002, 0.0195, 0.0145, -0.1, 0], [0, 0.42, 0, 0.0275, 0.0145, 0, 0], [0, 0.86, 0, 0.0310, 0.0130, 0, 0], [0, 1, 0.003, 0.0290, 0.0110, 0.5, 0], [0, 1, 0.009, 0.0200, 0.0060, 0.9, 0], [0, 1, 0.011, 0, 0, 1, 0]];
+/** Forearm in rows of pointed locks that lie towards the paw, then the knitted cuff in the colour of the player. */
+function armRings() {
+  const o = [[0, 0, 0, 0.050, 0.050, 0, 0], [0, 0.6, 0, 0.050, 0.050, 0, 0], [0, 1, -0.012, 0.048, 0.048, 0, 3], [1, 0, 0.004, 0.047, 0.047, 0, 3]];
+  const rows = 8;
+  for (let i = 0; i < rows; i++) { const k = 0.02 + i * 0.095, r = 0.0475 - 0.0105 * k; o.push([1, k, 0, r, r, -0.12, 3], [1, k, 0.010, r + 0.0028, r + 0.0028, 0.08, i % 3 === 1 ? 3 : 0, 0.034, 0.0060]); }
+  o.push([1, 0.782, 0, 0.0365, 0.0365, -0.3, 3], [1, 0.790, 0, 0.0400, 0.0400, -0.6, 5], [1, 0.806, 0, 0.0440, 0.0440, 0, 1], [1, 0.838, 0, 0.0445, 0.0445, 0.35, 1], [1, 0.850, 0, 0.0415, 0.0415, 0, 5], [1, 0.862, 0, 0.0440, 0.0440, -0.35, 1], [1, 0.898, 0, 0.0430, 0.0430, 0, 1], [1, 0.916, 0, 0.0390, 0.0390, 0.6, 5],
+    [1, 0.918, 0, 0.0330, 0.0330, -0.2, 3], [1, 0.935, 0.004, 0.0350, 0.0330, 0.1, 4, 0.022, 0.004], [1, 1, 0.004, 0.0315, 0.0270, 0, 0], [1, 1, 0.020, 0.022, 0.019, 0.7, 0], [1, 1, 0.026, 0, 0, 1, 0]);
+  return o;
+}
+const ARM_RINGS = armRings();
+const PALM_RINGS = [[0, 0, -0.018, 0, 0, -1, 0], [0, 0, -0.012, 0.0215, 0.0170, -0.7, 0], [0, 0, 0.004, 0.0295, 0.0215, -0.1, 0], [0, 0.42, 0, 0.0345, 0.0215, 0, 0], [0, 0.86, 0, 0.0365, 0.0190, 0, 4], [0, 1, 0.003, 0.0345, 0.0165, 0.5, 2], [0, 1, 0.009, 0.0240, 0.0100, 0.9, 2], [0, 1, 0.012, 0, 0, 1, 2]];
 
 class ArmMesh {
   constructor() {
@@ -735,34 +746,33 @@ class ArmMesh {
     const spec = [];
     for (let s = 0; s < 2; s++) {
       const id = 226 + s * 8;
-      spec.push([ARM_RINGS, 9, 2, id], [PALM_RINGS, 10, 1, id]);
-      for (let i = 0; i < 3; i++) spec.push([fingerRings(3, [FR, FR * 0.98, FR * 0.94, FR * 0.86]), 7, 3, id + 1 + i]);
-      spec.push([fingerRings(2, [FR * 1.22, FR * 1.1, FR * 0.98]), 7, 2, id + 4]);
+      spec.push([ARM_RINGS, 22, 2, id], [PALM_RINGS, 14, 1, id]);
+      for (let i = 0; i < 3; i++) spec.push([fingerRings(3, [FR, FR * 0.98, FR * 0.94, FR * 0.86]), 8, 3, id + 1 + i]);
+      spec.push([fingerRings(2, [FR * 1.16, FR * 1.1, FR * 1.0]), 8, 2, id + 4]);
     }
     let nv = 0, ni = 0;
     for (const [r, m] of spec) { nv += r.length * m; ni += (r.length - 1) * m * 6; }
     this.pos = new Float32Array(nv * 3); this.nor = new Float32Array(nv * 3);
     const col = new Float32Array(nv * 3), ids = new Float32Array(nv), loc = new Float32Array(nv * 3), locN = new Float32Array(nv * 3), idx = new Uint16Array(ni);
-    this.band = [];
+    this.inks = new Uint8Array(nv); this.shade = new Float32Array(nv);
     let v = 0, q = 0;
     for (const [rings, m, seg, id] of spec) {
-      const n = rings.length, t = { v0: v, m, seg, n, ring: new Float32Array(n * 4), px: new Float32Array(n * m), py: new Float32Array(n * m), nx: new Float32Array(n * m), ny: new Float32Array(n * m), dir: new Float32Array(seg * 9) };
+      const n = rings.length, t = { v0: v, m, seg, n, ring: new Float32Array(n * 4), px: new Float32Array(n * m), py: new Float32Array(n * m), pz: new Float32Array(n * m), nx: new Float32Array(n * m), ny: new Float32Array(n * m), dir: new Float32Array(seg * 9) };
       for (let i = 0; i < n; i++) {
-        const [sg, k, off, a, b, ax, c] = rings[i];
+        const [sg, k, off, a0, b0, ax, c, reach = 0, out = 0] = rings[i];
         t.ring[i * 4] = sg; t.ring[i * 4 + 1] = k; t.ring[i * 4 + 2] = off; t.ring[i * 4 + 3] = ax;
         const rad = Math.sqrt(1 - ax * ax);
         for (let j = 0; j < m; j++) {
-          const w = j / m * TAU, cs = Math.cos(w), sn = Math.sin(w), o = i * m + j;
-          t.px[o] = cs * a; t.py[o] = sn * b;
+          const lock = reach ? ((j * 5 + i * i * 3 + (j * j * i) % 7) % 5 < 2 ? 0.75 + 0.6 * (((i * 7 + j * 13) % 11) / 10) : 0.12 * ((j + i) % 3)) : 0, a = a0 + out * lock, b = b0 + out * lock, w = j / m * TAU, cs = Math.cos(w), sn = Math.sin(w), o = i * m + j;
+          t.px[o] = cs * a; t.py[o] = sn * b; t.pz[o] = reach * lock;
           let x = cs / Math.max(a, 1e-3), y = sn / Math.max(b, 1e-3);
           const l = Math.hypot(x, y) || 1; x = x / l * rad; y = y / l * rad;
           t.nx[o] = x; t.ny[o] = y;
           const p = (v + o) * 3;
-          loc[p] = cs * a; loc[p + 1] = sg * 0.2 + k * 0.2 + off; loc[p + 2] = sn * b;
+          loc[p] = cs * a; loc[p + 1] = sg * 0.2 + k * 0.2 + off + reach * lock; loc[p + 2] = sn * b;
           locN[p] = x; locN[p + 1] = ax * 0.5; locN[p + 2] = y;
           ids[v + o] = id;
-          col[p] = HAND_COLOR[0]; col[p + 1] = HAND_COLOR[1]; col[p + 2] = HAND_COLOR[2];
-          if (c) this.band.push(v + o);
+          this.inks[v + o] = c; this.shade[v + o] = lock > 0 ? 1.12 : 1;
           if (i < n - 1) {
             const e = v + i * m + j, f = v + i * m + (j + 1) % m, g = e + m, h = f + m;
             idx[q++] = e; idx[q++] = f; idx[q++] = h; idx[q++] = e; idx[q++] = h; idx[q++] = g;
@@ -794,14 +804,16 @@ class ArmMesh {
     let vs = base.vertexShader;
     if (!vs.includes(from)) return (ArmMesh._mat = base);
     vs = vs.replace(from, 'vP = aLocal; vPN = aLocalN;\n  gl_Position = projectionMatrix * v;').replace('in float aId;', 'in float aId;\nin vec3 aLocal;\nin vec3 aLocalN;');
-    const m = new THREE.RawShaderMaterial({ name: 'sketch-arms', glslVersion: THREE.GLSL3, defines: { ...base.defines }, vertexShader: vs, fragmentShader: base.fragmentShader, uniforms: base.uniforms, side: THREE.FrontSide });
+    const m = new THREE.RawShaderMaterial({ name: 'sketch-arms', glslVersion: THREE.GLSL3, defines: base.defines, vertexShader: vs, fragmentShader: base.fragmentShader, uniforms: base.uniforms, side: THREE.FrontSide });
     m.defaultAttributeValues = base.defaultAttributeValues;
+    ArmMesh._base = base; ArmMesh._seen = base.version;
     return (ArmMesh._mat = m);
   }
 
-  setBand(r, g, b) {
+  /** Six colours, see INKS: the coat of the player and the colour of the scarf. */
+  setCoat(inks) {
     const a = this.aCol.array;
-    for (let i = 0; i < this.band.length; i++) { const o = this.band[i] * 3; a[o] = r; a[o + 1] = g; a[o + 2] = b; }
+    for (let i = 0; i < this.inks.length; i++) { const c = inks[this.inks[i]], k = this.shade[i]; a[i * 3] = c[0] * k; a[i * 3 + 1] = c[1] * k; a[i * 3 + 2] = c[2] * k; }
     this.aCol.needsUpdate = true;
   }
 
@@ -830,13 +842,17 @@ class ArmMesh {
       const dx = D[o], dy = D[o + 1], dz = D[o + 2], ux = D[o + 3], uy = D[o + 4], uz = D[o + 5], vx = D[o + 6], vy = D[o + 7], vz = D[o + 8];
       const cx = p[a] + (p[a + 3] - p[a]) * k + dx * off, cy = p[a + 1] + (p[a + 4] - p[a + 1]) * k + dy * off, cz = p[a + 2] + (p[a + 5] - p[a + 2]) * k + dz * off;
       for (let j = 0; j < m; j++, q++, w += 3) {
-        const x = t.px[q], y = t.py[q], e = t.nx[q], f = t.ny[q];
-        P[w] = cx + ux * x + vx * y; P[w + 1] = cy + uy * x + vy * y; P[w + 2] = cz + uz * x + vz * y;
+        const x = t.px[q], y = t.py[q], h = t.pz[q], e = t.nx[q], f = t.ny[q];
+        P[w] = cx + ux * x + vx * y + dx * h; P[w + 1] = cy + uy * x + vy * y + dy * h; P[w + 2] = cz + uz * x + vz * y + dz * h;
         N[w] = ux * e + vx * f + dx * ax; N[w + 1] = uy * e + vy * f + dy * ax; N[w + 2] = uz * e + vz * f + dz * ax;
       }
     }
   }
-  commit() { this.aPos.needsUpdate = true; this.aNor.needsUpdate = true; }
+  commit() {
+    // The quality levels switch the shaders of the shared pencil; ours follows.
+    const b = ArmMesh._base;
+    if (b && ArmMesh._seen !== b.version) { ArmMesh._seen = b.version; ArmMesh._mat.needsUpdate = true; }
+    this.aPos.needsUpdate = true; this.aNor.needsUpdate = true; }
 }
 
 // ------------------------------------------------------------------------------------------ scratch
@@ -936,9 +952,10 @@ export class ViewModel {
   get visible() { return this.group.visible; }
   set visible(v) { this.group.visible = !!v; }
 
-  /** Wristband colour (the player's own colour). */
-  setColor(hex) {
-    this.arms.setBand((hex >> 16 & 255) / 255, (hex >> 8 & 255) / 255, (hex & 255) / 255);
+  /** The player's colour. With the name it decides which cat this is, so the paws match the figure everybody else sees. */
+  setColor(hex, name = this.settings.name || '') {
+    const { coat } = coatFor(name, '#' + (hex & 0xffffff).toString(16).padStart(6, '0')), dye = [(hex >> 16 & 255) / 255, (hex >> 8 & 255) / 255, (hex & 255) / 255], mul = (c, k) => c.map((v) => Math.min(0.92, v * k)), fur = mul(coat.limbs[3], 0.88);
+    this.arms.setCoat([mul(fur, 1.0), dye, mul(coat.light, 0.88), mul(fur, 0.80), mul(fur, 1.08), mul(dye, 0.62)]);
   }
   setLaser(on) { this.laserOn = !!on; }
 
@@ -1805,8 +1822,8 @@ export class ViewModel {
     A.sweep(t0, _j, 0, 0.3, 1);
     // Palm.
     const ux = 2 * (q.x * q.y - q.w * q.z), uy = 1 - 2 * (q.x * q.x + q.z * q.z), uz = 2 * (q.y * q.z + q.w * q.x);
-    _j[0] = W[0]; _j[1] = W[1]; _j[2] = W[2];
-    this._h2v(h, KNUCKLE[0], KNUCKLE[1], KNUCKLE[2], _j, 3);
+    this._h2v(h, WRIST[0] + 0.004, WRIST[1], WRIST[2], _j, 0);
+    this._h2v(h, KNUCKLE[0] + 0.008, KNUCKLE[1], KNUCKLE[2], _j, 3);
     A.sweep(t0 + 1, _j, ux, uy, uz);
     // Fingers.
     const rig = this.rig;

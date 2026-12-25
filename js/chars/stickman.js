@@ -1,4 +1,4 @@
-// GRAFIT pencil people. A fully procedural third-person rig: nothing is a clip, everything is solved per frame.
+// GRAFIT pencil cats. A fully procedural third-person rig: nothing is a clip, everything is solved per frame.
 //
 // Order of one update: body motion -> gait phase -> feet (world-locked while they carry weight) -> pelvis ->
 // spine and head -> weapon pose -> hands on the weapon (IK) -> knees (IK) -> instance matrices.
@@ -10,19 +10,19 @@ import * as THREE from 'three';
 import { clamp, clamp01, lerp, damp, dampAngle, wrapAngle, smooth01, smoothstep, minJerk, noise1, solveTwoBone, rayCapsule, rng, PI, TAU, DEG } from '../core/math.js';
 import { WEAPONS, tunedDef } from '../weapons/defs.js';
 import { buildWeapon, getWeaponModel, thirdPersonGeometry } from '../weapons/models.js';
-import { loadParts, partGeometry } from '../weapons/sculpt.js';
+import { loadCat, catShape, coatFor, furMaterial, pack, SCULPTED } from './cat.js';
 import * as MATERIALS from '../render/materials.js';
 import {
   Ragdoll, DropBody, JOINTS, PEL, SP1, SP2, NEK, HED, SHL, SHR, ELL, ELR, HAL, HAR, HIL, HIR, KNL, KNR, ANL, ANR, HEL, HER, TOL, TOR,
 } from './ragdoll.js';
 
 // ------------------------------------------------------------------------------------------ proportions
-const SEG1 = 0.17, SEG2 = 0.18, SEG3 = 0.17, NECK = 0.2;      // spine from the pelvis up, neck base to head centre
-const CLAV_X = 0.176, CLAV_Y = -0.05;
+const SEG1 = 0.17, SEG2 = 0.18, SEG3 = 0.17, NECK = 0.172;    // spine from the pelvis up, neck base to head centre
+const CLAV_X = 0.212, CLAV_Y = -0.065;
 const CLAV = Math.hypot(CLAV_X, CLAV_Y);
-const UPPER = 0.3, FORE = 0.3, ARM = UPPER + FORE;             // the forearm is counted to the middle of the palm
-const WRIST = 0.043;                                           // palm centre to the wrist
-const HIP_X = 0.088, HIP_Y = -0.02;
+const UPPER = 0.31, FORE = 0.31, ARM = UPPER + FORE;             // the forearm is counted to the middle of the palm
+const WRIST = 0.055;                                           // palm centre to the wrist
+const HIP_X = 0.108, HIP_Y = -0.02;
 const THIGH = 0.44, SHIN = 0.43, LEG = THIGH + SHIN, LMAX = LEG * 0.985;
 const ANK_H = 0.078, SOLE = 0.03, HEEL_U = -0.05, TOE_U = 0.15;
 const ANK_W = ANK_H - SOLE;                                   // ankle above the centre line of the foot
@@ -35,11 +35,11 @@ const FAR = 35;                                               // metres; beyond 
 // Exact closed-form steps; the coefficients depend only on dt, so all figures share one table per frame.
 const SWX = 0, SWZ = 1, TLF = 2, TLS = 3, LAND = 4, RB = 5, RP = 6, RY = 7, CHP = 8, CHR = 9, CHY = 10, HDP = 11, HDR = 12,
   STX = 13, STZ = 14, BKL = 15, BKR = 16, ARL = 17, ARR = 18, CRO = 19, LAGY = 20, LAGP = 21, PEEK = 22, WDY = 23,
-  SHB = 24, INX = 25, INY = 26, CLG = 27, NS = 28;            // shoulder pushed back, inertia of the gun, chest behind the eyes
+  SHB = 24, INX = 25, INY = 26, CLG = 27, BLY = 28, NS = 29;            // shoulder pushed back, inertia of the gun, chest behind the eyes
 const TUNE = [
   1.8, 0.8, 1.8, 0.8, 2.5, 0.9, 2.5, 0.9, 1.6, 0.8, 8, 0.55, 5.5, 0.6, 6, 0.6, 3.5, 0.5, 3.5, 0.5, 3.5, 0.5, 4, 0.45, 4, 0.45,
   1.7, 0.8, 1.7, 0.8, 3, 0.7, 3, 0.7, 3.5, 0.5, 3.5, 0.5, 5, 0.95, 4.5, 0.7, 4.5, 0.7, 3.4, 0.86, 4.5, 0.5,
-  6.5, 0.5, 2.9, 0.55, 3.3, 0.5, 2.4, 0.8,
+  6.5, 0.5, 2.9, 0.55, 3.3, 0.5, 2.4, 0.8, 3.1, 0.24,
 ];
 class SpringTable {
   constructor() { this.dt = -1; this.k = new Float64Array(NS * 4); }
@@ -100,7 +100,7 @@ function motion(...keys) {
 }
 const add = (a, x, y, z) => [a[0] + x, a[1] + y, a[2] + z];
 const along = (a, part, t) => (part ? add(a, part.axis[0] * part.travel * t, part.axis[1] * part.travel * t, part.axis[2] * part.travel * t) : a);
-const POUCH = [-0.17, 0.03, -0.1];            // belt pouch over the left hip, pelvis frame
+const POUCH = [-0.29, 0.06, -0.1];            // belt pouch over the left hip, pelvis frame
 
 const GROUPS = {
   mag: [['mag', 'magRounds'], ['bolt']], bullpup: [['mag', 'magRounds'], ['bolt']], boltmag: [['mag', 'magRounds'], ['bolt']],
@@ -126,13 +126,13 @@ const PRESENT = {
 //   pocket  where the butt sits in the chest frame when aiming: between the collarbone and the shoulder muscle
 //   eR, eL  where the elbows point (chest frame) when aiming; back: how far the support hand comes back along the gun
 const HOLDS = {
-  pistol: { blade: [0.05, 0.0], lean: [0.09, 0.15], knee: [0.01, 0.03], wide: 0.15, lead: 0.06, trail: 0.1, pocket: [0, 0, 0], eR: [0.5, -1, 0.05], eL: [-0.5, -1, 0.05], back: 0 },
-  smg: { blade: [0.12, 0.14], lean: [0.1, 0.17], knee: [0.015, 0.035], wide: 0.15, lead: 0.12, trail: 0.15, pocket: [0.08, -0.012, -0.06], eR: [0.42, -1, 0.1], eL: [-0.32, -1, 0.05], back: 0 },
-  rifle: { blade: [0.17, 0.2], lean: [0.1, 0.18], knee: [0.015, 0.035], wide: 0.15, lead: 0.14, trail: 0.17, pocket: [0.08, -0.014, -0.06], eR: [0.42, -1, 0.1], eL: [-0.32, -1, 0.05], back: 0 },
-  shotgun: { blade: [0.26, 0.32], lean: [0.13, 0.24], knee: [0.02, 0.045], wide: 0.155, lead: 0.17, trail: 0.19, pocket: [0.082, -0.016, -0.06], eR: [0.75, -0.8, 0.15], eL: [-0.4, -1, 0.0], back: 0 },
-  marksman: { blade: [0.26, 0.36], lean: [0.08, 0.12], knee: [0.01, 0.02], wide: 0.145, lead: 0.15, trail: 0.16, pocket: [0.084, -0.016, -0.058], eR: [0.55, -0.9, 0.15], eL: [-0.1, -1, 0.1], back: 0.05 },
-  sniper: { blade: [0.34, 0.6], lean: [0.07, 0.05], knee: [0.01, 0.008], wide: 0.14, lead: 0.17, trail: 0.15, pocket: [0.092, -0.03, -0.058], eR: [0.85, -0.65, 0.15], eL: [0.22, -1, 0.2], back: 0.085 },
-  lmg: { blade: [0.22, 0.24], lean: [0.16, 0.28], knee: [0.03, 0.06], wide: 0.17, lead: 0.19, trail: 0.21, pocket: [0.082, -0.02, -0.06], eR: [0.5, -1, 0.1], eL: [-0.3, -1, 0.05], back: 0.03 },
+  pistol: { blade: [0.05, 0.0], lean: [0.09, 0.15], knee: [0.01, 0.03], wide: 0.15, lead: 0.06, trail: 0.1, pocket: [0, 0, 0], eR: [0.75, -1, -0.1], eL: [-0.75, -1, -0.1], back: 0 },
+  smg: { blade: [0.12, 0.14], lean: [0.1, 0.17], knee: [0.015, 0.035], wide: 0.15, lead: 0.12, trail: 0.15, pocket: [0.155, -0.050, -0.205], eR: [0.75, -1, 0.0], eL: [-0.6, -1, -0.15], back: 0 },
+  rifle: { blade: [0.17, 0.2], lean: [0.1, 0.18], knee: [0.015, 0.035], wide: 0.15, lead: 0.14, trail: 0.17, pocket: [0.155, -0.052, -0.205], eR: [0.75, -1, 0.0], eL: [-0.6, -1, -0.15], back: 0 },
+  shotgun: { blade: [0.26, 0.32], lean: [0.13, 0.24], knee: [0.02, 0.045], wide: 0.155, lead: 0.17, trail: 0.19, pocket: [0.157, -0.054, -0.205], eR: [0.95, -0.8, 0.05], eL: [-0.6, -1, -0.15], back: 0 },
+  marksman: { blade: [0.26, 0.36], lean: [0.08, 0.12], knee: [0.01, 0.02], wide: 0.145, lead: 0.15, trail: 0.16, pocket: [0.159, -0.054, -0.203], eR: [0.85, -0.9, 0.05], eL: [-0.4, -1, -0.15], back: 0.06 },
+  sniper: { blade: [0.34, 0.6], lean: [0.07, 0.05], knee: [0.01, 0.008], wide: 0.14, lead: 0.17, trail: 0.15, pocket: [0.165, -0.065, -0.203], eR: [1.0, -0.65, 0.05], eL: [-0.25, -1, -0.15], back: 0.10 },
+  lmg: { blade: [0.22, 0.24], lean: [0.16, 0.28], knee: [0.03, 0.06], wide: 0.17, lead: 0.19, trail: 0.21, pocket: [0.157, -0.058, -0.205], eR: [0.8, -1, 0.0], eL: [-0.6, -1, -0.15], back: 0.04 },
 };
 // Hands on the gun. y: from the wrist to the knuckles, n: where the palm looks, both in the weapon frame; the thumb
 // runs between two points given as [along y, toward the index finger, along n] from the middle of the palm.
@@ -246,9 +246,9 @@ function weaponData(id, at) {
 
 // Right hand with the pencil and with a grenade, chest frame.
 const GRIP0 = [0, 0, 0];
-const STAB = track([0, WPN, GRIP0], [0.16, CHE, [0.17, -0.36, -0.03]], [0.36, CHE, [0.35, -0.24, 0.04]], [0.58, CHE, [0.03, 0.0, -0.57]], [0.66, CHE, [-0.02, -0.02, -0.55]], [0.82, CHE, [0.12, -0.28, -0.22]], [1, WPN, GRIP0]);
-const HURL = track([0, WPN, GRIP0], [0.1, CHE, [0.15, -0.36, -0.06]], [0.22, CHE, [0.05, -0.14, -0.27]], [0.31, CHE, [0.06, -0.13, -0.27]], [0.47, CHE, [0.33, 0.12, 0.19]], [0.55, CHE, [0.24, 0.34, -0.05]], [0.62, CHE, [0.09, 0.27, -0.42]], [0.74, CHE, [-0.08, -0.16, -0.4]], [0.84, CHE, [0.04, -0.3, -0.26]], [1, WPN, GRIP0]);
-const PULL = track([0, WPN, GRIP0], [0.08, WPN, GRIP0], [0.21, CHE, [0.0, -0.12, -0.3]], [0.25, CHE, [0.0, -0.12, -0.3]], [0.31, CHE, [-0.11, -0.1, -0.28]], [0.45, CHE, [-0.17, 0.02, -0.46]], [0.6, CHE, [-0.24, -0.2, -0.2]], [0.8, CHE, [-0.18, -0.3, -0.24]], [1, WPN, GRIP0]);
+const STAB = track([0, WPN, GRIP0], [0.16, CHE, [0.31, -0.34, -0.12]], [0.36, CHE, [0.38, -0.24, 0.02]], [0.58, CHE, [0.03, 0.0, -0.57]], [0.66, CHE, [-0.02, -0.02, -0.55]], [0.82, CHE, [0.16, -0.28, -0.34]], [1, WPN, GRIP0]);
+const HURL = track([0, WPN, GRIP0], [0.1, CHE, [0.29, -0.34, -0.14]], [0.22, CHE, [0.05, -0.17, -0.33]], [0.31, CHE, [0.06, -0.16, -0.33]], [0.47, CHE, [0.33, 0.12, 0.19]], [0.55, CHE, [0.24, 0.34, -0.05]], [0.62, CHE, [0.09, 0.27, -0.42]], [0.74, CHE, [-0.08, -0.16, -0.4]], [0.84, CHE, [0.06, -0.3, -0.35]], [1, WPN, GRIP0]);
+const PULL = track([0, WPN, GRIP0], [0.08, WPN, GRIP0], [0.21, CHE, [0.0, -0.15, -0.36]], [0.25, CHE, [0.0, -0.15, -0.36]], [0.31, CHE, [-0.11, -0.13, -0.34]], [0.45, CHE, [-0.19, 0.0, -0.46]], [0.6, CHE, [-0.32, -0.2, -0.24]], [0.8, CHE, [-0.24, -0.3, -0.32]], [1, WPN, GRIP0]);
 
 // ------------------------------------------------------------------------------------------ weapon meshes
 const GEO = new Map();
@@ -307,145 +307,15 @@ function weaponGeometry(id, at) {
   return e;
 }
 
-// ------------------------------------------------------------------------------------------ body shapes
-/** Collects vertices for one instanced shape. `tone` multiplies the colour of the instance, `id` separates outlines. */
-class Mold {
-  constructor() { this.p = []; this.n = []; this.c = []; this.a = []; this.k = []; this.i = []; }
-  get size() { return this.p.length / 3; }
-  vert(x, y, z, nx, ny, nz, tone, id, cap = 0, round = 0) { this.p.push(x, y, z); this.n.push(nx, ny, nz); this.c.push(tone, tone, tone); this.a.push(id); this.k.push(cap, round); return this.size - 1; }
-  /** Skin over rings [y, half width, z min, z max] with rising y; `sq` below 1 squares the rings off. */
-  loft(rows, seg, tone, id, { sq = 1, ends = true } = {}) {
-    const base = this.size, R = rows.length, at = (i, j) => base + i * seg + (j % seg), pw = (v) => Math.sign(v) * Math.abs(v) ** sq;
-    for (const [y, w, z0, z1] of rows) for (let j = 0; j < seg; j++) {
-      const a = (j / seg) * TAU;
-      this.vert(pw(Math.sin(a)) * w, y, (z0 + z1) / 2 + pw(Math.cos(a)) * (z1 - z0) / 2, 0, 0, 0, tone, id);
-    }
-    const first = this.i.length;
-    for (let i = 0; i < R - 1; i++) for (let j = 0; j < seg; j++) this.i.push(at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i + 1, j));
-    this._smooth(base, first);
-    if (ends) for (const top of [0, 1]) {
-      const i = top ? R - 1 : 0, y = rows[i][0], c = this.vert(0, y, (rows[i][2] + rows[i][3]) / 2, 0, top ? 1 : -1, 0, tone, id), b = this.size;
-      for (let j = 0; j < seg; j++) { const o = at(i, j) * 3; this.vert(this.p[o], this.p[o + 1], this.p[o + 2], 0, top ? 1 : -1, 0, tone, id); }
-      for (let j = 0; j < seg; j++) if (top) this.i.push(c, b + j, b + ((j + 1) % seg)); else this.i.push(c, b + ((j + 1) % seg), b + j);
-    }
-    return this;
-  }
-  _smooth(base, first) {
-    const p = this.p, n = this.n, t = this.i;
-    for (let k = first; k < t.length; k += 3) {
-      const a = t[k] * 3, b = t[k + 1] * 3, c = t[k + 2] * 3, ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2], vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
-      const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
-      for (const o of [a, b, c]) { n[o] += x; n[o + 1] += y; n[o + 2] += z; }
-    }
-    for (let o = base * 3; o < n.length; o += 3) { const l = Math.hypot(n[o], n[o + 1], n[o + 2]) || 1; n[o] /= l; n[o + 1] /= l; n[o + 2] /= l; }
-  }
-  /** Box with its centre at (x,y,z), turned about X by `tilt`. */
-  box(x, y, z, sx, sy, sz, tone, id, tilt = 0) {
-    const c = Math.cos(tilt), s = Math.sin(tilt);
-    for (let f = 0; f < 6; f++) {
-      const ax = f >> 1, sg = f & 1 ? -1 : 1, u = (ax + 1) % 3, w = (ax + 2) % 3, b = this.size, N = [0, 0, 0];
-      N[ax] = sg;
-      for (const [p, q] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-        const P = [0, 0, 0]; P[ax] = sg; P[u] = p * sg; P[w] = q;
-        const px = P[0] * sx / 2, py = P[1] * sy / 2, pz = P[2] * sz / 2;
-        this.vert(x + px, y + py * c - pz * s, z + py * s + pz * c, N[0], N[1] * c - N[2] * s, N[1] * s + N[2] * c, tone, id);
-      }
-      this.i.push(b, b + 1, b + 2, b, b + 2, b + 3);
-    }
-    return this;
-  }
-  done() {
-    const g = new THREE.BufferGeometry(), F = THREE.Float32BufferAttribute;
-    g.setAttribute('position', new F(this.p, 3)); g.setAttribute('normal', new F(this.n, 3)); g.setAttribute('color', new F(this.c, 3)); g.setAttribute('aId', new F(this.a, 1)); g.setAttribute('aCap', new F(this.k, 2));
-    g.setIndex(this.i);
-    return g;
-  }
-}
-
-/** Limb that gets thinner toward its far end, with the swell of a muscle under the cloth; round caps like limbGeometry. */
-function taperGeometry() {
-  const m = new Mold(), seg = 9, rows = [], end = 0.7;
-  for (const lat of [-90, -58, -28, 0]) rows.push([-0.5, lat * DEG, 1]);
-  rows.push([-0.28, 0, 1.07], [0.06, 0, 0.93]);
-  for (const lat of [0, 30, 60, 90]) rows.push([0.5, lat * DEG, end]);
-  for (const [y, lat, r] of rows) for (let j = 0; j < seg; j++) {
-    const a = (j / seg) * TAU, x = Math.sin(a) * Math.cos(lat), z = Math.cos(a) * Math.cos(lat), s = Math.sin(lat);
-    m.vert(x * r, y, z * r, x, s, z, 1, 0, s * r, 1);
-  }
-  for (let i = 0; i < rows.length - 1; i++) for (let j = 0; j < seg; j++) {
-    const a = i * seg + j, b = i * seg + ((j + 1) % seg);
-    if (i !== 0) m.i.push(a, b, b + seg);
-    if (i !== rows.length - 2) m.i.push(a, b + seg, a + seg);
-  }
-  return m.done();
-}
-
-/** Every garment and body part that is not a plain limb, in metres, front toward -Z. */
-function bodyShapes() {
-  // Upper half of a jacket; origin at the neck base, Y along the spine.
-  const chest = new Mold()
-    .loft([[-0.235, 0.1, -0.064, 0.062], [-0.17, 0.11, -0.071, 0.066], [-0.115, 0.126, -0.074, 0.069], [-0.066, 0.134, -0.065, 0.064], [-0.03, 0.108, -0.05, 0.055], [-0.004, 0.066, -0.04, 0.048], [0.012, 0.052, -0.037, 0.045]], 14, 1, 0)
-    .loft([[0.002, 0.057, -0.045, 0.05], [0.04, 0.052, -0.045, 0.049]], 12, 0.82, 1)
-    .box(0, -0.13, -0.071, 0.011, 0.19, 0.008, 0.6, 1);
-  // Lower half; origin at the pelvis, 0.35 long up to the lower ribs, with a gathered hem.
-  const belly = new Mold()
-    .loft([[-0.06, 0.107, -0.075, 0.078], [0.0, 0.103, -0.071, 0.073], [0.08, 0.094, -0.064, 0.064], [0.18, 0.094, -0.062, 0.061], [0.28, 0.1, -0.065, 0.063], [0.36, 0.099, -0.063, 0.061]], 14, 1, 0)
-    .loft([[-0.092, 0.101, -0.071, 0.074], [-0.078, 0.11, -0.078, 0.081], [-0.052, 0.11, -0.078, 0.081], [-0.042, 0.106, -0.074, 0.077]], 14, 0.78, 1)
-    .box(0, 0.15, -0.0655, 0.011, 0.36, 0.008, 0.6, 1);
-  // Cap with a turned-up edge; origin at the middle of the head. Knitted hats have a sculpted shape, this one stands in for it.
-  const cap = () => new Mold()
-    .loft([[0.036, 0.107, -0.115, 0.113], [0.07, 0.104, -0.11, 0.112], [0.1, 0.09, -0.092, 0.1], [0.125, 0.064, -0.06, 0.076], [0.14, 0.03, -0.022, 0.044], [0.143, 0.01, 0, 0.022]], 14, 1, 0)
-    .loft([[0.022, 0.108, -0.116, 0.113], [0.03, 0.112, -0.12, 0.118], [0.056, 0.111, -0.119, 0.117], [0.062, 0.106, -0.114, 0.113]], 14, 0.8, 1);
-  // Hood pulled up: a bag around the back of the head with a thick edge in front of the ears; the face looks out.
-  const hood = new Mold(), rows = [[-0.15, 0.092, -0.02, 0.1], [-0.11, 0.104, -0.045, 0.112], [-0.05, 0.119, -0.052, 0.13], [0.01, 0.124, -0.066, 0.137], [0.06, 0.119, -0.092, 0.134], [0.1, 0.1, -0.098, 0.12], [0.128, 0.066, -0.074, 0.094], [0.145, 0.026, -0.024, 0.055]];
-  hood.loft(rows, 16, 1, 0);
-  // Closed hand around a bar along X: Y from the wrist to the knuckles, Z the back of the hand, origin at the palm.
-  const hand = new Mold().loft([[-0.046, 0.024, -0.002, 0.026], [-0.02, 0.034, -0.004, 0.028], [0.02, 0.041, -0.004, 0.027], [0.042, 0.04, -0.004, 0.024]], 8, 1, 0, { sq: 0.7 });
-  for (let i = 0; i < 4; i++) {
-    const x = (i - 1.5) * 0.0205, l = i === 0 || i === 3 ? 0.9 : 1, t = i & 1 ? 0.92 : 1.06, k = i & 1;
-    hand.box(x, 0.052 * l, -0.004, 0.0185, 0.022, 0.044, t, k + 1).box(x, 0.034 * l, -0.03, 0.0185, 0.044, 0.02, t, k + 1);
-  }
-  // Boot: Y forward from under the ankle, Z up, origin on the line heel - toe.
-  const shoe = new Mold()
-    .loft([[-0.078, 0.024, -0.02, 0.022], [-0.062, 0.034, -0.02, 0.05], [-0.024, 0.0365, -0.02, 0.066], [0.018, 0.036, -0.02, 0.056], [0.05, 0.038, -0.02, 0.034], [0.1, 0.043, -0.02, 0.02], [0.148, 0.039, -0.02, 0.008], [0.176, 0.022, -0.02, -0.004]], 10, 1, 0, { sq: 0.75 })
-    .loft([[-0.084, 0.026, -0.031, -0.014], [-0.066, 0.038, -0.031, -0.014], [0.03, 0.038, -0.031, -0.014], [0.1, 0.0465, -0.031, -0.014], [0.152, 0.042, -0.031, -0.014], [0.183, 0.022, -0.029, -0.014]], 10, 1.75, 1, { sq: 0.6 });
-  const box = new Mold().box(0, 0, 0, 1, 1, 1, 1, 0);
-  return { chest: chest.done(), vest: chest.done(), belly: belly.done(), cap: cap().done(), hat: cap().done(), hood: hood.done(), hand: hand.done(), shoe: shoe.done(), box: box.done() };
-}
-
-// ------------------------------------------------------------------------------------------ outfits
-// Worn, washed-out clothes: [jacket, trousers, cap, shoes]. The player's colour is only on the scarf and the armbands.
-const CLOTH = [
-  [[0.36, 0.38, 0.31], [0.25, 0.25, 0.28], [0.24, 0.24, 0.25], [0.24, 0.23, 0.22]],
-  [[0.42, 0.42, 0.44], [0.28, 0.31, 0.37], [0.3, 0.31, 0.33], [0.3, 0.29, 0.28]],
-  [[0.41, 0.36, 0.31], [0.31, 0.31, 0.27], [0.27, 0.25, 0.23], [0.23, 0.21, 0.2]],
-  [[0.29, 0.32, 0.38], [0.36, 0.34, 0.3], [0.33, 0.31, 0.28], [0.22, 0.22, 0.24]],
-  [[0.47, 0.44, 0.38], [0.26, 0.27, 0.27], [0.35, 0.33, 0.28], [0.26, 0.24, 0.22]],
-];
-const VEST = [0.235, 0.24, 0.22];
-// Things sewn or strapped on: frame (0 chest, 1 lower jacket, 2 head), centre, size, tone against the jacket or the vest.
-const JACKET = [[0, -0.062, -0.125, -0.071, 0.052, 0.058, 0.012, 0.86], [0, 0.062, -0.125, -0.071, 0.052, 0.058, 0.012, 0.86], [1, -0.064, 0.045, -0.063, 0.056, 0.062, 0.014, 0.86], [1, 0.064, 0.045, -0.063, 0.056, 0.062, 0.014, 0.86]];
-const HOODIE = [[1, 0, 0.075, -0.063, 0.135, 0.085, 0.014, 0.88], [0, -0.024, -0.075, -0.07, 0.005, 0.075, 0.007, 1.6], [0, 0.024, -0.082, -0.071, 0.005, 0.088, 0.007, 1.6]];
-const VESTED = [[1, -0.068, 0.17, -0.078, 0.056, 0.095, 0.036, 1.12], [1, 0, 0.17, -0.083, 0.056, 0.095, 0.036, 1.12], [1, 0.068, 0.17, -0.078, 0.056, 0.095, 0.036, 1.12], [0, -0.078, -0.075, -0.068, 0.034, 0.07, 0.028, 0.8]];
-const STRAP = VESTED[3];                                       // the sculpted vest has its own pockets instead
-const VISOR = [2, 0, 0.04, -0.142, 0.13, 0.012, 0.07, 0.85];
-const HAT_CAP = 0, HAT_HOOD = 1, HAT_PEAK = 2;
-/** What somebody wears follows from the name alone, so everybody in a match sees the same person. */
-function outfitFor(name, color) {
-  let h = 2166136261;
-  for (const c of name + color) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
-  h ^= h >>> 13; h = Math.imul(h, 0x5bd1e995) >>> 0; h ^= h >>> 15;
-  const kind = h % 3, cloth = CLOTH[(h >>> 4) % CLOTH.length], hat = kind === 1 ? ((h >>> 9) % 3 ? HAT_HOOD : HAT_CAP) : (h >>> 9) & 1 ? HAT_CAP : HAT_PEAK;
-  const kit = [...(kind === 0 ? JACKET : kind === 1 ? HOODIE : VESTED)];
-  if (hat === HAT_PEAK) kit.push(VISOR);
-  return { kind, cloth, hat, vest: kind === 2, slack: kind === 1 && hat !== HAT_HOOD, kit, trait: ((h >>> 16) & 1023) / 1023, ready: (h >>> 12) % 3 === 0 ? 1 : 0 };
-}
-
 // ------------------------------------------------------------------------------------------ drawing slots
-// Plain round limbs, tapered limbs, and how many of every other shape one figure has.
-const L_BACK = 0, L_NECK = 2, L_CLAV = 3, L_HIP = 5, L_KNEE = 7, L_ELBOW = 9, L_THUMB = 11, L_SCARF = 13, L_BAND = 14, L_EYE = 16, L_LAMP = 18, L_PROP = 19, LIMBS = 20;
-const T_UPPER = 0, T_FORE = 2, T_THIGH = 4, T_SHIN = 6, TAPERS = 8, K_CLOTH = 5, KITS = 9, IDS = 14;
-const GRAPHITE = [0.17, 0.17, 0.195];
+// How many of every shape one cat has, and which piece is which. Shapes and coats live in cat.js.
+const F_UPPER = 0, F_FORE = 2, F_THIGH = 4, F_SHIN = 6, F_TAIL = 8, TAIL = 5, FURS = F_TAIL + TAIL, L_LAMP = 0, L_PROP = 1, IDS = 14;
+const TAIL_SEG = [0.115, 0.13, 0.13, 0.12, 0.10], TAIL_R = [0.052, 0.068, 0.078, 0.076, 0.058], TAIL_K = [300, 210, 150, 110, 85];
+// Outline ids: one per limb, so that an arm stands out from the belly but not from its own forearm.
+const ID_BODY = 0, ID_LEG = 1, ID_ARM = 3, ID_TAIL = 5, ID_HEAD = 6, ID_EYE = 7, ID_WRAP = 8, ID_CLOTH = 10, ID_LAMP = 12;
+const EYE = [0.0750, 0.0220, -0.1745], EYE_C = Math.cos(0.42), EYE_S = Math.sin(0.42);
+// Scarf: a long end down the back, a short one on the left side of the chest. First point, links, side of the body.
+const ENDS = [{ at: 0, n: 3, x: -0.075, z: 0.185, seg: 0.125, s: 1 }, { at: 4, n: 2, x: -0.07, z: -0.215, seg: 0.125, s: -1 }], KNOTS = 7;
 
 /** Capsule instance from a to b. */
 function bone(m, o, ax, ay, az, bx, by, bz, r, rx, ry, rz) {
@@ -520,7 +390,8 @@ export class Stickman {
     this.wp = new Float64Array(6); this.wo = new Float64Array(6); this.wl = new Float64Array(6);      // weapon pose, settling offset, last pose
     this.hl = new Float64Array(3); this.hr = new Float64Array(3);            // settling offsets of the hands, chest frame
     this.joint = new Float64Array(36);                                       // knees and elbows, see _calm
-    this.scarf = new Float64Array(12); this.scarfV = new Float64Array(12);
+    this.scarf = new Float64Array(KNOTS * 3); this.scarfV = new Float64Array(KNOTS * 3); this.tail = new Float64Array(TAIL * 3 + 3); this.tailV = new Float64Array(TAIL * 3 + 3);
+    this.puff = 0; this.wince = 0; this.room = this.roomT = 1; this.lie = 0; this.simple = false; this.bellyY = this.bellyV = 0;
     this.ragdoll = new Ragdoll(); this.drop = new DropBody();
     this.wd = null; this.geo = null; this.def = null; this.lastAct = 'none'; this.lastActT = 0; this.actRate = 0;
     this.side = 1; this.lastHit = -1; this.lastHitT = 0; this.seed = slot * 7.31 + 1.7;
@@ -558,7 +429,7 @@ export class Stickman {
     const back = dx * Math.sin(y) + dz * Math.cos(y), right = dx * Math.cos(y) - dz * Math.sin(y);     // push in body terms
     const recent = this.time - this.lastHitT < 0.35 ? this.lastHit : -1;
     const k = 2.4 + 1.9 * f;
-    this.side = -this.side;
+    this.side = -this.side; this.puff = 1.35; this.wince = 0.22;
     v[STX] += dx * 1.15 * f; v[STZ] += dz * 1.15 * f;
     if (part === 'head') {
       v[HDP] += back * k * 1.9 + dy * k; v[HDR] -= right * k * 1.8; v[CHP] += back * k * 0.7; v[CHR] -= right * k * 0.5;
@@ -1045,6 +916,8 @@ export class Stickman {
     // Lower jacket: between the pelvis and the ribs, turned half way.
     this._middle();
     this._scarfStep(dt, first);
+    this._belly(dt, first);
+    this._tailStep(dt, first);
     this.stale = false;
   }
 
@@ -1065,6 +938,15 @@ export class Stickman {
     if (k < 1e-3) return;
     xx /= k; xy /= k; xz /= k;
     B[0] = xx; B[1] = xy; B[2] = xz; B[3] = yx; B[4] = yy; B[5] = yz; B[6] = xy * yz - xz * yy; B[7] = xz * yx - xx * yz; B[8] = xx * yy - xy * yx;
+  }
+
+  /** The belly has a weight of its own: every jolt of the hips reaches it late and swings on in it. */
+  _belly(dt, first) {
+    const y = this.P[1], v = first ? 0 : clamp((y - this.bellyY) / dt, -3, 3);
+    if (first) this.sx[BLY] = this.sv[BLY] = 0; else this.sv[BLY] = clamp(this.sv[BLY] - (v - this.bellyV) * 0.34, -0.7, 0.7);
+    this.bellyY = y; this.bellyV = v;
+    this._spring(this.sys.springs(dt).k, BLY, 0);
+    if (this.wince > 0) this.wince -= dt;
   }
 
   _spring(K, i, target) {
@@ -1291,7 +1173,15 @@ export class Stickman {
     const fade = Math.exp(-15 * dt);
     M[o + 6] *= fade; M[o + 7] *= fade; M[o + 8] *= fade;
     if (Math.abs(M[o + 6]) + Math.abs(M[o + 7]) + Math.abs(M[o + 8]) < 1e-4) return;
-    const nx = x + M[o + 6], ny = y + M[o + 7], nz = z + M[o + 8], len = Math.sqrt(x * x + y * y + z * z), n = Math.sqrt(nx * nx + ny * ny + nz * nz), k = len / Math.max(n, len * 0.3);
+    const nx = x + M[o + 6], ny = y + M[o + 7], nz = z + M[o + 8];
+    if (j < HIL) {
+      // Of all the places both bones of the arm allow, the elbow takes the one nearest to where it is held back.
+      const e = (j + 2) * 3;
+      solveTwoBone(P[a], P[a + 1], P[a + 2], P[e], P[e + 1], P[e + 2], UPPER, FORE, nx, ny, nz, IK, 0);
+      P[b] = IK[0]; P[b + 1] = IK[1]; P[b + 2] = IK[2];
+      return;
+    }
+    const len = Math.sqrt(x * x + y * y + z * z), n = Math.sqrt(nx * nx + ny * ny + nz * nz), k = len / Math.max(n, len * 0.3);
     P[b] = P[a] + nx * k; P[b + 1] = P[a + 1] + ny * k; P[b + 2] = P[a + 2] + nz * k;
   }
 
@@ -1325,21 +1215,21 @@ export class Stickman {
     const c = Math.cos(TAU * this.phase) * this.moveW;
     if (long) {
       // Low ready: the butt stays in the pocket and the muzzle hangs, so that raising it is one short movement.
-      wp[0] = lerp(0.1, 0.11, low); wp[1] = lerp(-0.055, -0.085, low); wp[2] = lerp(-0.064, -0.058, low); wp[3] = lerp(0.12, 0.26, low); wp[4] = lerp(-0.4, -0.62, low); wp[5] = lerp(-0.04, -0.12, low);
+      wp[0] = lerp(0.145, 0.15, low); wp[1] = lerp(-0.095, -0.125, low); wp[2] = lerp(-0.178, -0.18, low); wp[3] = lerp(0.12, 0.26, low); wp[4] = lerp(-0.4, -0.62, low); wp[5] = lerp(-0.04, -0.12, low);
       // Some people prefer high ready: butt low at the ribs, muzzle at the height of the eyes.
-      if (this.outfit.ready) mix(wp, (1 - hot) * (1 - ads), 0.125, -0.25, -0.08, lerp(0.2, 0.26, low), lerp(0.27, 0.34, low), -0.1);
+      if (this.outfit.ready) mix(wp, (1 - hot) * (1 - ads), 0.17, -0.25, -0.215, lerp(0.2, 0.26, low), lerp(0.27, 0.34, low), -0.1);
       mix(wp, hot, pk[0] + 0.012, pk[1] - 0.016, pk[2], 0, 0, 0);
-      mix(wp, carry, 0.15 + swayX * 0.02, -0.33 + swayY * 0.016, -0.17 + c * 0.024, 0.98 + c * 0.09, 0.62 + swayY * 0.06, -0.32);
+      mix(wp, carry, 0.20 + swayX * 0.02, -0.25 + swayY * 0.016, -0.30 + c * 0.024, 0.98 + c * 0.09, 0.62 + swayY * 0.06, -0.32);
       mix(wp, ads, pk[0], pk[1], pk[2], 0, 0, 0);
     } else {
-      wp[0] = lerp(0.02, 0.04, low); wp[1] = lerp(-0.23, -0.27, low); wp[2] = lerp(-0.36, -0.31, low); wp[3] = lerp(0.03, 0.12, low); wp[4] = lerp(-0.5, -0.68, low); wp[5] = 0;
+      wp[0] = lerp(0.02, 0.04, low); wp[1] = lerp(-0.23, -0.27, low); wp[2] = lerp(-0.42, -0.40, low); wp[3] = lerp(0.03, 0.12, low); wp[4] = lerp(-0.5, -0.68, low); wp[5] = 0;
       mix(wp, Math.max(hot, ads), 0.012, -0.01, -0.45, 0, 0, 0);
       // One-handed run: the pistol arm pumps against the legs.
       const f = c > 0 ? c : 0;
-      mix(wp, carry, 0.18 - f * 0.08, -0.3 + f * 0.14 + Math.abs(c) * 0.02, -0.12 - c * 0.2, 0.12 + f * 0.25, -0.35 + c * 0.55, -0.1);
+      mix(wp, carry, 0.30 - f * 0.12, -0.3 + f * 0.14 + Math.abs(c) * 0.02, -0.17 - c * 0.2, 0.12 + f * 0.25, -0.35 + c * 0.55, -0.1);
     }
     // Climbing: the gun goes up in the right hand, out of the way.
-    if (this.climb > 0) { if (long) mix(wp, this.climb, 0.17, -0.3, -0.1, 0.12, 0.85, -0.25); else mix(wp, this.climb, 0.21, -0.27, -0.2, 0, 0.7, -0.1); }
+    if (this.climb > 0) { if (long) mix(wp, this.climb, 0.24, -0.3, -0.24, 0.12, 0.85, -0.25); else mix(wp, this.climb, 0.27, -0.27, -0.27, 0, 0.7, -0.1); }
     // Reloads and bolt work: the gun is brought into the working space in front of the face.
     let slung = 0, drawn = 0;
     const scene = act === 'reload' ? d.scene : act === 'cycle' ? PRESENT[d.def.cycle] : null;
@@ -1348,8 +1238,8 @@ export class Stickman {
       wp[0] += k[0] * w; wp[1] += k[1] * w; wp[2] += k[2] * w; wp[3] += k[3] * w; wp[4] += k[4] * w; wp[5] += k[5] * w;
     } else if (act === 'throw' || act === 'melee') slung = swell(at, 0, 0.13, 0.84, 1);
     else if (act === 'draw') drawn = 1 - minJerk(at / 0.82);
-    if (slung > 0) { if (long) mix(wp, slung, -0.02, -0.26, -0.1, 0.55, -0.95, 0.2); else if (act === 'throw') mix(wp, slung, 0.165, -0.5, 0.0, 0, -1.5, 0.05); else mix(wp, slung, -0.14, -0.3, -0.24, 0.35, -0.8, 0.3); }
-    if (drawn > 0) { if (long) mix(wp, drawn, 0.12, -0.34, 0.1, -0.4, -1.15, 0.35); else mix(wp, drawn, 0.2, -0.5, 0.02, 0, -1.35, 0); }
+    if (slung > 0) { if (long) mix(wp, slung, -0.02, -0.24, -0.27, 0.55, -0.95, 0.2); else if (act === 'throw') mix(wp, slung, 0.28, -0.5, 0.0, 0, -1.5, 0.05); else mix(wp, slung, -0.18, -0.3, -0.34, 0.35, -0.8, 0.3); }
+    if (drawn > 0) { if (long) mix(wp, drawn, 0.24, -0.32, -0.12, -0.4, -1.15, 0.35); else mix(wp, drawn, 0.31, -0.5, 0.0, 0, -1.35, 0); }
     // Gun against a wall: tip it up instead of poking through.
     const world = this.sys.world;
     if (!this.far && world && --this.wallProbe < 0) {
@@ -1384,7 +1274,7 @@ export class Stickman {
     if (long && aim > 0.002) {
       // The butt is in the pocket. The gun comes up a little, the eye comes down to the sight line: neck, not gun, does most.
       const zz = sz - rb * 0.7 - wp[2], ox = bx - C[6] * zz - (W[3] * st[1] + W[6] * st[2]) * k, oy = by - C[7] * zz - (W[4] * st[1] + W[7] * st[2]) * k, oz = bz - C[8] * zz - (W[5] * st[1] + W[8] * st[2]) * k;
-      const dx = P[h] - H[6] * 0.088 + H[0] * 0.03 + H[3] * 0.01 - ox - W[3] * d.sightY, dy = P[h + 1] - H[7] * 0.088 + H[1] * 0.03 + H[4] * 0.01 - oy - W[4] * d.sightY, dz = P[h + 2] - H[8] * 0.088 + H[2] * 0.03 + H[5] * 0.01 - oz - W[5] * d.sightY;
+      const dx = P[h] - H[6] * 0.13 + H[0] * AIM_X + H[3] * AIM_Y - ox - W[3] * d.sightY, dy = P[h + 1] - H[7] * 0.13 + H[1] * AIM_X + H[4] * AIM_Y - oy - W[4] * d.sightY, dz = P[h + 2] - H[8] * 0.13 + H[2] * AIM_X + H[5] * AIM_Y - oz - W[5] * d.sightY;
       const gu = dx * W[3] + dy * W[4] + dz * W[5], gr = dx * W[0] + dy * W[1] + dz * W[2];
       up = clamp(gu, -0.02, 0.062) * aim; rt = clamp(gr * 0.45, -0.045, 0.02) * aim;
       const du = clamp(gu - up, -0.09, 0.11) * aim, dr = clamp(gr - rt, -0.08, 0.06) * aim;
@@ -1397,7 +1287,7 @@ export class Stickman {
     let ox = bx - (W[3] * st[1] + W[6] * st[2]) * k + W[3] * up + W[0] * rt, oy = by - (W[4] * st[1] + W[7] * st[2]) * k + W[4] * up + W[1] * rt, oz = bz - (W[5] * st[1] + W[8] * st[2]) * k + W[5] * up + W[2] * rt;
     if (long) { ox += W[6] * rb * 0.3 * k; oy += W[7] * rb * 0.3 * k; oz += W[8] * rb * 0.3 * k; } else if (aim > 0.002) {
       // Pistol: both arms push it out in front of the right eye, and it jumps in the wrists.
-      const ext = 0.565 - rb * 1.6, ex = P[h] - H[6] * 0.088 + H[0] * 0.012 + H[3] * 0.008, ey = P[h + 1] - H[7] * 0.088 + H[1] * 0.012 + H[4] * 0.008, ez = P[h + 2] - H[8] * 0.088 + H[2] * 0.012 + H[5] * 0.008;
+      const ext = 0.52 - rb * 1.6, ex = P[h] - H[6] * 0.13 + H[0] * 0.035 + H[3] * -0.045, ey = P[h + 1] - H[7] * 0.13 + H[1] * 0.035 + H[4] * -0.045, ez = P[h + 2] - H[8] * 0.13 + H[2] * 0.035 + H[5] * -0.045;
       euler(F2, yaw, pitch, cant);
       const tx = ex - F2[3] * (d.sightY + 0.004) - F2[6] * ext, ty = ey - F2[4] * (d.sightY + 0.004) - F2[7] * ext, tz = ez - F2[5] * (d.sightY + 0.004) - F2[8] * ext, lift = rp * 0.16;
       ox += (tx - ox) * aim; oy += (ty + wy + inY + lift - oy) * aim; oz += (tz - oz) * aim;
@@ -1469,13 +1359,13 @@ export class Stickman {
     else if (act === 'draw') {
       this._point(WPN, lh[0], lh[1], lh[2]);
       const k = minJerk((at - 0.12) / 0.6), x = T[0], y = T[1], z = T[2];
-      this._point(CHE, long ? -0.2 : -0.1, long ? -0.38 : -0.27, long ? -0.16 : -0.2);
+      this._point(CHE, long ? -0.29 : -0.16, long ? -0.36 : -0.27, long ? -0.2 : -0.32);
       T[0] += (x - T[0]) * k; T[1] += (y - T[1]) * k; T[2] += (z - T[2]) * k; loose = true;
     } else {
       this._point(WPN, lh[0], lh[1], lh[2] + back);
       if (!long && carry > 0.01) {
         const x = T[0], y = T[1], z = T[2], c = -Math.cos(TAU * this.phase) * this.moveW, f = c > 0 ? c : 0;
-        this._point(CHE, -0.19 + f * 0.1, -0.3 + f * 0.17 + Math.abs(c) * 0.02, -0.1 - c * 0.23);
+        this._point(CHE, -0.30 + f * 0.13, -0.3 + f * 0.17 + Math.abs(c) * 0.02, -0.1 - c * 0.23);
         T[0] = x + (T[0] - x) * carry; T[1] = y + (T[1] - y) * carry; T[2] = z + (T[2] - z) * carry;
       }
     }
@@ -1493,10 +1383,10 @@ export class Stickman {
     rx += C[0] * hr[0] + C[3] * hr[1] + C[6] * hr[2]; ry += C[1] * hr[0] + C[4] * hr[1] + C[7] * hr[2]; rz += C[2] * hr[0] + C[5] * hr[1] + C[8] * hr[2];
 
     const pump = long ? 0 : carry, set = Math.max(ads, this.hotW), eR = HO.eR, eL = HO.eL, fight = this.looseY * 1.6;
-    this._arm(0, lx, ly, lz, lerp(lerp(-0.42, eL[0], set) + fight, -0.3, pump), lerp(lerp(-1, eL[1], set), -0.35, pump), lerp(lerp(0.12, eL[2], set), 0.95, pump), (act === 'none' || (act === 'cycle' && d.def.cycle === 'pump')) && (long || carry < 0.01) && this.climb === 0 ? lh : null);
+    this._arm(0, lx, ly, lz, lerp(lerp(-0.85, eL[0], set) + fight, -0.75, pump), lerp(lerp(-1, eL[1], set), -0.35, pump), lerp(lerp(-0.05, eL[2], set), 0.95, pump), (act === 'none' || act === 'reload' || (act === 'cycle' && d.def.cycle === 'pump')) && (long || carry < 0.01) && this.climb === 0 ? lh : null);
     // How far the hand is from the place on the gun it settled for (sliding along the fore-end is no error).
     this.handErrL = loose || this.climb > 0 ? 0 : Math.hypot(P[HAL * 3] - T[0], P[HAL * 3 + 1] - T[1], P[HAL * 3 + 2] - T[2]);
-    this._arm(1, rx, ry, rz, lerp(lerp(0.4, eR[0], set) + fight, 0.3, pump), lerp(lerp(-1, eR[1], set), -0.35, pump), lerp(lerp(0.3, eR[2], set), 0.95, pump), null);
+    this._arm(1, rx, ry, rz, lerp(lerp(0.85, eR[0], set) + fight, 0.75, pump), lerp(lerp(-1, eR[1], set), -0.35, pump), lerp(lerp(0.2, eR[2], set), 0.95, pump), null);
     this._calm(dt, SHL, ELL, 2); this._calm(dt, SHR, ELR, 3); this.calmed = true;
     const g = HAR * 3;
     this.handErrR = Math.hypot(P[g] - rx, P[g + 1] - ry, P[g + 2] - rz);
@@ -1615,25 +1505,64 @@ export class Stickman {
     P[el] = IK[0]; P[el + 1] = IK[1]; P[el + 2] = IK[2]; P[ha] = IK[3]; P[ha + 1] = IK[4]; P[ha + 2] = IK[5];
   }
 
-  // ------------------------------------------------------------------ scarf
+  // ------------------------------------------------------------------ scarf and tail
   _scarfStep(dt, first) {
-    const S = this.scarf, V = this.scarfV, P = this.P, C = this.C, n = NEK * 3, seg = 0.105;
-    S[0] = P[n] + C[6] * 0.05 - C[0] * 0.03 + C[3] * 0.025; S[1] = P[n + 1] + C[7] * 0.05 - C[1] * 0.03 + C[4] * 0.025; S[2] = P[n + 2] + C[8] * 0.05 - C[2] * 0.03 + C[5] * 0.025;
-    if (first) { for (let i = 1; i < 4; i++) { S[i * 3] = S[0] + C[6] * 0.03 * i; S[i * 3 + 1] = S[1] - seg * i; S[i * 3 + 2] = S[2] + C[8] * 0.03 * i; } V.fill(0); return; }
-    const h = Math.min(dt, 0.04), drag = Math.exp(-5.5 * h), t = this.time;
-    for (let i = 1; i < 4; i++) {
-      const o = i * 3, q = o - 3, ox = S[o], oy = S[o + 1], oz = S[o + 2], gust = noise1(t * 1.7 + i * 0.4, 31) * 1.2;
-      V[o] = V[o] * drag + C[0] * gust * h; V[o + 1] = (V[o + 1] - 7.5 * h) * drag; V[o + 2] = V[o + 2] * drag + C[2] * gust * h;
-      let x = ox + V[o] * h, y = oy + V[o + 1] * h, z = oz + V[o + 2] * h;
-      for (let r = 0; r < 2; r++) {
-        // Keep it behind the back, then restore the length.
-        const b = (x - P[n]) * C[6] + (y - P[n + 1]) * C[7] + (z - P[n + 2]) * C[8], w = 0.055 + 0.008 * i - b;
-        if (w > 0) { x += C[6] * w; y += C[7] * w; z += C[8] * w; }
-        const dx = x - S[q], dy = y - S[q + 1], dz = z - S[q + 2], l = seg / (Math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-9);
-        x = S[q] + dx * l; y = S[q + 1] + dy * l; z = S[q + 2] + dz * l;
+    const S = this.scarf, V = this.scarfV, P = this.P, C = this.C, n = NEK * 3, h = Math.min(dt, 0.04), t = this.time, drag = Math.exp(-(t - this.seed < 0.6 ? 30 : 4.6) * h);      // just drawn, the cloth first settles
+    for (let c = 0; c < ENDS.length; c++) {
+      const e = ENDS[c], a = e.at * 3, seg = e.seg;
+      for (let k = 0; k < 3; k++) S[a + k] = P[n + k] + C[k] * e.x + C[3 + k] * 0.012 + C[6 + k] * e.z;
+      if (first) { for (let i = 1; i <= e.n; i++) { const o = a + i * 3; S[o] = S[a] + C[6] * e.s * 0.036 * i; S[o + 1] = S[a + 1] - seg * 0.95 * i; S[o + 2] = S[a + 2] + C[8] * e.s * 0.036 * i; V[o] = V[o + 1] = V[o + 2] = 0; } continue; }
+      for (let i = 1; i <= e.n; i++) {
+        const o = a + i * 3, q = o - 3, ox = S[o], oy = S[o + 1], oz = S[o + 2], gust = noise1(t * 1.9 + i * 0.45 + c * 5, 31) * 2.1, lift = noise1(t * 1.3 + i * 0.3, 33 + c) * 1.2 * e.s;
+        V[o] = V[o] * drag + (C[0] * gust + C[6] * lift) * h; V[o + 1] = (V[o + 1] - 8.8 * h) * drag; V[o + 2] = V[o + 2] * drag + (C[2] * gust + C[8] * lift) * h;
+        let x = ox + V[o] * h, y = oy + V[o + 1] * h, z = oz + V[o + 2] * h;
+        for (let r = 0; r < 2; r++) {
+          // It lies on the fur of back or chest, then the length is restored.
+          const dx0 = x - P[n], dy0 = y - P[n + 1], dz0 = z - P[n + 2], up = dx0 * C[3] + dy0 * C[4] + dz0 * C[5], b = (dx0 * C[6] + dy0 * C[7] + dz0 * C[8]) * e.s, w = 0.205 + 0.085 * smoothstep(0.02, 0.34, -up) - b;
+          if (w > 0) { x += C[6] * w * e.s; y += C[7] * w * e.s; z += C[8] * w * e.s; }
+          const dx = x - S[q], dy = y - S[q + 1], dz = z - S[q + 2], l = seg / (Math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-9);
+          x = S[q] + dx * l; y = S[q + 1] + dy * l; z = S[q + 2] + dz * l;
+        }
+        V[o] = clamp((x - ox) / h, -7, 7); V[o + 1] = clamp((y - oy) / h, -7, 3); V[o + 2] = clamp((z - oz) / h, -7, 7);
+        S[o] = x; S[o + 1] = y; S[o + 2] = z;
       }
-      V[o] = clamp((x - ox) / h, -9, 9); V[o + 1] = clamp((y - oy) / h, -9, 9); V[o + 2] = clamp((z - oz) / h, -9, 9);
-      S[o] = x; S[o + 1] = y; S[o + 2] = z;
+    }
+  }
+
+  /**
+   * The tail is a chain that wants to keep a curve and is always a little late: it sways against the hips when walking,
+   * streams out behind a run, sinks when sneaking and stands up, twice as thick, after a hit. Dead, it just falls.
+   */
+  _tailStep(dt, first) {
+    const S = this.tail, U = this.tailV, P = this.P, V = this.V, B = this.B, t = this.time, live = this.alive ? 1 : 0, sp = Math.sin(this.pYaw), cp = Math.cos(this.pYaw);
+    for (let k = 0; k < 3; k++) S[k] = P[k] + B[3 + k] * 0.015 + B[6 + k] * 0.18;
+    this.puff *= Math.exp(-2.1 * dt);
+    const world = this.sys.world;
+    if (live && !this.far && world && (this.wallProbe === 1 || first)) this.roomT = world.raycast(P[0], P[1] + 0.1, P[2], sp, 0, cp, 0.8, RH, 'walk') ? clamp01((RH.t - 0.28) / 0.45) : 1;
+    this.room = first ? this.roomT : damp(this.room, this.roomT, 9, dt);
+    const low = Math.max(this.snk, clamp01(this.sx[CRO]) * 0.8), run = this.runW, walk = this.moveW, puff = clamp01(this.puff), swish = Math.sin(t * 1.15 + this.seed) * 0.28 * (1 - walk) * (1 - 0.6 * this.adsW);
+    const n = dt > 0.018 ? 2 : 1, h = Math.min(dt, 0.05) / n, floor = this.state.y + 0.055;
+    let tx = S[0], ty = S[1], tz = S[2];
+    for (let i = 0; i < TAIL; i++) {
+      const o = (i + 1) * 3, q = o - 3, f = i / (TAIL - 1);
+      // Elevation and side of this link: out and down at the root, then up again.
+      const el = lerp(lerp(lerp(-0.75, 1.0, smooth01(f * 1.05)), lerp(-1.0, 0.15, f), low), lerp(-0.25, 0.3, f), run) + puff * lerp(0.9, 0.5, f) + (1 - this.room) * lerp(-0.4, 0.9, f);
+      const side = swish * (0.3 + f) + (Math.sin(TAU * this.phase - f * 1.7) * lerp(0.42, 0.22, run) * walk) * (0.4 + f * 0.8) + noise1(t * 0.5 + f, this.seed + 61) * 0.25 * f - this.yawRate * 0.05 * f;
+      const ce = Math.cos(el) * lerp(0.35, 1, this.room), se = Math.sin(el), l = TAIL_SEG[i] / Math.sqrt(ce * ce + se * se + side * side);
+      tx += (sp * ce + cp * side) * l; ty += se * l; tz += (cp * ce - sp * side) * l;
+      if (first) { S[o] = tx; S[o + 1] = Math.max(ty, floor); S[o + 2] = tz; U[o] = U[o + 1] = U[o + 2] = 0; continue; }
+      const k = TAIL_K[i] * live, d = Math.exp(-(live ? Math.sqrt(k) * 0.72 : 3.5) * h), g = live ? 0 : -8;
+      for (let r = 0; r < n; r++) {
+        const ox = S[o], oy = S[o + 1], oz = S[o + 2];
+        U[o] = (U[o] + (tx - ox) * k * h) * d; U[o + 1] = (U[o + 1] + ((ty - oy) * k + g) * h) * d; U[o + 2] = (U[o + 2] + (tz - oz) * k * h) * d;
+        let x = ox + U[o] * h, y = oy + U[o + 1] * h, z = oz + U[o + 2] * h;
+        const m = live ? floor : this.lie + 0.055;
+        if (y < m) y = m;
+        const dx = x - S[q], dy = y - S[q + 1], dz = z - S[q + 2], e = TAIL_SEG[i] / (Math.sqrt(dx * dx + dy * dy + dz * dz) + 1e-9);
+        x = S[q] + dx * e; y = S[q + 1] + dy * e; z = S[q + 2] + dz * e;
+        U[o] = clamp((x - ox) / h, -8, 8); U[o + 1] = clamp((y - oy) / h, -8, 8); U[o + 2] = clamp((z - oz) / h, -8, 8);
+        S[o] = x; S[o + 1] = y; S[o + 2] = z;
+      }
     }
   }
 
@@ -1672,9 +1601,10 @@ export class Stickman {
     this._scarfStep(dt, false);
     // The cloth may not sink into the floor the body lies on.
     if (world) {
-      const y = this._deadFloor(world);
-      for (let i = 1; i < 4; i++) if (this.scarf[i * 3 + 1] < y + 0.02) { this.scarf[i * 3 + 1] = y + 0.02; this.scarfV[i * 3] *= 0.8; this.scarfV[i * 3 + 1] = 0; this.scarfV[i * 3 + 2] *= 0.8; }
+      const y = this.lie = this._deadFloor(world);
+      for (let i = 1; i < KNOTS; i++) if (i !== 4 && this.scarf[i * 3 + 1] < y + 0.02) { this.scarf[i * 3 + 1] = y + 0.02; this.scarfV[i * 3] *= 0.8; this.scarfV[i * 3 + 1] = 0; this.scarfV[i * 3 + 2] *= 0.8; }
     }
+    this._tailStep(dt, false);
     this.settled = this.ragdoll.asleep && (this.drop.asleep || !this.drop.active) && this.ragdoll.age > 1;
     return true;
   }
@@ -1721,68 +1651,51 @@ export class Stickman {
   }
 
   _write() {
-    const sys = this.sys, I = sys.shapes, m = I.limb.arr, base = this.slot * LIMBS * 16, tm = I.taper.arr, tb = this.slot * TAPERS * 16, P = this.P, C = this.C, V = this.V, W = this.W, O = this.O, H = this.H, B = this.B, F = this.hf, G = this.hg, fit = this.outfit;
-    const X0 = C[0], X1 = C[1], X2 = C[2], thick = this.ink, ink = thick * 0.0001;
-    for (let i = 0; i < DRAW.length; i += 4) {
-      const a = DRAW[i + 1] * 3, b = DRAW[i + 2] * 3;
-      bone(m, base + DRAW[i] * 16, P[a], P[a + 1], P[a + 2], P[b], P[b + 1], P[b + 2], DRAW[i + 3] * ink, X0, X1, X2);
-    }
-    const a = NEK * 3, b = HED * 3, nx = P[b] - P[a], ny = P[b + 1] - P[a + 1], nz = P[b + 2] - P[a + 2], S = this.scarf;
-    bone(m, base + L_NECK * 16, P[a], P[a + 1], P[a + 2], P[a] + nx * 0.6, P[a + 1] + ny * 0.6, P[a + 2] + nz * 0.6, 0.043, X0, X1, X2);
-    // Clothes: both halves of the jacket, the vest over it.
-    const one = this.slot * 16, two = this.slot * 32, fat = 1 + (thick - 1) * 0.25, slim = 0.92 * fat;
-    place(I.chest.arr, one, C, 0, slim, 1, slim, P[a], P[a + 1], P[a + 2]);
-    if (fit.vest && sys.tailored) place(I.vest.arr, one, C, 0, fat, 1, fat, P[a], P[a + 1], P[a + 2]);
-    else if (fit.vest) place(I.vest.arr, one, C, 0, 1.06 * slim, 0.94, 1.13 * slim, P[a] - C[3] * 0.012, P[a + 1] - C[4] * 0.012, P[a + 2] - C[5] * 0.012);
-    place(I.belly.arr, one, B, 0, slim, this.waist / 0.35, slim, P[0], P[1], P[2]);
-    // Scarf in the player's colour: a wrap, a short end on the chest and a long one on the back.
-    bone(m, base + L_SCARF * 16, P[a] + nx * 0.02, P[a + 1] + ny * 0.02, P[a + 2] + nz * 0.02, P[a] + nx * 0.24, P[a + 1] + ny * 0.24, P[a + 2] + nz * 0.24, 0.059 * (1 + 0.95 * this.far01), X0, X1, X2);
-    // Far away the cloth is drawn broader: it is what tells people apart.
-    const km = I.box.arr, kb = this.slot * KITS * 16, wide = 0.066 * (1 + 1.9 * this.far01), kx = P[a] - C[0] * 0.022 - C[6] * 0.052, ky = P[a + 1] - C[1] * 0.022 - C[7] * 0.052, kz = P[a + 2] - C[2] * 0.022 - C[8] * 0.052;
-    ribbon(km, kb + K_CLOTH * 16, kx, ky, kz, kx - C[0] * 0.014 - C[3] * 0.15 - C[6] * 0.036, ky - C[1] * 0.014 - C[4] * 0.15 - C[7] * 0.036, kz - C[2] * 0.014 - C[5] * 0.15 - C[8] * 0.036, wide * 0.95, 0.02, X0, X1, X2);
-    // Cloth never hangs flat: every length is turned a little further, so there is colour to see from any side.
-    for (let i = 0; i < 3; i++) {
-      const o = i * 3, u = CLOTH_TURN[i * 2], w = CLOTH_TURN[i * 2 + 1];
-      ribbon(km, kb + (K_CLOTH + 1 + i) * 16, S[o], S[o + 1], S[o + 2], S[o + 3], S[o + 4], S[o + 5], wide * (1 + 0.06 * i), 0.018 * (1 + 1.8 * this.far01), C[0] * u + C[6] * w, C[1] * u + C[7] * w, C[2] * u + C[8] * w);
-    }
+    const I = this.sys.shapes, P = this.P, C = this.C, W = this.W, O = this.O, H = this.H, B = this.B, F = this.hf, one = this.slot * 16, two = this.slot * 32, s = this.state;
+    const X0 = C[0], X1 = C[1], X2 = C[2], fat = 1 + (this.ink - 1) * 0.2, a = NEK * 3, b = HED * 3, plain = this.simple;
+    // Only one of the two levels of detail is drawn: the other one has no size.
+    const near = plain ? 0 : 1, far = plain ? 1 : 0, m = (plain ? I.limbF : I.limb).arr, mb = this.slot * FURS * 16;
+    // Trunk: the belly breathes, hangs and is always a moment late.
+    const br = Math.sin(this.br) * (0.008 + 0.012 * this.exert), jig = this.alive ? clamp(this.sx[BLY], -0.04, 0.04) : 0, wide = fat * (1 + br - jig * 1.5), k = this.waist / 0.35;
+    const bx = P[0] + B[3] * jig, by = P[1] + B[4] * jig, bz = P[2] + B[5] * jig;
+    place(I.belly.arr, one, B, 0, wide * near, k * near, wide * near, bx, by, bz); place(I.bellyF.arr, one, B, 0, wide * far, k * far, wide * far, bx, by, bz);
+    const cw = fat * (1 + br * 0.6);
+    place(I.chest.arr, one, C, 0, cw * near, near, cw * near, P[a], P[a + 1], P[a + 2]); place(I.chestF.arr, one, C, 0, cw * far, far, cw * far, P[a], P[a + 1], P[a + 2]);
+    place(I.head.arr, one, H, 0, fat * near, fat * near, fat * near, P[b], P[b + 1], P[b + 2]); place(I.headF.arr, one, H, 0, fat * far, fat * far, fat * far, P[b], P[b + 1], P[b + 2]);
+    const swell_ = 1 + 0.10 * clamp01(this.puff);
     for (let i = 0; i < 2; i++) {
-      const s = (SHL + i) * 3, e = (ELL + i) * 3, h = (HAL + i) * 3, o = i * 9, g = i * 3;
-      // Sleeves; the forearm ends at the wrist, the hand has its own direction.
+      const sh = (SHL + i) * 3, e = (ELL + i) * 3, h = (HAL + i) * 3, o = i * 9;
+      // The forearm ends at the wrist, the paw has its own direction.
       const wx = P[h] - F[o + 3] * WRIST, wy = P[h + 1] - F[o + 4] * WRIST, wz = P[h + 2] - F[o + 5] * WRIST;
-      bone(tm, tb + (T_UPPER + i) * 16, P[s], P[s + 1], P[s + 2], P[e], P[e + 1], P[e + 2], 0.0365 * thick, X0, X1, X2);
-      bone(tm, tb + (T_FORE + i) * 16, P[e], P[e + 1], P[e + 2], wx, wy, wz, 0.031 * thick, X0, X1, X2);
-      this._joint(m, base + (L_ELBOW + i) * 16, s, e, h, 0.006, 0.0325 * thick);
-      // Armband.
-      bone(m, base + (L_BAND + i) * 16, lerp(P[s], P[e], 0.38), lerp(P[s + 1], P[e + 1], 0.38), lerp(P[s + 2], P[e + 2], 0.38), lerp(P[s], P[e], 0.5), lerp(P[s + 1], P[e + 1], 0.5), lerp(P[s + 2], P[e + 2], 0.5), 0.0425 * thick * (1 + 0.45 * this.far01), X0, X1, X2);
-      const hold = i ? this.wd.RG : this.wd.LG, w = this.hn[i], q = hold.thumb, zs = 1 + (hold.thick - 1) * w;
-      place(I.hand.arr, two + i * 16, F, o, fat, fat, zs * fat, P[h] - F[o + 6] * 0.012, P[h + 1] - F[o + 7] * 0.012, P[h + 2] - F[o + 8] * 0.012);
-      const y0 = lerp(0.0, q[0], w), g0 = lerp(0.036, q[1], w), n0 = lerp(0.002, q[2], w), y1 = lerp(0.036, q[3], w), g1 = lerp(0.044, q[4], w), n1 = lerp(0.022, q[5], w);
-      bone(m, base + (L_THUMB + i) * 16, P[h] + F[o + 3] * y0 + G[g] * g0 - F[o + 6] * n0, P[h + 1] + F[o + 4] * y0 + G[g + 1] * g0 - F[o + 7] * n0, P[h + 2] + F[o + 5] * y0 + G[g + 2] * g0 - F[o + 8] * n0,
-        P[h] + F[o + 3] * y1 + G[g] * g1 - F[o + 6] * n1, P[h + 1] + F[o + 4] * y1 + G[g + 1] * g1 - F[o + 7] * n1, P[h + 2] + F[o + 5] * y1 + G[g + 2] * g1 - F[o + 8] * n1, 0.0125 * thick, X0, X1, X2);
-      // Legs: trouser, knee, shin, boot.
-      const hi = (HIL + i) * 3, kn = (KNL + i) * 3, an = (ANL + i) * 3, he = (HEL + i) * 3, to = (TOL + i) * 3;
-      bone(tm, tb + (T_THIGH + i) * 16, P[hi], P[hi + 1], P[hi + 2], P[kn], P[kn + 1], P[kn + 2], 0.046 * thick, X0, X1, X2);
-      bone(tm, tb + (T_SHIN + i) * 16, P[kn], P[kn + 1], P[kn + 2], P[an], P[an + 1], P[an + 2], 0.0375 * thick, X0, X1, X2);
-      this._joint(m, base + (L_KNEE + i) * 16, hi, kn, an, 0.008, 0.0385 * thick);
-      this._boot(I.shoe.arr, two + i * 16, he, to, an, fat);
-      // Two paper-white strokes for eyes.
-      const ex = (i ? 0.035 : -0.035), ey = this.alive ? 0.006 : 0.0, ez = -0.0955, r = 0.016;
-      const cx = P[b] + H[0] * ex + H[3] * ey + H[6] * ez, cy = P[b + 1] + H[1] * ex + H[4] * ey + H[7] * ez, cz = P[b + 2] + H[2] * ex + H[5] * ey + H[8] * ez;
-      const bl = this.alive ? (frac(this.time * 0.23 + this.seed) > 0.985 ? 0.15 : 1) : 0.0, ux = H[3] * r * bl + H[0] * r * (1 - bl) * 0.8, uy = H[4] * r * bl + H[1] * r * (1 - bl) * 0.8, uz = H[5] * r * bl + H[2] * r * (1 - bl) * 0.8;
-      bone(m, base + (L_EYE + i) * 16, cx - ux, cy - uy, cz - uz, cx + ux, cy + uy, cz + uz, 0.0115, H[0], H[1], H[2]);
+      bone(m, mb + (F_UPPER + i) * 16, P[sh], P[sh + 1], P[sh + 2], P[e], P[e + 1], P[e + 2], 0.079 * fat * swell_, X0, X1, X2);
+      bone(m, mb + (F_FORE + i) * 16, P[e], P[e + 1], P[e + 2], wx, wy, wz, 0.067 * fat * swell_, X0, X1, X2);
+      place((i ? I.pawR : I.pawL).arr, one, F, o, fat, fat, fat, P[h] - F[o + 6] * 0.020, P[h + 1] - F[o + 7] * 0.020, P[h + 2] - F[o + 8] * 0.020);
+      const hi = (HIL + i) * 3, kn = (KNL + i) * 3, an = (ANL + i) * 3;
+      bone(m, mb + (F_THIGH + i) * 16, P[hi], P[hi + 1], P[hi + 2], P[kn], P[kn + 1], P[kn + 2], 0.128 * fat * swell_, X0, X1, X2);
+      bone(m, mb + (F_SHIN + i) * 16, P[kn], P[kn + 1], P[kn + 2], P[an], P[an + 1], P[an + 2], 0.097 * fat * swell_, X0, X1, X2);
+      this._boot((i ? I.footR : I.footL).arr, one, (HEL + i) * 3, (TOL + i) * 3, an, fat);
+      // Eyes sit on the sides of the face: they look ahead and a little outwards, and close now and then.
+      const sg = i ? 1 : -1, ex = EYE[0] * sg, c = EYE_C, d = EYE_S * sg, close = this.alive ? (frac(this.time * 0.21 + this.seed) > 0.975 || this.wince > 0 ? 0.12 : 1 - 0.22 * this.adsW - 0.12 * this.snk) : 0.1;
+      for (let q = 0; q < 3; q++) { F2[q] = H[q] * c + H[6 + q] * d; F2[3 + q] = H[3 + q]; F2[6 + q] = H[6 + q] * c - H[q] * d; }
+      place(I.eye.arr, two + i * 16, F2, 0, 0.072 * fat, 0.077 * fat * close, 0.072 * fat, P[b] + (H[0] * ex + H[3] * EYE[1] + H[6] * EYE[2]) * fat, P[b + 1] + (H[1] * ex + H[4] * EYE[1] + H[7] * EYE[2]) * fat, P[b + 2] + (H[2] * ex + H[5] * EYE[1] + H[8] * EYE[2]) * fat);
     }
-    // Head and what is worn on it.
-    place(I.head.arr, one, H, 0, 0.098 * fat, 0.119 * fat, 0.105 * fat, P[b], P[b + 1], P[b + 2]);
-    if (fit.hat === HAT_CAP) place(I.hat.arr, one, H, 0, fat, 1, fat, P[b], P[b + 1], P[b + 2]);
-    else if (fit.hat === HAT_PEAK) place(I.cap.arr, one, H, 0, fat, 0.84, fat, P[b], P[b + 1], P[b + 2]);
-    if (fit.hat === HAT_HOOD) place(I.hood.arr, one, H, 0, fat, 1, fat, P[b], P[b + 1], P[b + 2]);
-    else if (fit.slack) place(I.hood.arr, one, C, 0, 0.86, 0.42, 0.72, P[a] + C[3] * 0.012 + C[6] * 0.058, P[a + 1] + C[4] * 0.012 + C[7] * 0.058, P[a + 2] + C[5] * 0.012 + C[8] * 0.058);
-    // Pockets, pouches, cords, the peak of a cap.
-    const kit = fit.kit;
-    for (let i = 0; i < kit.length; i++) {
-      if (sys.tailored && kit[i] === STRAP) continue;
-      const t = kit[i], f = t[0] === 0 ? C : t[0] === 1 ? B : H, o = t[0] === 0 ? a : t[0] === 1 ? 0 : b, y = t[0] === 1 ? t[2] * this.waist / 0.35 : t[2];
-      place(km, kb + i * 16, f, 0, t[4], t[5], t[6], P[o] + f[0] * t[1] + f[3] * y + f[6] * t[3], P[o + 1] + f[1] * t[1] + f[4] * y + f[7] * t[3], P[o + 2] + f[2] * t[1] + f[5] * y + f[8] * t[3]);
+    const S = this.tail, pf = (1 + 0.55 * clamp01(this.puff)) * fat;
+    for (let i = 0; i < TAIL; i++) { const o = i * 3; bone(m, mb + (F_TAIL + i) * 16, S[o], S[o + 1], S[o + 2], S[o + 3], S[o + 4], S[o + 5], TAIL_R[i] * pf, X0, X1, X2); }
+    (plain ? I.limb : I.limbF).arr.fill(0, mb, mb + FURS * 16);
+
+    // Scarf in the player's colour. Far away it is drawn broader: it is what tells people apart.
+    const f1 = this.far01, wr = 1 + 0.30 * f1;
+    place(I.wrap.arr, one, C, 0, wr, 1 + 1.15 * f1, wr, P[a] + C[3] * 0.018, P[a + 1] + C[4] * 0.018, P[a + 2] + C[5] * 0.018);
+    const Z = this.scarf, cm = I.cloth.arr, fm = I.fringe.arr;
+    let q = this.slot * 3 * 16, z = two;
+    for (let c = 0; c < ENDS.length; c++) {
+      const e = ENDS[c];
+      for (let i = 0; i < e.n; i++) {
+        // Cloth never hangs flat: every length is turned a little further, so there is colour to see from any side.
+        const o = (e.at + i) * 3, u = CLOTH_TURN[i * 2], w = CLOTH_TURN[i * 2 + 1] * e.s, last = i === e.n - 1, w0 = (0.092 + 0.010 * i) * (1 + 1.1 * f1);
+        ribbon(last ? fm : cm, last ? z : q, Z[o], Z[o + 1], Z[o + 2], Z[o + 3], Z[o + 4], Z[o + 5], w0, 0.020 * (1 + 1.4 * f1), C[0] * u + C[6] * w, C[1] * u + C[7] * w, C[2] * u + C[8] * w);
+        if (last) z += 16; else q += 16;
+      }
     }
 
     // Weapon
@@ -1795,13 +1708,13 @@ export class Stickman {
     if (vb) this._writePart(this.meshB, d.partB || STILL, this.pb, this.pb2, ON);
     this.meshA.visible = va; this.meshB.visible = vb;
     // Lamp glow at the muzzle, loose round in the hand.
-    const z = this.geo.muzzleZ + 0.05, y = d.muzzle[1] - 0.045, lamp = this.state.light && this.alive;
-    if (lamp) bone(m, base + L_LAMP * 16, O[0] + W[3] * y + W[6] * z, O[1] + W[4] * y + W[7] * z, O[2] + W[5] * y + W[8] * z, O[0] + W[3] * y + W[6] * (z - 0.03), O[1] + W[4] * y + W[7] * (z - 0.03), O[2] + W[5] * y + W[8] * (z - 0.03), 0.018, X0, X1, X2);
-    else m.fill(0, base + L_LAMP * 16, base + L_LAMP * 16 + 16);
+    const lz = this.geo.muzzleZ + 0.05, y = d.muzzle[1] - 0.045, lamp = this.state.light && this.alive, dm = I.dot.arr, lamps = this.slot * 2 * 16;
+    if (lamp) bone(dm, lamps + L_LAMP * 16, O[0] + W[3] * y + W[6] * lz, O[1] + W[4] * y + W[7] * lz, O[2] + W[5] * y + W[8] * lz, O[0] + W[3] * y + W[6] * (lz - 0.03), O[1] + W[4] * y + W[7] * (lz - 0.03), O[2] + W[5] * y + W[8] * (lz - 0.03), 0.018, X0, X1, X2);
+    else dm.fill(0, lamps + L_LAMP * 16, lamps + L_LAMP * 16 + 16);
     if (this.alive && this.shellOn && d.shell) {
       const h = HAL * 3, l = d.shell.len, ox = P[h] + W[3] * 0.03, oy = P[h + 1] + W[4] * 0.03, oz = P[h + 2] + W[5] * 0.03;
-      bone(m, base + L_PROP * 16, ox + W[6] * l * 0.5, oy + W[7] * l * 0.5, oz + W[8] * l * 0.5, ox - W[6] * l * 0.5, oy - W[7] * l * 0.5, oz - W[8] * l * 0.5, d.shell.r, X0, X1, X2);
-    } else m.fill(0, base + L_PROP * 16, base + L_PROP * 16 + 16);
+      bone(dm, lamps + L_PROP * 16, ox + W[6] * l * 0.5, oy + W[7] * l * 0.5, oz + W[8] * l * 0.5, ox - W[6] * l * 0.5, oy - W[7] * l * 0.5, oz - W[8] * l * 0.5, d.shell.r, X0, X1, X2);
+    } else dm.fill(0, lamps + L_PROP * 16, lamps + L_PROP * 16 + 16);
     // Pencil or grenade in the right hand.
     const kind = this.alive ? this.propKind : 0, prop = this.prop;
     if (kind) {
@@ -1814,17 +1727,7 @@ export class Stickman {
       prop.matrixWorldNeedsUpdate = true;
     }
     prop.visible = kind > 0;
-    this._blob(V);
-  }
-
-  /** Cap of a knee or an elbow: a short stroke on the outside of the bend. */
-  _joint(m, o, a, b, c, out, r) {
-    const P = this.P;
-    let x = P[b] - (P[a] + P[c]) * 0.5, y = P[b + 1] - (P[a + 1] + P[c + 1]) * 0.5, z = P[b + 2] - (P[a + 2] + P[c + 2]) * 0.5;
-    const l = Math.sqrt(x * x + y * y + z * z), k = l > 1e-4 ? out * Math.min(1, l / 0.03) / l : 0;
-    x = P[b] + x * k; y = P[b + 1] + y * k; z = P[b + 2] + z * k;
-    const dx = (P[c] - P[a]) * 0.018, dy = (P[c + 1] - P[a + 1]) * 0.018, dz = (P[c + 2] - P[a + 2]) * 0.018;
-    bone(m, o, x - dx, y - dy, z - dz, x + dx, y + dy, z + dz, r, this.C[0], this.C[1], this.C[2]);
+    this._blob();
   }
 
   /** Boot on the line from the heel to the toe, upright toward the ankle. */
@@ -1867,6 +1770,7 @@ function mix(p, w, a, b, c, d, e, f) {
   if (w <= 0) return;
   p[0] += (a - p[0]) * w; p[1] += (b - p[1]) * w; p[2] += (c - p[2]) * w; p[3] += (d - p[3]) * w; p[4] += (e - p[4]) * w; p[5] += (f - p[5]) * w;
 }
+const AIM_X = 0.105, AIM_Y = -0.058;                            // the eye behind the sights, in the frame of the head
 const BARE = { sight: '', suppressor: false };
 const CLOTH_TURN = [0.35, 0.62, 0.94].flatMap((a) => [Math.cos(a), Math.sin(a)]);
 const STILL = { axis: [0, 0, 1], travel: 0, rot: false, lift: 0, rock: 0, pivot: [0, 0, 0] };
@@ -1875,13 +1779,11 @@ const RH = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thic
 const PARTS = ['head', 'torso', 'arm', 'leg'];
 // Hit capsules: joints a, b, radius in mm, part, joint reported.
 const RAY = [
-  HED, HED, 145, 0, HED, NEK, HED, 70, 0, HED,
-  PEL, SP1, 125, 1, PEL, SP1, SP2, 125, 1, SP1, SP2, NEK, 130, 1, SP2, SHL, SHR, 72, 1, NEK,
-  SHL, ELL, 58, 2, ELL, SHR, ELR, 58, 2, ELR, ELL, HAL, 54, 2, HAL, ELR, HAR, 54, 2, HAR,
-  HIL, KNL, 74, 3, KNL, HIR, KNR, 74, 3, KNR, KNL, ANL, 62, 3, ANL, KNR, ANR, 62, 3, ANR, HEL, TOL, 50, 3, ANL, HER, TOR, 50, 3, ANR,
+  HED, HED, 188, 0, HED, NEK, HED, 80, 0, HED,
+  PEL, SP1, 245, 1, PEL, SP1, SP2, 235, 1, SP1, SP2, NEK, 192, 1, SP2, SHL, SHR, 85, 1, NEK,
+  SHL, ELL, 76, 2, ELL, SHR, ELR, 76, 2, ELR, ELL, HAL, 68, 2, HAL, ELR, HAR, 68, 2, HAR,
+  HIL, KNL, 118, 3, KNL, HIR, KNR, 118, 3, KNR, KNL, ANL, 94, 3, ANL, KNR, ANR, 94, 3, ANR, HEL, TOL, 72, 3, ANL, HER, TOR, 72, 3, ANR,
 ];
-// Plain capsules between two joints: slot, joints a, b, radius in 0.1 mm. The rest is drawn by _write.
-const DRAW = [L_BACK, SP1, SP2, 560, L_BACK + 1, SP2, NEK, 480, L_CLAV, NEK, SHL, 390, L_CLAV + 1, NEK, SHR, 390, L_HIP, PEL, HIL, 470, L_HIP + 1, PEL, HIR, 470];
 
 // =========================================================================================== the crowd
 export class StickmanSystem {
@@ -1890,7 +1792,8 @@ export class StickmanSystem {
     this.scene = scene; this.max = max; this.world = world; this.onFootstep = null;
     this.group = new THREE.Group(); this.group.name = 'stickmen'; this.group.matrixAutoUpdate = false;
     scene.add(this.group);
-    const mat = materials.sketchMaterial('instanced');
+    const mat = furMaterial(materials);
+    this.fur = mat; this.furBase = materials.sketchMaterial('instanced'); this.furSeen = this.furBase.version;
     this.weaponMaterial = materials.sketchMaterial('object');
     // One draw call per shape for the whole crowd. Small things do not cast their own shadow.
     const make = (name, geo, per, shadow = true) => {
@@ -1899,15 +1802,16 @@ export class StickmanSystem {
       mesh.instanceMatrix.array.fill(0); mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3).fill(0.2), 3);
       geo.setAttribute('aInstId', new THREE.InstancedBufferAttribute(new Float32Array(n), 1));
+      if (geo.attributes.aMark) geo.setAttribute('aPal', new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3));
       mesh.frustumCulled = false; mesh.matrixAutoUpdate = false; if (shadow) mesh.layers.enable(2); mesh.count = 0;
       this.group.add(mesh);
       return { mesh, per, arr: mesh.instanceMatrix.array };
     };
-    const g = bodyShapes();
-    this.shapes = {
-      limb: make('limb', materials.limbGeometry(8, 3), LIMBS), taper: make('taper', taperGeometry(), TAPERS), chest: make('chest', g.chest, 1), vest: make('vest', g.vest, 1, false), belly: make('belly', g.belly, 1),
-      head: make('head', new THREE.SphereGeometry(1, 18, 12), 1), cap: make('cap', g.cap, 1, false), hat: make('hat', g.hat, 1, false), hood: make('hood', g.hood, 1), hand: make('hand', g.hand, 2, false), shoe: make('shoe', g.shoe, 2, false), box: make('box', g.box, KITS, false),
-    };
+    // name, how many per cat, casts a shadow. The shapes ending in F are the simple ones for the distance.
+    this.shapes = {};
+    for (const [name, per, shadow] of [['head', 1, true], ['chest', 1, true], ['belly', 1, true], ['limb', FURS, true], ['headF', 1, true], ['chestF', 1, true], ['bellyF', 1, true], ['limbF', FURS, true],
+      ['pawL', 1, false], ['pawR', 1, false], ['footL', 1, false], ['footR', 1, false], ['eye', 2, false], ['wrap', 1, true], ['cloth', 3, false], ['fringe', 2, false]]) this.shapes[name] = make(name, catShape(name), per, shadow);
+    this.shapes.dot = make('dot', materials.limbGeometry(8, 3), 2, false);
     this.shapeList = Object.values(this.shapes);
     this.blobs = new THREE.Mesh(materials.inkQuads(max), materials.inkMaterial({ mode: 'decal', shape: 'blob' }));
     this.blobs.frustumCulled = false; this.blobs.matrixAutoUpdate = false; this.blobs.renderOrder = -1;
@@ -1915,7 +1819,7 @@ export class StickmanSystem {
     for (let i = 0; i < max; i++) { q.iDir.setXYZW(i, 0, 1, 0, i * 1.7); q.iColor.setXYZW(i, 0.15, 0.15, 0.18, 0); q.iData.setXYZW(i, 0, frac(i * 0.37), 0, 0); }
     this.group.add(this.blobs);
     this.slots = new Array(max).fill(null); this.list = [];
-    this.tables = [new SpringTable(), new SpringTable(), new SpringTable()]; this.frame = 0; this.dirtyId = true; this.tailored = false;
+    this.tables = [new SpringTable(), new SpringTable(), new SpringTable()]; this.frame = 0; 
   }
 
   springs(dt) {
@@ -1926,20 +1830,20 @@ export class StickmanSystem {
     return x.prepare(dt);
   }
 
-  /** Swaps in the sculpted boots, hats and vests once they are fetched. Whatever is missing keeps its plain shape. */
+  /** Swaps in the sculpted cat once it is fetched. Whatever is missing keeps its plain shape. */
   async loadSculpted() {
-    await loadParts();
-    for (const [shape, part] of [['shoe', 'boot'], ['hat', 'hat'], ['vest', 'vest']]) {
-      const g = partGeometry(part), mesh = this.shapes[shape].mesh, old = mesh.geometry;
-      if (!g) continue;
-      g.setAttribute('aInstId', old.attributes.aInstId); mesh.geometry = g; old.dispose(); if (part === 'vest') this.tailored = true;
+    await loadCat();
+    for (const name of SCULPTED) {
+      const g = catShape(name), mesh = this.shapes[name].mesh, old = mesh.geometry;
+      for (const k of ['aInstId', 'aPal']) g.setAttribute(k, old.attributes[k]);
+      mesh.geometry = g; old.dispose();
     }
   }
 
   create({ color = '#c8402f', name = '' } = {}) {
     let slot = this.slots.indexOf(null);
     if (slot < 0) throw new Error('StickmanSystem: no free slot (max ' + this.max + ')');
-    const s = new Stickman(this, slot, { name, group: this.group, outfit: outfitFor(name, color) });
+    const s = new Stickman(this, slot, { name, group: this.group, outfit: coatFor(name, color) });
     this.slots[slot] = s; this.list.push(s);
     this._paint(s, color);
     s._equip();
@@ -1960,30 +1864,28 @@ export class StickmanSystem {
     for (const q of this.shapeList) q.mesh.geometry.attributes.aInstId.needsUpdate = true;
   }
 
-  /** Graphite head and hands in worn, muted clothes; the player's colour only on the scarf and the armbands. */
+  /** Colours of one cat: its coat from name and colour, the player's colour on the scarf only. */
   _paint(s, color) {
-    const hex = new THREE.Color().set(color).getHex(THREE.SRGBColorSpace), c = [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255].map((v) => v + (1 - v) * 0.1);
-    // Pencil and shade take a good part of the light away again.
-    const f = s.outfit, [coat, legs, hat, boots] = f.cloth.map((k) => k.map((v) => v * 1.2)), sleeve = f.vest ? coat : coat.map((v) => v * 1.03);
+    const hex = new THREE.Color().set(color).getHex(THREE.SRGBColorSpace), c = [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255].map((v) => v + (1 - v) * 0.08);
+    const f = s.outfit.coat, marks = [pack(f.light), pack(f.dark), pack(f.patch)];
     s.pieces = []; s.plain = false;
-    // `id` keeps neighbouring pieces apart, so that each gets its own outline and its own direction of hatching.
-    const dab = (shape, i, col, id, k = 1) => {
-      const q = this.shapes[shape], n = s.slot * q.per + i, own = shape === 'limb' || shape === 'head' ? 1 : 0;
+    const dab = (shape, i, col, id, k = 1, own = 0) => {
+      const q = this.shapes[shape], n = s.slot * q.per + i;
       q.mesh.instanceColor.setXYZ(n, col[0] * k, col[1] * k, col[2] * k); s.pieces.push([q, n, id, own]);
+      const pal = q.mesh.geometry.attributes.aPal;
+      if (pal) { pal.setXYZ(n, marks[0], marks[1], marks[2]); pal.needsUpdate = true; }
     };
-    for (let i = 0; i < 2; i++) {
-      dab('limb', L_BACK + i, coat, 0); dab('limb', L_CLAV + i, coat, 0); dab('limb', L_HIP + i, legs, 5); dab('limb', L_KNEE + i, legs, 6, 0.8); dab('limb', L_ELBOW + i, coat, 3, 0.86);
-      dab('limb', L_THUMB + i, GRAPHITE, 11); dab('limb', L_BAND + i, c, 9, 0.94); dab('limb', L_EYE + i, [1, 1, 1], 12);
-      dab('taper', T_UPPER + i, sleeve, 2); dab('taper', T_FORE + i, sleeve, 3, 0.96); dab('taper', T_THIGH + i, legs, 5); dab('taper', T_SHIN + i, legs, 6, 0.95);
-      dab('hand', i, GRAPHITE, 11, 1.12); dab('shoe', i, boots, 7);
+    for (const L of ['', 'F']) {
+      dab('head' + L, 0, f.base, ID_HEAD); dab('chest' + L, 0, f.base, ID_BODY); dab('belly' + L, 0, f.base, ID_BODY);
+      for (let i = 0; i < 8; i++) { dab('limb' + L, i, f.limbs[i], (i < 4 ? ID_ARM : ID_LEG) + (i & 1)); }
+      for (let i = 0; i < TAIL; i++) dab('limb' + L, F_TAIL + i, i === TAIL - 1 ? f.tip : f.tail, ID_TAIL);
     }
-    dab('limb', L_NECK, GRAPHITE, 9);
-    dab('limb', L_SCARF, c, 8, 0.92);
-    for (let i = 0; i < 4; i++) dab('box', K_CLOTH + i, c, i & 1 ? 8 : 9, i === 0 ? 1 : 0.94 - i * 0.03);
-    dab('limb', L_LAMP, [1, 0.95, 0.7], 12); dab('limb', L_PROP, [0.74, 0.42, 0.26], 12);
-    dab('chest', 0, coat, 0); dab('vest', 0, VEST, 6); dab('belly', 0, f.vest ? coat : coat, 0);
-    dab('head', 0, GRAPHITE, 9); dab('cap', 0, hat, 10); dab('hat', 0, hat, 10); dab('hood', 0, coat, 10, 0.94);
-    f.kit.forEach((t, i) => dab('box', i, t[0] === 2 ? hat : f.vest ? VEST : coat, t[0] === 2 ? 11 : 4 + (i & 1), t[7]));
+    const paw = (i) => (f.socks ? f.light : f.limbs[i]);
+    dab('pawL', 0, paw(2), ID_ARM); dab('pawR', 0, paw(3), ID_ARM + 1); dab('footL', 0, paw(6), ID_LEG); dab('footR', 0, paw(7), ID_LEG + 1);
+    for (let i = 0; i < 2; i++) { dab('eye', i, f.iris, ID_EYE); dab('fringe', i, c, ID_CLOTH + 1, 0.95); }
+    dab('wrap', 0, c, ID_WRAP);
+    for (let i = 0; i < 3; i++) dab('cloth', i, c, ID_CLOTH + (i & 1), 1 - i * 0.04);
+    dab('dot', L_LAMP, [1, 0.95, 0.7], ID_LAMP, 1, 1); dab('dot', L_PROP, [0.74, 0.42, 0.26], ID_LAMP, 1, 1);
     for (const q of this.shapeList) q.mesh.instanceColor.needsUpdate = true;
     this._lines(s);
   }
@@ -2005,6 +1907,8 @@ export class StickmanSystem {
   update(dt, camX = 0, camY = 0, camZ = 0) {
     dt = clamp(dt, 1e-4, 0.1);
     this.frame++;
+    // The quality levels switch the shaders of the shared pencil; ours follows.
+    if (this.furSeen !== this.furBase.version) { this.furSeen = this.furBase.version; if (this.fur !== this.furBase) this.fur.needsUpdate = true; }
     const list = this.list;
     for (let i = 0; i < list.length; i++) {
       const s = list[i], st = s.state;
@@ -2014,13 +1918,17 @@ export class StickmanSystem {
       const h = Math.min(dt + s.skip, 0.1);
       s.skip = 0; s.near = d2 < 196;
       // Far away the pencil presses harder: strokes thinner than the outline would lose their colour.
-      s.far01 = d2 < 100 ? 0 : clamp01((Math.sqrt(d2) - 10) / 22); s.ink = 1 + 0.5 * s.far01;
+      s.simple = s.simple ? d2 > 240 : d2 > 300; s.far01 = d2 < 100 ? 0 : clamp01((Math.sqrt(d2) - 10) / 22); s.ink = 1 + 0.5 * s.far01;
       // Beyond some 11 m the lines between the pieces of one person would only add up to a black blot.
       if (s.plain ? d2 < 100 : d2 > 132) { s.plain = !s.plain; this._lines(s); }
       s._equip();
       if (s.alive) { s._animate(h, this.springs(h), far); s.settled = false; } else if (!s._fallen(h) && s.drawn) continue;
       s._write(); s.drawn = true;
     }
+    let near = false, far = false;
+    for (let i = 0; i < list.length; i++) if (list[i].drawn) { if (list[i].simple) far = true; else near = true; }
+    const q = this.shapes;
+    q.head.mesh.visible = q.chest.mesh.visible = q.belly.mesh.visible = q.limb.mesh.visible = near; q.headF.mesh.visible = q.chestF.mesh.visible = q.bellyF.mesh.visible = q.limbF.mesh.visible = far;
     this._flush();
   }
 

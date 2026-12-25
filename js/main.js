@@ -9,7 +9,7 @@ import { SketchRenderer } from './render/renderer.js';
 import * as materials from './render/materials.js';
 import { World } from './world/world.js';
 import { MAPS } from './world/maps.js';
-import { StickmanSystem } from './chars/stickman.js';
+import { StickmanSystem, preloadStickmen } from './chars/stickman.js';
 import { ViewModel } from './weapons/viewmodel.js';
 import { AudioEngine } from './audio/audio.js';
 import { FX } from './fx/fx.js';
@@ -42,6 +42,9 @@ async function boot() {
   ui.showLoading('Składam arsenał', 0.3);
   await nextFrame();
   const viewmodel = new ViewModel({ viewRoot: renderer.viewRoot, settings, world, audio, fx });
+  ui.showLoading('Temperuję patyczaki', 0.45);
+  await nextFrame();
+  preloadStickmen();
   const player = new Player({ settings, input, renderer, viewmodel, world, audio });
   const game = new Game({ settings, renderer, audio, ui, bus, input, net, fx, projectiles, stickmen, player, viewmodel, world, materials });
   const preview = new WeaponPreview();
@@ -171,7 +174,7 @@ async function boot() {
   bus.on('ui:ready', (on) => lobby.setReady(on));
   bus.on('ui:kick', (id) => lobby.kick(id));
   bus.on('ui:start', (c) => { lobby.setCfg(c); lobby.start(); });
-  bus.on('ui:resume', () => { if (menu) return; paused = false; ui.showPause(false); input.enabled = true; input.lock(); });
+  bus.on('ui:resume', () => { if (menu || game.phase === 'matchEnd') return; paused = false; ui.showPause(false); input.enabled = true; input.lock(); });
   // From a match: back to the main menu. From the room or a pending connection: only the network closes.
   bus.on('ui:leave', () => { if (menu) { lobby.leave(); guardOff(); } else toMenu(); });
   bus.on('ui:rematch', () => { if (!lobby.active) { if (lastSolo) startSolo(lastSolo); } else if (lobby.isHost()) lobby.end(); });
@@ -190,6 +193,8 @@ async function boot() {
     if (locked) { if (paused) { paused = false; ui.showPause(false); } return; }
     pause();
   };
+  // Esc without a captured mouse: the interface calls preventDefault() whenever it uses the key itself.
+  addEventListener('keydown', (e) => { if (e.code === 'Escape' && !e.defaultPrevented && !input.locked) pause(); });
   addEventListener('resize', () => renderer.resize());
   addEventListener('beforeunload', (e) => { if (lobby.busy) e.preventDefault(); });
   // Say goodbye on the way out, so nobody has to wait for a timeout.
@@ -205,9 +210,11 @@ async function boot() {
     let dt = (now - last) / 1000; last = now;
     if (!(dt > 0)) return;
     dt = Math.min(dt, 0.1);
-    // Offline a pause really pauses; online the world goes on without you.
-    const halt = paused && !lobby.active;
+    if (paused && game.phase === 'matchEnd') paused = false;
+    // Offline a pause really pauses, and so does a mouse that is not ours yet; online the world goes on without you.
     const inGame = !menu && game.running;
+    const free = inGame && !busy && !input.locked && !document.hidden && game.phase !== 'matchEnd';
+    const halt = !lobby.active && (paused || free);
     if (!halt) {
       if (inGame && game.local) {
         const w = game.local.weapon;

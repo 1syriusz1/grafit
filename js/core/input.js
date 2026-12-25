@@ -49,7 +49,7 @@ export class Input {
     addEventListener('wheel', (e) => { if (this.locked) this.wheel += Math.sign(e.deltaY); }, { passive: true });
     document.addEventListener('pointerlockchange', () => {
       this.locked = document.pointerLockElement === canvas;
-      if (!this.locked) this.release();
+      if (this.locked) this._tries = 0; else this.release();
       if (this.onLockChange) this.onLockChange(this.locked);
     });
   }
@@ -65,10 +65,13 @@ export class Input {
       if (p && p.then) await p;
     } catch (err) {
       // Raw input unsupported here: retry once without it. Any other refusal waits for the next click.
-      if (this._raw && err && err.name === 'NotSupportedError') { this._raw = false; this.lock(); }
+      if (this._raw && err && err.name === 'NotSupportedError') { this._raw = false; this.lock(); } else if (this.enabled && !this._retry && (this._tries = (this._tries || 0) + 1) < 4) {
+        // Browsers refuse the mouse for about a second after Esc: ask again a little later.
+        this._retry = setTimeout(() => { this._retry = 0; if (this.enabled && !this.locked && !document.hidden) this.lock(); }, 1350);
+      }
     }
   }
-  unlock() { if (document.pointerLockElement) document.exitPointerLock(); }
+  unlock() { clearTimeout(this._retry); this._retry = 0; if (document.pointerLockElement) document.exitPointerLock(); }
 
   down(action) { return this.keys.has(this.settings.binds[action]); }
   pressed(action) { return this.hits.has(this.settings.binds[action]); }

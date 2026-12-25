@@ -35,11 +35,11 @@ const cleanName = (s) => String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim(
 export function cleanLoadout(l, base) {
   const o = { ...base };
   if (l && typeof l === 'object') {
-    if (WEAPONS[l.primary]?.slot === 1) o.primary = l.primary;
-    if (WEAPONS[l.secondary]?.slot === 2) o.secondary = l.secondary;
+    if (Object.hasOwn(WEAPONS, l.primary) && WEAPONS[l.primary].slot === 1) o.primary = l.primary;
+    if (Object.hasOwn(WEAPONS, l.secondary) && WEAPONS[l.secondary].slot === 2) o.secondary = l.secondary;
     if (['iron', 'dot', 'holo', 'scope'].includes(l.sight)) o.sight = l.sight;
     for (const k of ['suppressor', 'laser', 'light']) if (typeof l[k] === 'boolean') o[k] = l[k];
-    if (THROWABLES[l.throwable]) o.throwable = l.throwable;
+    if (Object.hasOwn(THROWABLES, l.throwable)) o.throwable = l.throwable;
   }
   return o;
 }
@@ -71,6 +71,7 @@ export class Game {
   // ------------------------------------------------------------------ loading
   loadMap(id) {
     if (this.mapId === id && this.map) return;
+    this.mapId = ''; this.map = null;            // a map that fails half way must not count as loaded
     this.fx.clear(); this.projectiles.clear();
     if (this.mapGroup) {
       this.renderer.scene.remove(this.mapGroup);
@@ -270,7 +271,7 @@ export class Game {
       case 'duel': return `Ostatni na nogach bierze rundę. Gramy do ${this.target}.`;
       case 'teams': return `Wyeliminuj drugą drużynę. Gramy do ${this.target}.`;
       case 'waves': return `Przetrwajcie razem. Cel: fala ${this.target}.`;
-      default: return `Pierwszy z ${this.target} trafieniami wygrywa.`;
+      default: return `Kto pierwszy trafi ${this.target} razy, wygrywa.`;
     }
   }
   _spawnActor(s, epoch) {
@@ -396,9 +397,9 @@ export class Game {
         this._heal(a, dt);
       } else if (a === this.local && a.alive) this._heal(a, dt);
       this._pose(a);
-      if (!a.alive && a.respawnT > 0 && this.auth && this.phase === 'live') {
-        a.respawnT -= dt;
-        if (a.respawnT <= 0) this._respawn(a);
+      if (!a.alive && a.respawnT > 0 && this.phase === 'live') {
+        a.respawnT -= dt;                          // guests count along for the display only
+        if (a.respawnT <= 0 && this.auth) this._respawn(a);
       }
     }
     this.projectiles.update(dt);
@@ -604,6 +605,36 @@ export class Game {
     this._event({ t: 'throw', i: a.id, k: type, o: [_o.x, _o.y, _o.z], v: [_v.x, _v.y, _v.z] });
   }
 
+  /** Somebody closer than the muzzle still gets hit: the round then starts right in front of them. */
+  _pointBlank(a, o, d) {
+    a.eye(eye);
+    const back = (o.x - eye.x) * d.x + (o.y - eye.y) * d.y + (o.z - eye.z) * d.z;
+    if (back < 0.05) return;
+    const x = o.x - d.x * back, y = o.y - d.y * back, z = o.z - d.z * back;
+    let best = back;
+    for (let i = 0; i < this.actors.length; i++) {
+      const t = this.actors[i];
+      if (!t.alive || t === a || t.team === a.team) continue;
+      if ((t === this.local ? t : t.sm).raycast(x, y, z, d.x, d.y, d.z, best, hitA)) best = Math.min(best, hitA.t);
+    }
+    if (best < back) { const k = Math.max(0, best - 0.03); o.set(x + d.x * k, y + d.y * k, z + d.z * k); }
+  }
+
+  /** Bodies are solid to each other: a soft push, so nobody walks through an opponent. */
+  keepApart(a) {
+    const b = a.body;
+    for (let i = 0; i < this.actors.length; i++) {
+      const t = this.actors[i];
+      if (t === a || !t.alive || t.gone || Math.abs(b.y - t.body.y) > 1.5) continue;
+      const R = t.team === a.team ? 0.42 : 0.62;
+      let dx = b.x - t.body.x, dz = b.z - t.body.z, d = Math.hypot(dx, dz);
+      if (d >= R + 0.35) continue;
+      if (d < 1e-3) { dx = a.id < t.id ? 1 : -1; dz = 0; d = 1e-3; } else { dx /= d; dz /= d; }
+      const vn = b.vx * dx + b.vz * dz, want = Math.min(2.5, (R - d) * 10);
+      if (vn < want) { b.vx += (want - vn) * dx; b.vz += (want - vn) * dz; }
+    }
+  }
+
   onShot(a) {
     const w = a.weapon, own = a === this.local;
     let spread = a.spread();
@@ -622,6 +653,7 @@ export class Game {
       _v.set(eye.x + _d.x * at, eye.y + _d.y * at, eye.z + _d.z * at);
       _d.copy(_v).sub(_o).normalize();
     }
+    this._pointBlank(a, _o, _d);
     a.protect = 0;
     const seed = (this.shotSeed = (this.shotSeed * 1103515245 + 12345) >>> 0);
     this._shoot(a, w.id, w.suppressor, _o, _d, spread, seed, true);
@@ -789,7 +821,7 @@ export class Game {
     const t = this.byId.get(m.v), from = this.byId.get(m.f);
     if (!t || !from) return;
     t.hp = 0; t.alive = false; t.sprint = 0;
-    if (!this.auth) { from.stats.kills = m.sk; t.stats.deaths = m.vd; t.stats.kills = t === from ? m.vk : t.stats.kills; }
+    if (!this.auth) { from.stats.kills = m.sk; t.stats.deaths = m.vd; t.stats.kills = t === from ? m.vk : t.stats.kills; if (!this.rules.rounds) this.scores.set(from.team, from.stats.kills); }
     const [dx, dy, dz] = m.d, force = clamp(m.a / 28, 1, 5);
     t.sm.state.visible = true;
     t.sm.die(dx, dy, dz, force, m.p);
@@ -843,8 +875,8 @@ export class Game {
     }
   }
   _shakeFrom(x, y, z, power = 1) {
-    const o = this.player.out, d = Math.hypot(o.x - x, o.y - y, o.z - z);
-    this.player.addTrauma(clamp01(power * (1.1 - d / 16)));
+    const o = this.player.out, d = Math.hypot(o.x - x, o.y - y, o.z - z), k = clamp01(power * (1.1 - d / 16));
+    if (k > 0) this.player.onBlast(x, z, k);
   }
   _noise(x, y, z, loud, source) {
     for (let i = 0; i < this.actors.length; i++) {
@@ -888,14 +920,25 @@ export class Game {
     // Over-the-shoulder follow camera that never enters walls.
     const yaw = t.yaw + this.specYaw, y = t.eyeY() + 0.25;
     const bx = Math.sin(yaw), bz = Math.cos(yaw), rx = Math.cos(yaw) * 0.35, rz = -Math.sin(yaw) * 0.35;
-    let dist = 2.3;
-    if (this.world.raycast(t.body.x, y, t.body.z, bx, 0.08, bz, dist + 0.25, hitW, 'walk')) dist = Math.max(0.3, hitW.t - 0.25);
-    const k = 1 - Math.exp(-14 * dt), side = Math.min(1, dist / 1.5);
-    _v.set(t.body.x + bx * dist + rx * side, y + 0.12, t.body.z + bz * dist + rz * side);
+    const k = 1 - Math.exp(-14 * dt), a = this._specRoom(t, y, bx * 2.3 + rx, bz * 2.3 + rz);
+    // Cramped on the right: look over the left shoulder instead, but do not flip back and forth.
+    const left = a < (this.specLeft ? 1.5 : 0.9) && this._specRoom(t, y, bx * 2.3 - rx, bz * 2.3 - rz) > a;
+    this.specLeft = left;
+    const s = left ? -1 : 1, ox = bx * 2.3 + rx * s, oz = bz * 2.3 + rz * s, l = Math.hypot(ox, 0.12, oz);
+    const dist = Math.max(0.3, left ? this._specRoom(t, y, ox, oz) : a);
+    _v.set(t.body.x + ox / l * dist, y + 0.12 / l * dist, t.body.z + oz / l * dist);
     if (cam.position.distanceToSquared(_v) > 9) cam.position.copy(_v); else cam.position.lerp(_v, k);
     this.specCamYaw = this.specCamYaw === undefined ? yaw : this.specCamYaw + wrapAngle(yaw - this.specCamYaw) * k;
     cam.rotation.set(clamp(t.pitch * 0.6 - 0.06, -1, 0.8), this.specCamYaw, 0, 'YXZ');
     this._plainFov(cam);
+  }
+  /** Free distance from a watched player towards a camera offset, through neither walls nor hanging cloth. */
+  _specRoom(t, y, ox, oz) {
+    const l = Math.hypot(ox, 0.12, oz);
+    let d = l;
+    if (this.world.raycast(t.body.x, y, t.body.z, ox / l, 0.12 / l, oz / l, l + 0.2, hitW, 'walk')) d = Math.min(d, hitW.t - 0.2);
+    if (this.world.raycast(t.body.x, y, t.body.z, ox / l, 0.12 / l, oz / l, l + 0.2, hitW, 'sight')) d = Math.min(d, hitW.t - 0.2);
+    return d;
   }
   _plainFov(cam) {
     const f = 62;
@@ -984,6 +1027,7 @@ export class Game {
     h.scores = this._hudScores();
     h.spectating = !me.alive && this.specT <= 0 && this.specId >= 0 ? this.byId.get(this.specId)?.name || '' : '';
     h.respawn = me.respawnT > 0 ? Math.ceil(me.respawnT) : 0;
+    h.yaw = this.player.camYaw(); h.phase = this.phase;
     h.stamina = me.stamina; h.rec = true; h.reloading = w.state === 'reload'; h.ping = me.stats.ping; h.flashAlpha = this.flash;
     if (waves && foes !== this.foesShown) { this.foesShown = foes; this.foesText = foes ? 'Zostało wrogów: ' + foes : ''; }
     h.objective = waves ? this.foesText : this.overtime ? 'Dogrywka' : '';

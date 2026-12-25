@@ -202,6 +202,7 @@ export class Actor {
 
     b.vy = Math.max(-28, b.vy - GRAVITY * dt);
     const fall = b.vy, was = b.grounded;
+    if (this.hooks.keepApart) this.hooks.keepApart(this);
     this.world.moveBody(b, dt);
     if (!b.grounded) this.airT += dt;
     else {
@@ -246,7 +247,12 @@ export class Actor {
     if (!w.canStand(b.x, b.y + rise + 0.05, b.z, b.radius * 0.9, CROUCH_H)) return false;
     // Nothing may hang in the way between here and there (a lintel, a half-open shutter).
     if (!w.canStand((b.x + x) / 2, top + 0.04, (b.z + z) / 2, b.radius * 0.8, CROUCH_H)) return false;
-    this.mantle = { t: 0, dur: 0.34 + rise * 0.24 + (over ? 0.04 : 0), x0: b.x, y0: b.y, z0: b.z, x1: x, y1: top, z1: z, over, vx: fx * 2.4, vz: fz * 2.4 };
+    const dur = 0.34 + rise * 0.24 + (over ? 0.04 : 0);
+    this.mantle = {
+      t: 0, dur, low: !w.canStand(x, top + 0.02, z, b.radius * 0.95, STAND_H),
+      s: over ? Math.min(2, 2.4 * 0.62 * dur / Math.max(0.3, reach)) : 0,     // speed kept when dropping off the far side
+      x0: b.x, y0: b.y, z0: b.z, x1: x, y1: top, z1: z, over, vx: fx * 2.4, vz: fz * 2.4,
+    };
     this.stamina = Math.max(0, this.stamina - 0.1);
     this.hooks.onMantle(this);
     return true;
@@ -256,10 +262,10 @@ export class Actor {
     m.t += dt;
     const k = clamp01(m.t / m.dur);
     // Up first, then over: the way a body actually clears an edge.
-    const up = smooth01(k / 0.68), over = smooth01((k - 0.38) / 0.62);
+    const up = smooth01(k / 0.68), u = clamp01((k - 0.38) / 0.62), over = u * u * (3 - 2 * u) + m.s * u * u * (u - 1);
     b.x = m.x0 + (m.x1 - m.x0) * over; b.z = m.z0 + (m.z1 - m.z0) * over;
     b.y = m.y0 + (m.y1 - m.y0) * up + Math.sin(k * Math.PI) * 0.03;
-    this.crouch = Math.max(this.crouch, 0.75 * Math.sin(Math.min(1, k * 1.15) * Math.PI));
+    this.crouch = approach(this.crouch, m.low && k > 0.3 ? 1 : 0.75 * Math.sin(Math.min(1, k * 1.15) * Math.PI), dt * 4.4);
     this.ads = approach(this.ads, 0, dt * 6); this.sprint = 0; this.lean = damp(this.lean, 0, 12, dt);
     b.vx = b.vz = 0; b.vy = 0; b.grounded = false;
     if (k >= 1) {

@@ -1362,7 +1362,7 @@ export class UI {
       const b = this._f(h('button', { type: 'button', class: 'chip nadechip', on: { click: () => { l().throwable = id; this._snd('toggle'); this._changedLoadout(); refresh(); } } }, throwArt(id), h('span', { text: THROWABLES[id].name })), 'chip');
       nades.push([id, b]); nade.append(b);
     }
-    const later = h('p', { class: 'hint later', text: 'Zmiany zobaczysz od następnej rundy.' });
+    const later = h('p', { class: 'hint later', text: 'Zmiany zobaczysz, gdy następnym razem wejdziesz do gry.' });
     const peek = () => { const o = l(); this._emit('ui:preview', seen, { sight: o.sight, suppressor: o.suppressor, laser: o.laser, light: o.light }); };
     const view = (id) => {
       const d = W[id];
@@ -1718,6 +1718,7 @@ export class UI {
     this._calm();
     const w = nameOf(info.winner), many = !!w && info.winner.id === undefined;     // a team, not a person
     if (info.final) {
+      if (this.menuOpen) this._closePage();
       show(o.round, false); show(o.dead, false); show(o.board, false);
       setText(o.endT, info.title || (many ? w + ' wygrywają mecz' : info.me ? 'Wygrywasz mecz' : w ? w + ' wygrywa mecz' : 'Remis'));
       setText(o.endS, info.sub || '');
@@ -1757,6 +1758,7 @@ export class UI {
   // -------------------------------------------------------------------------- HUD
 
   _buildHud() {
+    this.places = false;
     const e = (this.e = {}), p = new Pen(150);
     // Everything hud() compares against lives here; -1 / null means "never written".
     this.c = {
@@ -2006,7 +2008,7 @@ export class UI {
     this.waves = typeof round === 'string' && round !== '';
     this.places = !this.waves && !!list && list.length > 4;
     // The place in front of a name may have changed.
-    if (this.places || had) for (const k of this.e.slots) k.cName = null;
+    if (this.places || had) for (const k of this.e.slots) { k.cName = null; if (this.places !== had) k.cScore = -1; }
     if (!list) return;
     let me = -1;
     for (let i = 0; i < list.length; i++) { if (list[i].me) me = i; else if (!this.waves || !list[i].bot) out.push(i); }

@@ -5,7 +5,7 @@
 const q = new URLSearchParams(location.search), f = document.getElementById('f').contentWindow, wait = (ms) => new Promise((r) => setTimeout(r, ms));
 while (!f.GRAFIT) await wait(100);
 await wait(1500);
-const G = f.GRAFIT; G.settings.quality = q.get('q') || 'auto'; G.settings.showFps = true; G.renderer.applySettings(G.settings);
+const G = f.GRAFIT; G.settings.quality = q.get('q') || 'auto'; G.settings.showFps = true; G.renderer.applySettings(G.settings); G.input.locked = true;
 await G.startSolo({ mode: q.get('mode') || 'ffa', map: q.get('map') || 'kamienica', players: +(q.get('players') || 10), rounds: 50, skill: 0.6, bots: 9 });
 await wait(5000);
 const gaps = []; let last = 0, turn = 0;

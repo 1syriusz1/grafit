@@ -25,7 +25,7 @@ export const DEFAULTS = {
     jump: 'Space', crouch: 'KeyC', sprint: 'ShiftLeft', walk: 'AltLeft',
     leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', mode: 'KeyB', check: 'KeyT', inspect: 'KeyI',
     melee: 'KeyV', grenade: 'KeyG', light: 'KeyF', laser: 'KeyH',
-    slot1: 'Digit1', slot2: 'Digit2', slot3: 'Digit3', score: 'Tab', chat: 'Enter',
+    slot1: 'Digit1', slot2: 'Digit2', score: 'Tab',
   },
 };
 

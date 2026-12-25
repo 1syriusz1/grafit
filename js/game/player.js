@@ -409,6 +409,10 @@ export class Player {
     const over = wld.raycast(o.x, low, o.z, 0, 1, 0, 0.42, probe, 'walk') && probe.t > 1e-4 ? Math.max(0, 0.42 - probe.t) : 0;
     this.lid = damp(this.lid, over, over > this.lid ? 40 : 9, dt);
     o.y -= Math.max(this.lid, over - 0.07);
+    // And never sink into a step while leaning low over the stairs.
+    const floor = wld.floorBelow(o.x, o.y + 0.25, o.z, 0.6), up = floor > -1e8 ? Math.max(0, floor + 0.14 - o.y) : 0;
+    this.sill = damp(this.sill || 0, up, up > this.sill ? 30 : 9, dt);
+    o.y += Math.max(this.sill, up - 0.07);
   }
 
   _wall(dt, a, def) {

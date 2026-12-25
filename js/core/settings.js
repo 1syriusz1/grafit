@@ -1,0 +1,51 @@
+// Persistent player settings.
+const KEY = 'grafit.settings.v1';
+
+export const DEFAULTS = {
+  name: 'Patyczak',
+  sens: 1.0,            // mouse sensitivity multiplier
+  adsSens: 0.8,         // multiplier while aiming
+  invertY: false,
+  fov: 102,             // horizontal FOV at 16:9 in degrees (80..120); the vertical FOV is derived from it
+  lens: 0.7,            // 0..1 strength of the wide-angle lens distortion
+  shake: 0.8,           // 0..1.2 camera shake/bob multiplier (motion sickness)
+  freeAim: 1.0,         // 0..1.5 size of the weapon free-aim zone (0 = gun locked to view)
+  grain: 0.6,           // 0..1 sensor grain/chromatic aberration
+  quality: 'auto',      // 'auto' | 'low' | 'medium' | 'high'
+  targetFps: 120,       // dynamic resolution target
+  volume: 0.8,
+  ammoHud: true,
+  toggleAds: false,
+  toggleCrouch: true,
+  toggleLean: false,
+  showFps: true,
+  loadout: { primary: 'sokol', secondary: 'szpak', sight: 'dot', suppressor: false, laser: true, light: true, throwable: 'frag' },
+  binds: {
+    forward: 'KeyW', back: 'KeyS', left: 'KeyA', right: 'KeyD',
+    jump: 'Space', crouch: 'KeyC', sprint: 'ShiftLeft', walk: 'AltLeft',
+    leanL: 'KeyQ', leanR: 'KeyE', reload: 'KeyR', mode: 'KeyB', check: 'KeyT', inspect: 'KeyI',
+    melee: 'KeyV', grenade: 'KeyG', light: 'KeyF', laser: 'KeyH',
+    slot1: 'Digit1', slot2: 'Digit2', slot3: 'Digit3', score: 'Tab', chat: 'Enter',
+  },
+};
+
+const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+function merge(base, over) {
+  const out = {};
+  for (const k in base) {
+    const b = base[k];
+    const o = over ? over[k] : undefined;
+    if (isObj(b)) out[k] = merge(b, isObj(o) ? o : null);
+    else out[k] = typeof o === typeof b && (typeof o !== 'number' || Number.isFinite(o)) ? o : b;
+  }
+  return out;
+}
+
+export function loadSettings() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { /* corrupted or blocked storage */ }
+  return merge(DEFAULTS, saved);
+}
+export function saveSettings(s) {
+  try { localStorage.setItem(KEY, JSON.stringify(s)); } catch { /* private mode: keep in memory only */ }
+}

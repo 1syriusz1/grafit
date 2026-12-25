@@ -1,0 +1,78 @@
+// Keyboard, mouse and pointer lock. Mouse deltas are summed raw and consumed once per frame.
+
+const isTyping = () => {
+  const el = document.activeElement;
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+};
+
+export class Input {
+  constructor(canvas, settings) {
+    this.canvas = canvas;
+    this.settings = settings;
+    this.enabled = false;         // true only while a match is being played
+    this.locked = false;
+    this.keys = new Set();
+    this.hits = new Set();        // codes pressed since the last endFrame()
+    this.dx = 0; this.dy = 0; this.wheel = 0;
+    this.onLockChange = null;
+    this._raw = true;
+
+    addEventListener('keydown', (e) => {
+      if (!this.enabled || isTyping()) return;
+      // The game uses these; the browser must not scroll, change focus or open menus.
+      if (this.locked || e.code === 'Tab' || e.code === 'Space') {
+        if (!(e.ctrlKey && (e.code === 'KeyR' || e.code === 'KeyW')) && !/^F\d+$/.test(e.code)) e.preventDefault();
+      }
+      if (e.repeat) return;
+      this.keys.add(e.code);
+      this.hits.add(e.code);
+    });
+    addEventListener('keyup', (e) => { this.keys.delete(e.code); });
+    addEventListener('blur', () => this.release());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.release(); });
+
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('mousedown', (e) => {
+      if (!this.enabled) return;
+      if (!this.locked) { this.lock(); return; }
+      e.preventDefault();
+      const code = 'Mouse' + e.button;
+      this.keys.add(code); this.hits.add(code);
+    });
+    addEventListener('mouseup', (e) => this.keys.delete('Mouse' + e.button));
+    document.addEventListener('mousemove', (e) => {
+      if (!this.locked) return;
+      // Some drivers report a single huge bogus delta right after locking.
+      if (Math.abs(e.movementX) > 900 || Math.abs(e.movementY) > 900) return;
+      this.dx += e.movementX; this.dy += e.movementY;
+    });
+    addEventListener('wheel', (e) => { if (this.locked) this.wheel += Math.sign(e.deltaY); }, { passive: true });
+    document.addEventListener('pointerlockchange', () => {
+      this.locked = document.pointerLockElement === canvas;
+      if (!this.locked) this.release();
+      if (this.onLockChange) this.onLockChange(this.locked);
+    });
+  }
+
+  release() { this.keys.clear(); this.hits.clear(); this.dx = this.dy = this.wheel = 0; }
+
+  async lock() {
+    if (this.locked || !this.canvas.requestPointerLock) return;
+    try {
+      const p = this._raw
+        ? this.canvas.requestPointerLock({ unadjustedMovement: true })
+        : this.canvas.requestPointerLock();
+      if (p && p.then) await p;
+    } catch (err) {
+      // Raw input unsupported here: retry once without it. Any other refusal waits for the next click.
+      if (this._raw && err && err.name === 'NotSupportedError') { this._raw = false; this.lock(); }
+    }
+  }
+  unlock() { if (document.pointerLockElement) document.exitPointerLock(); }
+
+  down(action) { return this.keys.has(this.settings.binds[action]); }
+  pressed(action) { return this.hits.has(this.settings.binds[action]); }
+  code(c) { return this.keys.has(c); }
+  codePressed(c) { return this.hits.has(c); }
+  endFrame() { if (this.hits.size) this.hits.clear(); this.dx = 0; this.dy = 0; this.wheel = 0; }
+}

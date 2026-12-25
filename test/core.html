@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="pl">
+<meta charset="utf-8">
+<title>GRAFIT: test rdzenia</title>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<pre id="out">Testy trwają…</pre>
+<script type="module">
+import { World } from '../js/world/world.js';
+import { Actor } from '../js/game/actor.js';
+import { WEAPONS, WEAPON_IDS } from '../js/weapons/defs.js';
+import { Packer, Track, unpack, cleanCode } from '../js/net/net.js';
+
+const lines = [];
+let failed = 0;
+const check = (name, ok, info = '') => { if (!ok) failed++; lines.push(`${ok ? 'ok   ' : 'BŁĄD '} ${name}${info !== '' ? '  [' + info + ']' : ''}`); };
+
+// Modules that need the whole game are at least parsed.
+for (const f of ['game/game.js', 'game/player.js', 'net/lobby.js', 'main.js', 'ui/preview.js', 'core/input.js']) {
+  const src = await (await fetch('../js/' + f, { cache: 'no-store' })).text();
+  const body = src.replace(/^import[\s\S]*?from\s+'[^']+';$/gm, '').replace(/^export\s*\{[^}]*\};?$/gm, '').replace(/^export\s+/gm, '');
+  try { new Function('return (async () => {' + body + '\n})'); check('składnia ' + f, true); } catch (e) { check('składnia ' + f, false, e.message); }
+}
+
+const w = new World();
+w.addBox(-20, -1, -20, 20, 0, 20, 'concrete');
+w.addBox(-3, 0, -6, 3, 1.0, -5, 'wood');            // waist-high crate to climb
+w.addBox(5, 0, -20, 5.2, 3, 20, 'brick');           // wall on the right
+w.addBox(-12, 1.3, -4, -8, 1.6, 4, 'metal');        // low duct
+for (let i = 0; i < 8; i++) w.addBox(-19 + i * 0.3, 0, 8, -18.7 + i * 0.3, 0.19 * (i + 1), 10, 'concrete');
+w.build();
+
+const log = {};
+const hooks = new Proxy({}, { get: (_, k) => (...a) => { log[k] = (log[k] || 0) + 1; } });
+const loadout = { primary: 'sokol', secondary: 'szpak', sight: 'dot', suppressor: false, laser: false, light: false, throwable: 'frag' };
+const make = (over = {}) => { const a = new Actor(1, 'local', { name: 'T', color: '#000', team: 1, loadout: { ...loadout, ...over } }, w, hooks); a.spawn(0, 0, 0, 0); return a; };
+const run = (a, t, cmd, hz = 120) => { const dt = 1 / hz; for (let i = 0; i < Math.round(t * hz); i++) { Object.assign(a.cmd, cmd); if (cmd.each) cmd.each(a, i * dt); a.step(dt); } };
+const near = (a, b, e) => Math.abs(a - b) <= e;
+
+let a = make(); run(a, 1, {});
+check('stoi na podłodze', near(a.body.y, 0, 0.01) && a.body.grounded, a.body.y.toFixed(3));
+a = make(); run(a, 1.2, { mz: 1 }); check('trucht do przodu idzie w -Z', a.body.z < -2.5 && near(a.body.x, 0, 0.01), a.speed2d().toFixed(2) + ' m/s');
+a = make(); a.body.x = -6; a.body.z = 15; run(a, 1.6, { mz: 1, sprint: true }); check('sprint', a.speed2d() > 5 && a.speed2d() < 6.2, a.speed2d().toFixed(2) + ' m/s');
+a = make(); run(a, 1, { mx: 1 }); check('strafe w prawo idzie w +X', a.body.x > 2, a.body.x.toFixed(2));
+let top = 0; a = make(); run(a, 0.9, { jump: true, each: (q) => { top = Math.max(top, q.body.y); } }); check('skok', top > 0.4 && top < 0.6, top.toFixed(2) + ' m');
+for (const hz of [30, 60, 240]) { top = 0; a = make(); run(a, 0.9, { jump: true, each: (q) => { top = Math.max(top, q.body.y); } }, hz); check(`skok przy ${hz} Hz`, top > 0.38 && top < 0.62, top.toFixed(2) + ' m'); }
+top = 0; a = make(); a.body.z = -4.4; run(a, 0.75, { mz: 1, jump: true, each: (q) => { if (q.body.grounded) top = Math.max(top, q.body.y); } }); check('wspinanie na skrzynię', near(top, 1, 0.02) && a.mantle === null, top.toFixed(2) + ' m');
+a = make(); run(a, 0.5, { crouch: true }); check('kucanie', a.crouch === 1 && near(a.body.height, 1.15, 0.01));
+a = make(); a.body.x = -10; a.body.z = 6; run(a, 0.4, { crouch: true }); run(a, 3.5, { crouch: true, mz: 1 }); const under = a.body.z; run(a, 0.6, { crouch: false }); check('pod niskim sufitem nie wstaje', under < 4 && under > -4 && a.crouch > 0.9, 'z ' + under.toFixed(2));
+a = make(); run(a, 0.6, { lean: 1 }); check('wychylenie w prawo', a.lean > 0.95, a.lean.toFixed(2));
+a = make(); a.body.x = 4.7; run(a, 0.6, { lean: 1 }); { const e = a.eye({}); check('ściana skraca wychylenie', a.lean < 0.6 && 5 - e.x > 0.18, 'kamera ' + ((5 - e.x) * 100).toFixed(0) + ' cm od muru'); }
+a = make(); a.body.x = -19.5; a.body.z = 9; a.yaw = a.cmd.yaw = -Math.PI / 2; run(a, 2, { mz: 1, walk: true, yaw: -Math.PI / 2 }); check('schody', a.body.y > 1.2, a.body.y.toFixed(2) + ' m');
+
+for (const id of WEAPON_IDS) {
+  const d = WEAPONS[id], slot = d.slot;
+  const mk = () => { const q = make(slot === 1 ? { primary: id } : { secondary: id }); if (slot === 2) run(q, 0.02, { slot: 2 }); q.cmd.slot = 0; run(q, d.draw + 0.1, { slot: 0 }); return q; };
+  const res = [];
+  for (const hz of [60, 144]) {
+    const q = mk(); log.onShot = 0;
+    const t = Math.min(1.5, d.mag / d.rpm * 60 * 0.9);
+    const auto = d.modes[0] === 'auto';
+    run(q, t, { each: (x, s) => { x.cmd.fire = auto ? true : Math.floor(s * hz) % 2 === 0; } }, hz);
+    res.push(log.onShot);
+    if (hz === 144) { const want = d.cycle ? 1 : t * d.rpm / 60; if (auto) check(`${d.name}: szybkostrzelność`, Math.abs(log.onShot - want) <= 1.6, `${log.onShot} z ${want.toFixed(1)}`); }
+  }
+  check(`${d.name}: tyle samo strzałów przy 60 i 144 Hz`, Math.abs(res[0] - res[1]) <= 1, res.join('/'));
+  const q = mk(), wpn = q.weapon; wpn.ammo = 0; const before = wpn.ammo + wpn.reserve;
+  run(q, 0.03, { fire: false, reload: true }); const dur = q.stateDur; run(q, dur + 0.2, { reload: false });
+  const full = Math.min(d.mag, before);
+  check(`${d.name}: przeładowanie`, wpn.ammo === full && wpn.ammo + wpn.reserve === before && wpn.state === 'idle', `${wpn.ammo}/${wpn.reserve}, ${dur.toFixed(2)} s`);
+}
+
+// Network packets.
+const pk = new Packer(); a = make(); a.epoch = 7; a.body.x = 12.345; a.body.y = 3.2; a.body.z = -8.76; a.yaw = -2.5; a.pitch = 0.4; a.lean = -0.5; a.weapon.sight = 'scope';
+pk.begin(123456); pk.add(a, WEAPON_IDS);
+const bytes = pk.bytes(); let got = null;
+unpack(bytes.slice().buffer, (r) => { got = { ...r }; });
+check('pakiet stanu', got && near(got.x, 12.345, 0.006) && near(got.z, -8.76, 0.006) && near(got.yaw, -2.5, 0.001) && near(got.lean, -0.5, 0.01) && got.epoch === 7 && got.sight === 'scope' && got.alive, bytes.length + ' B');
+check('uszkodzony pakiet odrzucony', unpack(new ArrayBuffer(3), () => {}) === -1);
+const tr = new Track(), out = new Float32Array(12); let worst = 0, prev = null;
+for (let ms = 0; ms < 3000; ms += 1000 / 120) {
+  if (Math.floor(ms / 33.3) !== Math.floor((ms - 1000 / 120) / 33.3) && Math.random() > 0.08) tr.push({ ...got, x: ms * 0.0035, vx: 3.5, yaw: 0 }, ms, 5000 + ms + Math.random() * 18);
+  if (tr.sample(5000 + ms, out)) { if (prev !== null && ms > 600) worst = Math.max(worst, Math.abs(out[0] - prev - 0.0292)); prev = out[0]; }
+}
+check('płynna interpolacja przy 8% strat', worst < 0.04, 'odchyłka ' + (worst * 100).toFixed(1) + ' cm');
+check('czyszczenie kodu pokoju', cleanCode(' ab-c2x9 ') === 'ABC2X');
+
+document.getElementById('out').textContent = `${failed ? 'BŁĘDÓW: ' + failed : 'WSZYSTKO OK'} (${lines.length} testów)\n\n` + lines.join('\n');
+window.RESULT = { failed, bad: lines.filter((l) => l.startsWith('BŁĄD')), all: lines };
+</script>
+</html>

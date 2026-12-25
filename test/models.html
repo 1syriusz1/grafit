@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT - test modeli broni</title>
+<style>
+  html, body { margin: 0; background: #f4f0e6; font: 12px/1.4 system-ui, sans-serif; color: #333; }
+  #sheet { display: block; }
+  #gl { position: absolute; left: -5000px; top: 0; width: 960px; height: 540px; }
+  #bar { position: fixed; right: 6px; bottom: 6px; background: #fffc; padding: 4px 8px; border: 1px solid #999; }
+  #log { white-space: pre; padding: 8px; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+</head>
+<body>
+<canvas id="sheet" width="1280" height="720"></canvas>
+<canvas id="gl"></canvas>
+<div id="bar">
+  <button data-k="side">bok</button> <button data-k="quarter">3/4</button> <button data-k="left">3/4 lewa</button>
+  <button data-k="ads">celowanie</button> <button data-k="explode">rozbiór</button> <button data-k="far">z daleka</button>
+  <button data-k="check">sprawdź</button>
+</div>
+<div id="log"></div>
+<script type="module" src="models.js"></script>
+</body>
+</html>

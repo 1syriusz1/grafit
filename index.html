@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GRAFIT</title>
+  <meta name="description" content="GRAFIT to przeglądarkowa strzelanka narysowana ołówkiem. Pojedynki patyczaków dla dwóch, trzech albo czterech osób.">
+  <meta property="og:title" content="GRAFIT">
+  <meta property="og:description" content="Pojedynki patyczaków w świecie narysowanym ołówkiem. Graj w przeglądarce, bez instalowania.">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#30393d">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23f1ede3'/%3E%3Cg fill='none' stroke='%232d2c2a' stroke-width='2.6' stroke-linecap='round'%3E%3Ccircle cx='16' cy='8.5' r='4.6'/%3E%3Cpath d='M16 13v8M16 21l-5 8M16 21l5 8M7 17l9-1 9-3'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Shantell+Sans:wght,BNCE,INFM@300..800,-20..40,0..100&amp;display=swap" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="importmap">
+  {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js"}}
+  </script>
+</head>
+<body>
+  <canvas id="game" tabindex="-1" aria-label="Obraz z gry"></canvas>
+  <div id="ui"><p id="boot">Ostrzymy ołówki…</p></div>
+
+  <div id="stop" role="alert" hidden>
+    <div class="stop-card">
+      <h1 id="stop-title">Gra nie wystartuje</h1>
+      <p id="stop-text"></p>
+      <button type="button" id="stop-again">Odśwież stronę</button>
+    </div>
+  </div>
+  <noscript>
+    <div class="stop-card stop-noscript">
+      <h1>Gra potrzebuje JavaScriptu</h1>
+      <p>Włącz JavaScript dla tej strony i odśwież ją.</p>
+    </div>
+  </noscript>
+
+  <!-- Classic script on purpose: it must run even where ES modules do not. -->
+  <script>
+    (function () {
+      var box = document.getElementById('stop');
+      var text = document.getElementById('stop-text');
+      var shown = false;
+      window.grafitStop = function (message, title) {
+        if (shown) return;
+        shown = true;
+        if (title) document.getElementById('stop-title').textContent = title;
+        text.textContent = message;
+        box.hidden = false;
+      };
+      document.getElementById('stop-again').onclick = function () { location.reload(); };
+
+      var probe = document.createElement('script');
+      var maps = window.HTMLScriptElement && HTMLScriptElement.supports && HTMLScriptElement.supports('importmap');
+      if (!('noModule' in probe) || !maps) {
+        window.grafitStop('Ta przeglądarka jest za stara. Zaktualizuj ją albo otwórz grę w nowym Chromie, Edge’u, Firefoksie lub Safari.');
+        return;
+      }
+      var gl = null;
+      try { gl = document.createElement('canvas').getContext('webgl2'); } catch (e) { gl = null; }
+      if (!gl) {
+        window.grafitStop('Przeglądarka nie włączyła grafiki 3D (WebGL 2). Włącz w jej ustawieniach akcelerację sprzętową i zaktualizuj sterowniki karty graficznej.');
+        return;
+      }
+      var lose = gl.getExtension('WEBGL_lose_context');
+      if (lose) lose.loseContext();
+      window.grafitLoadFailed = function () {
+        window.grafitStop(location.protocol === 'file:'
+          ? 'Gra nie działa po otwarciu pliku z dysku. Uruchom tools\\serve.ps1 i wejdź na http://localhost:8123.'
+          : 'Nie udało się pobrać plików gry. Sprawdź internet i odśwież stronę.');
+      };
+    })();
+  </script>
+  <script type="module" src="js/main.js" onerror="window.grafitLoadFailed && window.grafitLoadFailed()"></script>
+</body>
+</html>

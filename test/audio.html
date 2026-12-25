@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT – test dźwięku</title>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 12px; background: #f4efe4; color: #2b2a28; }
+  h2 { font-size: 14px; margin: 12px 0 4px; }
+  button { margin: 2px; padding: 3px 8px; border: 1px solid #6b665c; background: #fffaf0; cursor: pointer; }
+  button.bad { background: #ffd0c8; }
+  canvas { display: block; margin: 4px 0; border: 1px solid #aaa293; }
+  table { border-collapse: collapse; font: 12px ui-monospace, monospace; }
+  td, th { padding: 1px 8px; border-bottom: 1px solid #d8d0c0; text-align: right; }
+  td:first-child, th:first-child { text-align: left; }
+  .err { color: #b01010; font-weight: 600; }
+  label { margin-right: 12px; }
+</style>
+</head>
+<body>
+<div>
+  <button id="unlock">Odblokuj dźwięk</button>
+  <button id="run">Uruchom test automatyczny</button>
+  <label>Głośność <input id="vol" type="range" min="0" max="1" step="0.01" value="0.8"></label>
+  <label>Wnętrze <input id="indoor" type="range" min="0" max="1" step="0.01" value="0"></label>
+  <label>Odległość <input id="dist" type="range" min="0" max="60" step="1" value="0"> <span id="distv">0 m (własny)</span></label>
+  <label>Zasłonięcie <input id="occ" type="range" min="0" max="1" step="0.05" value="0"></label>
+  <label><input id="sup" type="checkbox"> Tłumik</label>
+  <span id="info"></span>
+</div>
+<div id="pads"></div>
+<div id="spec"></div>
+<div id="report"></div>
+<script type="module" src="./audio.js"></script>
+</body>
+</html>

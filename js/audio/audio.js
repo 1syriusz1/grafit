@@ -430,13 +430,19 @@ const FOLEY = {
     rattle(o, r, 0.145, 0.09, 0.16, 2700, 3);
     crackle(o, r, 0.15, 0.09, 60, 0.05, 2400, 5200, 0.003, 0.008, 1);
   }],
-  magIn: [0.38, 3, (o, r) => {
-    knock(o, r, 0.002, 0.3, 720, 0.01);
-    slide(o, r, 0.012, 0.1, 0.42, 2500, 1300, 0.9, 0.6, 210, 0.6);
-    knock(o, r, 0.112, 0.95, 330, 0.024);
-    clack(o, r, 0.114, 0.75, 1650, 0.34, 0.75);
-    clack(o, r, 0.127, 0.4, 2700, 0.1, 0.6);
-    rattle(o, r, 0.13, 0.08, 0.12, 2500, 3);
+  // Every name sounds at the moment the hand arrives, so an animation only has to call it on the contact frame.
+  // magSlide is the way there: the magazine finds the well and runs up it for a tenth of a second before magIn.
+  magSlide: [0.2, 3, (o, r) => {
+    knock(o, r, 0.002, 0.62, 720, 0.01);
+    clack(o, r, 0.003, 0.2, 2300, 0.06, 0.5);
+    slide(o, r, 0.012, 0.1, 0.5, 2500, 1300, 0.9, 0.6, 210, 0.65);
+  }],
+  magIn: [0.3, 3, (o, r) => {
+    slide(o, r, 0, 0.014, 0.3, 1900, 1300, 0.9, 0.5, 300, 0.8);
+    knock(o, r, 0.010, 0.95, 330, 0.024);
+    clack(o, r, 0.012, 0.75, 1650, 0.34, 0.75);
+    clack(o, r, 0.025, 0.4, 2700, 0.1, 0.6);
+    rattle(o, r, 0.028, 0.08, 0.12, 2500, 3);
   }],
   magTap: [0.24, 3, (o, r) => {
     thump(o, 0, 0.9, 210, 105, 0.012, 0.001, 0.028);
@@ -473,25 +479,25 @@ const FOLEY = {
   }],
   pumpBack: [0.34, 3, (o, r) => {
     knock(o, r, 0.002, 0.42, 330, 0.014);
-    slide(o, r, 0.006, 0.1, 0.75, 820, 1900, 0.75, 0.6, 260, 0.62);
-    slide(o, r, 0.012, 0.09, 0.32, 2600, 4200, 0.9, 0.7, 420, 0.6);
-    clack(o, r, 0.108, 1, 1120, 0.52, 0.8);
-    knock(o, r, 0.108, 0.7, 205, 0.026);
-    rattle(o, r, 0.12, 0.05, 0.16, 2500, 2);
+    slide(o, r, 0.006, 0.12, 0.75, 820, 1900, 0.75, 0.6, 260, 0.62);
+    slide(o, r, 0.012, 0.11, 0.32, 2600, 4200, 0.9, 0.7, 420, 0.6);
+    clack(o, r, 0.13, 1, 1120, 0.52, 0.8);
+    knock(o, r, 0.13, 0.7, 205, 0.026);
+    rattle(o, r, 0.142, 0.05, 0.16, 2500, 2);
   }],
   pumpForward: [0.34, 3, (o, r) => {
-    slide(o, r, 0, 0.088, 0.75, 1900, 850, 0.75, 0.6, 260, 0.68);
-    slide(o, r, 0.004, 0.08, 0.3, 4100, 2500, 0.9, 0.7, 420, 0.65);
-    clack(o, r, 0.09, 1, 960, 0.6, 0.85);
-    knock(o, r, 0.09, 0.85, 175, 0.032);
-    clack(o, r, 0.101, 0.38, 2250, 0.12, 0.6);
+    slide(o, r, 0, 0.12, 0.75, 1900, 850, 0.75, 0.6, 260, 0.7);
+    slide(o, r, 0.004, 0.11, 0.3, 4100, 2500, 0.9, 0.7, 420, 0.68);
+    clack(o, r, 0.122, 1, 960, 0.6, 0.85);
+    knock(o, r, 0.122, 0.85, 175, 0.032);
+    clack(o, r, 0.133, 0.38, 2250, 0.12, 0.6);
   }],
   shellIn: [0.3, 4, (o, r) => {
     knock(o, r, 0.002, 0.42, 820, 0.008);
-    slide(o, r, 0.01, 0.085, 0.42, 1100, 2100, 0.8, 0.55, 190, 0.6);
-    spring(o, r, 0.035, 0.12, 860, 0.075);
-    clack(o, r, 0.1, 0.62, 2050, 0.2, 0.75);
-    knock(o, r, 0.1, 0.5, 390, 0.016);
+    slide(o, r, 0.004, 0.034, 0.5, 1100, 2100, 0.8, 0.55, 260, 0.7);
+    spring(o, r, 0.012, 0.14, 860, 0.075);
+    clack(o, r, 0.034, 0.62, 2050, 0.2, 0.75);
+    knock(o, r, 0.034, 0.5, 390, 0.016);
   }],
   boltUp: [0.22, 3, (o, r) => {
     clack(o, r, 0.002, 0.55, 2050, 0.2, 0.8);
@@ -543,10 +549,10 @@ const FOLEY = {
     spring(o, r, 0.14, 0.16, 1300, 0.08);
   }],
   breakClose: [0.36, 2, (o, r) => {
-    slide(o, r, 0, 0.07, 0.24, 1100, 700, 1.2, 0.5, 110, 0.7);
-    clack(o, r, 0.07, 1, 880, 0.7, 1);
-    knock(o, r, 0.07, 1, 150, 0.04);
-    clack(o, r, 0.084, 0.42, 2200, 0.12, 0.7);
+    slide(o, r, 0, 0.03, 0.3, 1100, 700, 1.2, 0.5, 160, 0.8);
+    clack(o, r, 0.026, 1, 880, 0.7, 1);
+    knock(o, r, 0.026, 1, 150, 0.04);
+    clack(o, r, 0.040, 0.42, 2200, 0.12, 0.7);
   }],
   safety: [0.12, 3, (o, r) => {
     clack(o, r, 0.002, 0.6, 3100, 0.06, 0.6);
@@ -1120,13 +1126,13 @@ const AMBIENT = {
   desk: { level: 0.008, gap: [7, 16], events: ['scribble', 'scribble', 'creak'], render(ch, r) {
     air(ch, r, 0.5, 180, 330, 0.6, 0.3); air(ch, r, 0.06, 2600, 3600, 0.5, 0.4);
   }, hum: [] },
-  yard: { level: 0.011, gap: [4, 11], events: ['bird', 'bird', 'leaf', 'clank'], render(ch, r) {
+  yard: { level: 0.0065, gap: [4, 11], events: ['bird', 'bird', 'leaf', 'clank'], render(ch, r) {
     air(ch, r, 0.8, 190, 520, 0.8, 0.32); air(ch, r, 0.16, 1900, 3900, 0.5, 0.55); air(ch, r, 0.1, 620, 980, 2.6, 0.4);
   }, hum: [] },
   hall: { level: 0.011, gap: [6, 14], events: ['creak', 'drip', 'pipe', 'scribble'], render(ch, r) {
     air(ch, r, 0.55, 120, 240, 0.6, 0.2); air(ch, r, 0.12, 700, 1100, 0.5, 0.25);
   }, hum: [50, 0.09, 100, 0.13, 150, 0.035, 200, 0.03, 300.2, 0.012] },
-  works: { level: 0.013, gap: [5, 12], events: ['clank', 'pipe', 'drip', 'clank'], render(ch, r) {
+  works: { level: 0.009, gap: [5, 12], events: ['clank', 'pipe', 'drip', 'clank'], render(ch, r) {
     air(ch, r, 0.65, 90, 200, 0.6, 0.25); air(ch, r, 0.14, 480, 860, 0.9, 0.35); air(ch, r, 0.05, 2400, 3600, 0.5, 0.3);
   }, hum: [48.4, 0.12, 96.8, 0.1, 145.2, 0.05, 121.5, 0.03, 243, 0.02] },
   attic: { level: 0.011, gap: [5, 12], events: ['creak', 'creak', 'bird', 'leaf'], render(ch, r) {
@@ -1596,7 +1602,7 @@ export class AudioEngine {
     if (!(d <= 260)) return; // also rejects NaN positions
     const delay = Math.min(d / 343, 0.42);
     const kind = d < 15 ? NEAR : FAR;
-    const cut = OPEN * bright * Math.exp(-d / 48) * Math.pow(0.042, occ);
+    const cut = OPEN * bright * Math.exp(-d / 48) * Math.pow(0.042, occ) * (0.35 + 0.65 * this._back(x, z));
     const wet = (0.22 + 0.5 * s.tail) * (1 + d * 0.035);
     if (sup) {
       const a = 0.38 * level * (2.2 / (2.2 + Math.max(0, d - 1.5))) * (1 - 0.45 * occ);
@@ -1632,7 +1638,11 @@ export class AudioEngine {
     const v = Math.min(vol, 2) * soft * (0.92 + Math.random() * 0.16);
     if (pos) {
       const arr = pos.length === 3;
-      this._spatial(bank, arr ? pos[0] : pos.x, arr ? pos[1] : pos.y, arr ? pos[2] : pos.z, 0.3 * v, 1.2, 1.1, 20, 0.35, 2.5, rate, 0);
+      const x = arr ? pos[0] : pos.x, y = arr ? pos[1] : pos.y, z = arr ? pos[2] : pos.z;
+      this._spatial(bank, x, y, z, 0.36 * v, 1.6, 1.0, 22, 0.35, 2.5, rate, 0);
+      // Somebody else's pump or bolt is one event for the game but two for the ear.
+      const back = name === 'pumpBack' ? 'pumpForward' : name === 'boltBack' ? 'boltForward' : '';
+      if (back) this._spatial(this.store.foley[back], x, y, z, 0.36 * v, 1.6, 1.0, 22, 0.35, 2.5, rate, back === 'pumpForward' ? 0.21 : 0.42);
     } else {
       this._play(this.store.pick(bank), FLAT, BUS_FX, 0.3 * v, rate, 0, 5, OPEN, 0.16, (Math.random() - 0.5) * 0.12, 0, 0);
     }
@@ -1652,7 +1662,7 @@ export class AudioEngine {
       return;
     }
     // Other people's steps are the main tell in a duel: a touch louder than life, but clearly occluded.
-    this._spatial(bank, x, y, z, 0.78 * Math.pow(l, 1.15), 1.8, 0.95, 12 + 22 * l, 0.5, 4, rate, 0);
+    this._spatial(bank, x, y, z, 0.92 * Math.pow(l, 1.12), 1.9, 0.72, 13 + 24 * l, 0.42, 4, rate, 0);
   }
 
   land(mat, x, y, z, v = 4) {
@@ -1768,7 +1778,7 @@ export class AudioEngine {
 
   hitmark(kill) {
     if (!this._ok() || !this._gate(G_UI)) return;
-    this._play(this.store.pick(kill ? this.store.ui.kill : this.store.ui.hit), FLAT, BUS_SELF, kill ? 0.42 : 0.24, 0.97 + Math.random() * 0.06, 0, 7, OPEN, 0, 0, 0, 0);
+    this._play(this.store.pick(kill ? this.store.ui.kill : this.store.ui.hit), FLAT, BUS_SELF, kill ? 0.42 : 0.33, 0.97 + Math.random() * 0.06, 0, 7, OPEN, 0, 0, 0, 0);
   }
 
   // ------------------------------------------------------------------------------------------- interface
@@ -2001,6 +2011,14 @@ export class AudioEngine {
     }
   }
 
+  /** Share of the highs that the head and the ears keep from a sound behind the listener: 1 in front, 0.42 behind. */
+  _back(x, z) {
+    const dx = x - this._lx, dz = z - this._lz, d = Math.hypot(dx, dz), f = Math.hypot(this._fx, this._fz);
+    if (d < 0.5 || f < 1e-3) return 1;
+    const c = (dx * this._fx + dz * this._fz) / (d * f);
+    return c >= 0 ? 1 : 1 - 0.58 * c * c;
+  }
+
   /** Distance and occlusion of a world point, into _d / _occ. */
   _locate(x, y, z) {
     this._d = Math.hypot(x - this._lx, y - this._ly, z - this._lz);
@@ -2028,7 +2046,7 @@ export class AudioEngine {
     const a = g * (ref / (ref + roll * Math.max(0, d - ref))) * (1 - smoothstep(max * 0.7, max, d)) * (1 - 0.5 * occ);
     if (a < 0.0016) return;
     this._play(this.store.pick(bank), d < 13 ? NEAR : FAR, BUS_FX, a, rate, delay + (d > 8 ? d / 343 : 0), prio - d * 0.03,
-      OPEN * Math.exp(-d / 55) * Math.pow(0.036, occ), wet * (1 + d * 0.05), x, y, z);
+      OPEN * Math.exp(-d / 55) * Math.pow(0.036, occ) * (occ < 0.3 ? this._back(x, z) : 1), wet * (1 + d * 0.05), x, y, z);
   }
 
   _duck(amount, hold = 0.06) {

@@ -16,7 +16,7 @@ export const WEAPONS = {
   // ---------------------------------------------------------------- pistols
   szpak: W({
     name: 'P9 Szpak', cls: 'pistol', slot: 2, desc: 'Lekki pistolet 9 mm. Szybki, pewny, zawsze przy boku.',
-    mass: 0.85, length: 0.2, rpm: 480, dmg: 30, range: [12, 40], minDmg: 0.6, velocity: 370, spread: 0.35, hip: 1.0,
+    mass: 0.85, length: 0.2, rpm: 480, dmg: 34, range: [9, 38], minDmg: 0.55, velocity: 370, spread: 0.35, hip: 1.0,
     mag: 17, reserve: 68, ads: 0.17, draw: 0.38, pen: 0.12,
     reload: { style: 'pistol', tactical: 1.55, empty: 1.95 },
     recoil: { pitch: 3.6, yaw: 0.9, roll: 1.6, back: 0.022, climb: 0.18, rec: 6.5 },
@@ -24,7 +24,7 @@ export const WEAPONS = {
   }),
   dzieciol: W({
     name: 'K45 Dzięcioł', cls: 'pistol', slot: 2, desc: 'Ciężki pistolet .45. Mało nabojów, każdy się liczy.',
-    mass: 1.1, length: 0.22, rpm: 380, dmg: 43, range: [10, 34], minDmg: 0.6, velocity: 260, spread: 0.32, hip: 1.1,
+    mass: 1.1, length: 0.22, rpm: 390, dmg: 46, range: [10, 34], minDmg: 0.58, velocity: 260, spread: 0.32, hip: 1.1,
     mag: 8, reserve: 48, ads: 0.19, draw: 0.42, pen: 0.1,
     reload: { style: 'pistol', tactical: 1.6, empty: 2.05 },
     recoil: { pitch: 5.2, yaw: 1.2, roll: 2.2, back: 0.03, climb: 0.2, rec: 5.6 },
@@ -40,17 +40,17 @@ export const WEAPONS = {
   }),
   kos: W({
     name: 'MP9 Kos', cls: 'pistol', slot: 2, desc: 'Pistolet maszynowy do kabury. Pluje ogniem i podrywa lufę.',
-    mass: 1.15, length: 0.24, rpm: 1050, dmg: 23, range: [8, 28], minDmg: 0.55, velocity: 360, spread: 0.6, hip: 1.5,
+    mass: 1.15, length: 0.24, rpm: 1050, dmg: 23, range: [7, 24], minDmg: 0.48, velocity: 360, spread: 0.8, hip: 1.5,
     modes: ['auto', 'semi'], mag: 20, reserve: 80, ads: 0.19, draw: 0.42, pen: 0.1,
     reload: { style: 'pistol', tactical: 1.65, empty: 2.1 },
-    recoil: { pitch: 2.9, yaw: 1.5, roll: 1.8, back: 0.018, climb: 0.34, rec: 6.2 },
+    recoil: { pitch: 3.2, yaw: 1.6, roll: 1.8, back: 0.018, climb: 0.34, rec: 6.2 },
     sound: { body: 210, crack: 0.5, tail: 0.3, len: 0.13, gain: 0.78 },
   }),
 
   // ---------------------------------------------------------------- SMG
   jaskolka: W({
     name: 'SM9 Jaskółka', cls: 'smg', slot: 1, desc: 'Celny pistolet maszynowy 9 mm. Król klatek schodowych.',
-    mass: 2.7, length: 0.62, rpm: 820, dmg: 27, range: [16, 48], minDmg: 0.58, velocity: 400, spread: 0.24, hip: 0.9,
+    mass: 2.7, length: 0.62, rpm: 820, dmg: 34, range: [9, 34], minDmg: 0.42, velocity: 400, spread: 0.24, hip: 0.9,
     modes: ['auto', 'burst', 'semi'], mag: 30, reserve: 120, ads: 0.21, draw: 0.55, pen: 0.13,
     reload: { style: 'mag', tactical: 1.95, empty: 2.55 },
     recoil: { pitch: 0.95, yaw: 0.42, roll: 0.7, back: 0.012, climb: 0.38, rec: 7.4 },
@@ -58,7 +58,7 @@ export const WEAPONS = {
   }),
   wrobel: W({
     name: 'PK5 Wróbel', cls: 'smg', slot: 1, desc: 'Maleńki PDW z długim magazynkiem i szaloną szybkostrzelnością.',
-    mass: 2.0, length: 0.5, rpm: 980, dmg: 24, range: [18, 52], minDmg: 0.6, velocity: 690, spread: 0.3, hip: 1.0,
+    mass: 2.0, length: 0.5, rpm: 980, dmg: 26, range: [14, 44], minDmg: 0.5, velocity: 690, spread: 0.3, hip: 1.0,
     modes: ['auto', 'semi'], mag: 40, reserve: 160, ads: 0.19, draw: 0.48, pen: 0.24,
     reload: { style: 'mag', tactical: 1.9, empty: 2.45 },
     recoil: { pitch: 0.82, yaw: 0.48, roll: 0.7, back: 0.01, climb: 0.4, rec: 8 },
@@ -66,7 +66,7 @@ export const WEAPONS = {
   }),
   kawka: W({
     name: 'SM45 Kawka', cls: 'smg', slot: 1, desc: 'Powolny i ciężki .45. Kopie jak drzwi od stodoły.',
-    mass: 3.2, length: 0.66, rpm: 600, dmg: 36, range: [14, 40], minDmg: 0.55, velocity: 280, spread: 0.3, hip: 0.95,
+    mass: 3.2, length: 0.66, rpm: 540, dmg: 46, range: [8, 30], minDmg: 0.45, velocity: 280, spread: 0.3, hip: 0.95,
     modes: ['auto', 'semi'], mag: 25, reserve: 100, ads: 0.23, draw: 0.6, pen: 0.11,
     reload: { style: 'mag', tactical: 2.05, empty: 2.7 },
     recoil: { pitch: 1.35, yaw: 0.5, roll: 1.0, back: 0.017, climb: 0.36, rec: 6.2 },
@@ -84,10 +84,10 @@ export const WEAPONS = {
   }),
   jastrzab: W({
     name: 'KB7 Jastrząb', cls: 'rifle', slot: 1, desc: 'Karabinek 7,62 z zakrzywionym magazynkiem. Twardy i głośny.',
-    mass: 3.7, length: 0.88, rpm: 620, dmg: 43, range: [30, 88], minDmg: 0.65, velocity: 715, spread: 0.2, hip: 1.1,
+    mass: 3.7, length: 0.88, rpm: 600, dmg: 46, range: [30, 88], minDmg: 0.65, velocity: 715, spread: 0.2, hip: 1.1,
     modes: ['auto', 'semi'], mag: 30, reserve: 90, ads: 0.28, draw: 0.68, pen: 0.42, sights: ['iron', 'dot', 'holo', 'scope'],
     reload: { style: 'mag', rock: true, tactical: 2.35, empty: 3.1 },
-    recoil: { pitch: 1.75, yaw: 0.65, roll: 1.3, back: 0.023, climb: 0.45, rec: 5.8 },
+    recoil: { pitch: 1.95, yaw: 0.7, roll: 1.3, back: 0.023, climb: 0.45, rec: 5.8 },
     sound: { body: 115, crack: 0.85, tail: 0.66, len: 0.24, gain: 1.0 },
   }),
   orlik: W({
@@ -100,7 +100,7 @@ export const WEAPONS = {
   }),
   myszolow: W({
     name: 'BR7 Myszołów', cls: 'rifle', slot: 1, desc: 'Karabin bojowy pełnej mocy. Dwa trafienia i po sprawie.',
-    mass: 4.3, length: 0.98, rpm: 560, dmg: 54, range: [45, 130], minDmg: 0.7, velocity: 830, spread: 0.11, hip: 1.3,
+    mass: 4.3, length: 0.98, rpm: 500, dmg: 54, range: [45, 130], minDmg: 0.7, velocity: 830, spread: 0.11, hip: 1.5,
     modes: ['semi', 'auto'], mag: 20, reserve: 80, ads: 0.32, draw: 0.75, pen: 0.55, sights: ['iron', 'dot', 'holo', 'scope'],
     reload: { style: 'mag', tactical: 2.4, empty: 3.05 },
     recoil: { pitch: 2.5, yaw: 0.8, roll: 1.6, back: 0.03, climb: 0.44, rec: 5 },
@@ -110,7 +110,7 @@ export const WEAPONS = {
   // ---------------------------------------------------------------- shotguns
   puchacz: W({
     name: 'S12 Puchacz', cls: 'shotgun', slot: 1, desc: 'Pompka kalibru 12. Klasyczne „czik-czik”.',
-    mass: 3.4, length: 0.96, rpm: 75, dmg: 15, pellets: 9, headMul: 1.5, range: [7, 24], minDmg: 0.3, velocity: 400, spread: 2.1, hip: 0.6,
+    mass: 3.4, length: 0.96, rpm: 75, dmg: 18, pellets: 9, headMul: 1.5, range: [7, 24], minDmg: 0.28, velocity: 400, spread: 1.5, hip: 0.6,
     mag: 7, reserve: 35, ads: 0.28, draw: 0.68, pen: 0.06, suppressible: false, cycle: 'pump', cycleTime: 0.52,
     reload: { style: 'tube', start: 0.55, shell: 0.5, end: 0.45, tactical: 0, empty: 0 },
     recoil: { pitch: 6.4, yaw: 1.4, roll: 2.6, back: 0.055, climb: 0.3, rec: 3.8 },
@@ -118,7 +118,7 @@ export const WEAPONS = {
   }),
   bocian: W({
     name: 'S12A Bocian', cls: 'shotgun', slot: 1, desc: 'Samopowtarzalna strzelba na magazynki. Żarłoczna.',
-    mass: 3.9, length: 0.92, rpm: 230, dmg: 12, pellets: 9, headMul: 1.5, range: [6, 21], minDmg: 0.28, velocity: 390, spread: 2.6, hip: 0.7,
+    mass: 3.9, length: 0.92, rpm: 230, dmg: 14, pellets: 9, headMul: 1.5, range: [6, 21], minDmg: 0.28, velocity: 390, spread: 1.95, hip: 0.7,
     mag: 8, reserve: 32, ads: 0.3, draw: 0.74, pen: 0.06, suppressible: false,
     reload: { style: 'mag', rock: true, tactical: 2.6, empty: 3.3 },
     recoil: { pitch: 5.2, yaw: 1.6, roll: 2.4, back: 0.046, climb: 0.38, rec: 4 },
@@ -126,7 +126,7 @@ export const WEAPONS = {
   }),
   dudek: W({
     name: 'D2 Dudek', cls: 'shotgun', slot: 1, desc: 'Obrzyn-dwururka. Dwa strzały, potem modlitwa.',
-    mass: 2.6, length: 0.68, rpm: 300, dmg: 16, pellets: 10, headMul: 1.5, range: [5, 17], minDmg: 0.25, velocity: 380, spread: 3.4, hip: 0.5,
+    mass: 2.6, length: 0.68, rpm: 300, dmg: 19, pellets: 10, headMul: 1.5, range: [5, 17], minDmg: 0.22, velocity: 380, spread: 2.6, hip: 0.5,
     mag: 2, reserve: 28, ads: 0.24, draw: 0.55, pen: 0.06, suppressible: false, chamber: false, sights: ['iron'],
     reload: { style: 'break', tactical: 2.35, empty: 2.55 },
     recoil: { pitch: 8.2, yaw: 2.2, roll: 3.4, back: 0.062, climb: 0.3, rec: 3.6 },
@@ -144,7 +144,7 @@ export const WEAPONS = {
   }),
   orzel: W({
     name: 'SN8 Orzeł', cls: 'sniper', slot: 1, desc: 'Karabin czterotaktowy. Jeden strzał, potem ręczny zamek.',
-    mass: 6.0, length: 1.18, rpm: 48, dmg: 115, headMul: 2.5, limbMul: 0.8, range: [90, 220], minDmg: 0.85, velocity: 930, spread: 0.02, hip: 2.6,
+    mass: 6.0, length: 1.18, rpm: 48, dmg: 115, headMul: 2.5, limbMul: 0.88, range: [90, 220], minDmg: 0.85, velocity: 930, spread: 0.02, hip: 2.6,
     mag: 5, reserve: 25, ads: 0.42, draw: 1.0, pen: 0.8, sights: ['scope', 'iron'], zoom: 5, cycle: 'bolt', cycleTime: 1.05,
     reload: { style: 'boltmag', tactical: 2.9, empty: 3.6 },
     recoil: { pitch: 6.0, yaw: 1.2, roll: 2.8, back: 0.055, climb: 0.25, rec: 3.2 },
@@ -154,7 +154,7 @@ export const WEAPONS = {
   // ---------------------------------------------------------------- machine guns
   zuraw: W({
     name: 'LK5 Żuraw', cls: 'lmg', slot: 1, desc: 'Lekki karabin maszynowy na taśmę. Ciężki, wolny, nie do zatrzymania.',
-    mass: 7.4, length: 1.03, rpm: 780, dmg: 34, range: [40, 110], minDmg: 0.65, velocity: 900, spread: 0.24, hip: 1.5,
+    mass: 7.4, length: 1.03, rpm: 740, dmg: 34, range: [24, 100], minDmg: 0.62, velocity: 900, spread: 0.44, hip: 1.5,
     modes: ['auto'], mag: 100, reserve: 200, ads: 0.46, draw: 1.1, pen: 0.4, chamber: false, sights: ['iron', 'dot', 'holo'],
     reload: { style: 'belt', tactical: 5.2, empty: 5.9 },
     recoil: { pitch: 0.95, yaw: 0.55, roll: 0.9, back: 0.018, climb: 0.34, rec: 5 },
@@ -162,10 +162,10 @@ export const WEAPONS = {
   }),
   bielik: W({
     name: 'LK7 Bielik', cls: 'lmg', slot: 1, desc: 'Ręczny karabin maszynowy z długim magazynkiem. Kompromis z pazurem.',
-    mass: 5.2, length: 1.04, rpm: 640, dmg: 42, range: [38, 105], minDmg: 0.65, velocity: 745, spread: 0.2, hip: 1.35,
+    mass: 5.2, length: 1.04, rpm: 590, dmg: 36, range: [20, 95], minDmg: 0.62, velocity: 745, spread: 0.42, hip: 1.35,
     modes: ['auto', 'semi'], mag: 45, reserve: 135, ads: 0.37, draw: 0.9, pen: 0.45, sights: ['iron', 'dot', 'holo'],
     reload: { style: 'mag', rock: true, tactical: 2.8, empty: 3.6 },
-    recoil: { pitch: 1.3, yaw: 0.55, roll: 1.1, back: 0.02, climb: 0.38, rec: 5.4 },
+    recoil: { pitch: 1.5, yaw: 0.65, roll: 1.1, back: 0.02, climb: 0.38, rec: 5.4 },
     sound: { body: 110, crack: 0.86, tail: 0.7, len: 0.25, gain: 1.02 },
   }),
 };

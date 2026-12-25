@@ -3,13 +3,8 @@ import { UI } from '../js/ui/ui.js';
 import { Bus } from '../js/core/bus.js';
 import { loadSettings } from '../js/core/settings.js';
 import { WEAPONS } from '../js/weapons/defs.js';
+import { MAPS } from '../js/world/maps.js';
 
-const MAPS = [
-  { id: 'podworko', name: 'Podwórko', desc: 'Trzepak, garaże i klatka schodowa między nimi.', size: 'duel', maxPlayers: 4 },
-  { id: 'strych', name: 'Strych', desc: 'Niskie belki, stare szafy i dwa zejścia.', size: 'duel', maxPlayers: 4 },
-  { id: 'drukarnia', name: 'Drukarnia', desc: 'Hala z antresolą, role papieru i długi korytarz.', size: 'medium', maxPlayers: 10 },
-  { id: 'szkola', name: 'Szkoła', desc: 'Dwa piętra klas wokół wspólnego dziedzińca.', size: 'medium', maxPlayers: 10 },
-];
 
 const log = [];
 class LogBus extends Bus { emit(n, a, b) { if (n !== 'ui:sound') log.push([n, a === undefined ? null : JSON.parse(JSON.stringify(a))]); super.emit(n, a, b); } }
@@ -54,6 +49,7 @@ const views = {
   onlineBusy: () => { ui.showMenu(); ui.go('online'); ui.lobby({ connecting: 'Szukamy pokoju K7QWZ…' }); },
   onlineError: () => { ui.showMenu(); ui.go('online'); ui.lobby({ error: 'not-found' }); },
   lobbyHost: () => { ui.showMenu(); ui.lobby(lobby()); },
+  lobbyRunning: () => { ui.showMenu(); ui.lobby(lobby({ isHost: false, meId: 2, running: true })); },
   lobbyGuest: () => { ui.showMenu(); ui.lobby(lobby({ isHost: false, meId: 2 })); },
   arsenal: () => { ui.showMenu(); ui.go('arsenal'); },
   settings0: () => { ui.showMenu(); ui.go('settings'); ui.screens.settings.tab(0); },
@@ -66,6 +62,9 @@ const views = {
   hud: () => { play({ showAmmo: 1, ammo: 21 }); ui.message('Runda 4', 'Pierwszy do pięciu wygranych', 60000); ui.kill({ killer: P[0], victim: P[1], weapon: 'sokol', head: true, me: 'killer' }); ui.kill({ killer: P[2], victim: P[3], weapon: 'frag' }); ui.kill({ killer: P[1], victim: P[2], weapon: 'kruk' }); },
   hudLow: () => { play({ hp: 23, ammo: 4, scores: P, alive: 3, timer: 8, objective: 'Zostań ostatnim patyczakiem' }); ui.damageFrom(1.1); ui.hitmark(false, false); },
   hudEmpty: () => { play({ hp: 61, ammo: 0, mag: 7, weapon: 'puchacz', mode: 'semi', reserve: 12, throwCount: 0, throwable: 'smoke', scores: P.slice(0, 3) }); ui.damageFrom(0); ui.hitmark(true, true); },
+  hudWaves: () => { play({ round: 'Fala 3', timer: -1, scores: P, objective: 'Zostało wrogów: 4' }); },
+  hudFfa: () => { play({ round: '', scores: [...P.map((p, i) => ({ ...p, me: false, id: 10 + i, score: 20 - i, name: 'Bot ' + i })), { ...P[0], id: 0 }] }); },
+  hints: () => { localStorage.removeItem('grafit.hints.v1'); play({}); ui._hintStep(0); ui.hud(state); },
   hudBelt: () => { play({ ammo: 62, mag: 100, weapon: 'zuraw', reserve: 200, showAmmo: 1, throwable: 'flash', round: 'Fala 3', scores: P.slice(0, 1) }); },
   death: () => { play({ hp: 0, spectating: 'Oleńka Żółć', scores: P }); ui.death({ killer: P[1], weapon: 'orzel', head: true, dist: 31.4, next: 'Wracasz w następnej rundzie' }); },
   round: () => { play({ scores: P }); ui.roundEnd({ winner: P[1], scores: P, next: 4 }); },

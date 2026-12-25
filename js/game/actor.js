@@ -1,5 +1,5 @@
 // Actor = a body with a weapon state machine. The local player, bots and network puppets all use it.
-import { clamp, clamp01, damp, approach, wrapAngle, smooth01, DEG, rng } from '../core/math.js';
+import { clamp, clamp01, damp, approach, wrapAngle, smooth01, lerp, rayCapsule, DEG, rng } from '../core/math.js';
 import { WEAPONS, MELEE, THROWABLES } from '../weapons/defs.js';
 
 export const STAND_H = 1.78;
@@ -53,7 +53,7 @@ export class Actor {
     this.hp = 100; this.stamina = 1; this.exhausted = false;
     this.crouch = this.lean = this.ads = this.sprint = 0; this.leanLimit = 1;
     this.stepDist = 0; this.stepSide = 1; this.airT = 0; this.landSlow = 0;
-    this.fireTimer = 0; this.burst = 0; this.trigger = false; this.cycleWait = 0; this.sprintBlock = 0;
+    this.fireTimer = 0; this.burst = 0; this.trigger = false; this.pullT = 0; this.cycleWait = 0; this.sprintBlock = 0;
     this.stateT = 0; this.stateDur = 0; this.committed = false; this.reloadEmpty = false;
     this.shells = 0; this.shellsDone = 0; this.meleeDone = false; this.throwDone = false;
     this.mantle = null; this.jumpHeld = false; this.blind = 0; this.stun = 0; this.recoilP = this.recoilY = 0;
@@ -88,6 +88,33 @@ export class Actor {
     out.y = this.eyeY();
     out.z = this.body.z - Math.sin(this.yaw) * s;
     return out;
+  }
+  /**
+   * Ray against the body of somebody whose stick figure is not drawn (the player seen from inside). Same limb
+   * sizes as the figure, joints from the stance alone. Unit direction; fills out {t, part}.
+   */
+  raycast(ox, oy, oz, dx, dy, dz, maxDist, out) {
+    const b = this.body, k = smooth01(this.crouch), rx = Math.cos(this.yaw), rz = -Math.sin(this.yaw), fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
+    const hs = this.lean * LEAN_OFFSET, cs = hs * 0.75;
+    const head = b.y + lerp(1.62, 1.03, k), neck = b.y + lerp(1.45, 0.88, k), hip = b.y + lerp(0.94, 0.5, k), bend = 0.12 * k;
+    const cx = b.x + rx * cs + fx * bend, cz = b.z + rz * cs + fz * bend;
+    let best = maxDist, part = '';
+    const hx = b.x + rx * hs + fx * (0.05 + bend), hz = b.z + rz * hs + fz * (0.05 + bend);
+    let t = rayCapsule(ox, oy, oz, dx, dy, dz, hx, head - 0.02, hz, hx, head + 0.02, hz, 0.15);
+    if (t >= 0 && t < best) { best = t; part = 'head'; }
+    t = rayCapsule(ox, oy, oz, dx, dy, dz, b.x, hip, b.z, cx, neck, cz, 0.13);
+    if (t >= 0 && t < best - (part ? 0.22 : 0)) { best = t; part = 'torso'; }
+    // Both arms hold the gun out in front of the chest.
+    for (let s = -1; s <= 1; s += 2) {
+      const ax = cx + rx * 0.17 * s, az = cz + rz * 0.17 * s, reach = s < 0 ? 0.42 : 0.24;
+      t = rayCapsule(ox, oy, oz, dx, dy, dz, ax, neck - 0.04, az, cx + rx * 0.06 * s + fx * reach, neck - 0.16, cz + rz * 0.06 * s + fz * reach, 0.055);
+      if (t >= 0 && t < best - (part === 'head' ? 0.22 : 0)) { best = t; part = 'arm'; }
+      t = rayCapsule(ox, oy, oz, dx, dy, dz, b.x + rx * 0.09 * s, hip, b.z + rz * 0.09 * s, b.x + rx * 0.13 * s, b.y + 0.07, b.z + rz * 0.13 * s, 0.07);
+      if (t >= 0 && t < best) { best = t; part = 'leg'; }
+    }
+    if (!part) return false;
+    out.t = best; out.part = part;
+    return true;
   }
   speed2d() { return Math.hypot(this.body.vx, this.body.vz); }
   busy() { return this.weapon.state !== 'idle'; }
@@ -202,15 +229,24 @@ export class Actor {
     const b = this.body, w = this.world;
     const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
     if (this.cmd.mz < 0.3) return false;
-    if (!w.raycast(b.x, b.y + 0.5, b.z, fx, 0, fz, 0.85, probe, 'walk')) return false;
-    const reach = probe.t + 0.34;
-    const x = b.x + fx * reach, z = b.z + fz * reach;
-    const top = w.floorBelow(x, b.y + 1.38, z, 1.0);
+    if (!w.raycast(b.x, b.y + 0.45, b.z, fx, 0, fz, 0.85, probe, 'walk')) return false;
+    const edge = probe.t, thick = probe.thickness;
+    let reach = edge + 0.34, x = b.x + fx * reach, z = b.z + fz * reach;
+    let top = w.floorBelow(x, b.y + 1.38, z, 1.0), over = false;
+    if (top - b.y < 0.42 && thick < 0.45) {
+      // A railing, a low wall or a window sill: nothing to stand on, so the body goes over and drops behind it.
+      top = w.floorBelow(b.x + fx * (edge + Math.min(0.03, thick * 0.5)), b.y + 1.38, b.z + fz * (edge + Math.min(0.03, thick * 0.5)), 1.0);
+      reach = edge + thick + b.radius + 0.04;
+      x = b.x + fx * reach; z = b.z + fz * reach;
+      over = true;
+    }
     const rise = top - b.y;
     if (!(rise > 0.42 && rise < 1.3)) return false;
     if (!w.canStand(x, top + 0.02, z, b.radius * 0.95, CROUCH_H)) return false;
     if (!w.canStand(b.x, b.y + rise + 0.05, b.z, b.radius * 0.9, CROUCH_H)) return false;
-    this.mantle = { t: 0, dur: 0.34 + rise * 0.24, x0: b.x, y0: b.y, z0: b.z, x1: x, y1: top, z1: z };
+    // Nothing may hang in the way between here and there (a lintel, a half-open shutter).
+    if (!w.canStand((b.x + x) / 2, top + 0.04, (b.z + z) / 2, b.radius * 0.8, CROUCH_H)) return false;
+    this.mantle = { t: 0, dur: 0.34 + rise * 0.24 + (over ? 0.04 : 0), x0: b.x, y0: b.y, z0: b.z, x1: x, y1: top, z1: z, over, vx: fx * 2.4, vz: fz * 2.4 };
     this.stamina = Math.max(0, this.stamina - 0.1);
     this.hooks.onMantle(this);
     return true;
@@ -227,7 +263,9 @@ export class Actor {
     this.ads = approach(this.ads, 0, dt * 6); this.sprint = 0; this.lean = damp(this.lean, 0, 12, dt);
     b.vx = b.vz = 0; b.vy = 0; b.grounded = false;
     if (k >= 1) {
-      this.mantle = null; b.grounded = true; b.y = m.y1; this.airT = 0;
+      this.mantle = null; b.y = m.y1; this.airT = 0;
+      if (m.over) { b.vx = m.vx; b.vz = m.vz; return; }       // the landing comes from the drop itself
+      b.grounded = true;
       if (!this.world.canStand(b.x, b.y + 0.02, b.z, b.radius * 0.95, STAND_H)) this.crouch = 1;
       this.hooks.onLand(this, 1.6);
     }
@@ -281,8 +319,11 @@ export class Actor {
   _weapon(dt) {
     const c = this.cmd, w = this.weapon, d = w.def;
     if (this.fireTimer > 0) this.fireTimer -= dt;
-    const pull = c.fire && !this.trigger;
+    // A press a moment too early (gun still cycling, still coming out of a sprint) counts once the gun is ready.
+    const press = c.fire && !this.trigger;
     this.trigger = c.fire;
+    this.pullT = press ? 0.2 : Math.max(0, this.pullT - dt);
+    const pull = press || this.pullT > 0;
     if (this.frozen) { if (w.state === 'draw') { this.stateT += dt; if (this.stateT >= this.stateDur) w.state = 'idle'; } this.fireTimer = Math.max(0, this.fireTimer); return; }
 
     if (c.slot && c.slot !== this.slot) {
@@ -300,7 +341,7 @@ export class Actor {
         if (this.stateT >= this.stateDur) { w.state = 'idle'; w.needCycle = false; }
         this.fireTimer = Math.max(0, this.fireTimer);
         return;
-      case 'reload': this._reload(dt, pull); return;
+      case 'reload': this._reload(dt, press); return;
       case 'melee':
         this.stateT += dt;
         if (!this.meleeDone && this.stateT >= MELEE.hitAt) { this.meleeDone = true; this.hooks.onMeleeHit(this); }
@@ -343,9 +384,10 @@ export class Actor {
       if (w.ammo <= 0) {
         this.burst = 0; this.fireTimer = 0.18;
         if (pull) this.hooks.onDry(this);
+        this.pullT = 0;
         return;
       }
-      w.ammo--;
+      w.ammo--; this.pullT = 0;
       this.fireTimer += 60 / d.rpm;
       if (d.cycle) { w.needCycle = true; this.cycleWait = 0.14; }
       this.hooks.onShot(this);
@@ -377,7 +419,9 @@ export class Actor {
   spread() {
     const d = this.weapon.def;
     const hip = 1 - this.ads;
-    let s = d.spread + d.hip * 0.42 * hip + this.speed2d() * 0.14 * (0.35 + 0.65 * hip);
+    // A shot pattern is wide anyway: unsteady hands move it, they do not make it much wider.
+    const loose = d.pellets > 1 ? 0.4 : 1;
+    let s = d.spread + (d.hip * 0.42 * hip + this.speed2d() * 0.14 * (0.35 + 0.65 * hip)) * loose;
     if (!this.body.grounded) s += 1.6;
     s *= 1 - 0.22 * this.crouch;
     return s * DEG;

@@ -28,17 +28,28 @@ Niektóre sieci (szkolne, firmowe) blokują takie połączenia. Wtedy pokój pow
 | Tryb | Zasady |
 | --- | --- |
 | Pojedynek | 1v1, 1v1v1 albo 1v1v1v1, rundy bez odradzania |
-| Każdy na każdego | odradzanie po 3 sekundach, liczą się trafienia |
-| Drużyny | rundy bez odradzania |
-| Fale | wspólnie przeciwko botom |
+| Każdy na każdego | powrót do gry po 3 sekundach, liczą się eliminacje |
+| Drużyny | dwa składy, rundy bez odradzania |
+| Fale | wspólnie przeciwko botom, dziesięć coraz trudniejszych fal |
 
-Puste miejsca mogą zająć boty.
+Puste miejsca mogą zająć boty. W pokoju mieści się do 8 osób.
+
+## Mapy
+
+| Mapa | Rozmiar |
+| --- | --- |
+| Podwórko | mała, do 6 osób |
+| Strych | mała, do 6 osób |
+| Kamienica | średnia, do 10 graczy razem z botami |
+| Drukarnia | średnia, do 10 graczy razem z botami |
+
+Rzut z góry na kartach map gra rysuje z prawdziwych ścian i osłon.
 
 ## Sterowanie
 
 | Klawisz | Działanie |
 | --- | --- |
-| WASD, Shift, Alt | ruch, sprint, cichy chód |
+| WASD, Shift, Alt | ruch, bieg, cichy chód |
 | Spacja | skok, a przy przeszkodzie wspinanie |
 | C | kucanie |
 | Q / E | wychylenie w lewo / w prawo |
@@ -49,9 +60,12 @@ Puste miejsca mogą zająć boty.
 | 1, 2, kółko | zmiana broni |
 | Tab, Esc | tabela wyników, pauza |
 
+Klawisze zmienisz w ustawieniach. W pierwszym meczu gra sama podpowiada, jak chodzić, wychylać się, celować,
+przeładować i sprawdzić magazynek. Enter chowa podpowiedzi, a w menu „Sterowanie” włączysz je od nowa.
+
 Celownika na środku ekranu nie ma: kula leci tam, gdzie patrzy lufa. Jeśli kręci Ci się w głowie,
-zmniejsz w ustawieniach bujanie kamery i zniekształcenie obiektywu.
+wybierz w ustawieniach kamery „Mniej bujania”.
 
 ## Dla ciekawskich
 
-Czysty JavaScript (moduły ES), bez kroku budowania. Opis modułów: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Czysty JavaScript (moduły ES), bez kroku budowania. Interfejs sprawdzisz osobno pod adresem `test/ui.html`. Opis modułów: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

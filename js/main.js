@@ -47,76 +47,134 @@ async function boot() {
   const preview = new WeaponPreview();
   audio.occlusion = (x, y, z) => { const p = renderer.camera.position; return world.losClear(p.x, p.y, p.z, x, y, z) ? 0 : 0.75; };
 
-  let paused = false, menu = true, session = null, busy = false;
+  let last = performance.now(), slow = 1, torch = false, clickT = 0;
+  let paused = false, menu = true, busy = false;
+  let flow = 0;                  // bumped whenever the player goes somewhere else; late continuations check it
+  let ready = null;              // { map, done: Promise<boolean> } the map being prepared or already prepared
+
+  // ---------------------------------------------------------------- browser history
+  // One extra entry while in a room or a match, so that "back" steps out of it instead of out of the page.
+  let guard = false, popping = false, wanted = false;
+  const framed = window !== window.top;
+  const guardUrl = () => (lobby.active && !lobby.hosting && lobby.code ? '?pokoj=' + lobby.code : location.pathname);
+  const guardOn = () => {
+    if (framed) return;
+    if (popping) { wanted = true; return; }
+    if (guard) history.replaceState(null, '', guardUrl()); else { guard = true; history.pushState(null, '', guardUrl()); }
+  };
+  const guardOff = () => { wanted = false; if (guard) { guard = false; popping = true; history.back(); } };
+  addEventListener('popstate', () => {
+    if (popping) {
+      popping = false;
+      if (location.search) history.replaceState(null, '', location.pathname);    // that room is behind us
+      if (wanted) { wanted = false; guardOn(); }
+      return;
+    }
+    if (!guard) return;
+    guard = false;
+    if (menu) { if (lobby.active) { lobby.leave(); ui.showMenu(); } } else if (game.phase === 'matchEnd' && !lobby.active) toMenu();
+    else { guardOn(); pause(); }
+  });
 
   // ---------------------------------------------------------------- flow
   const attract = () => {
     const players = makePlayers('ffa', [], 5, 0.55, settings.loadout);
     game.start({ mode: 'ffa', map: MAPS[0].id, players, target: 999 }, { auth: true, localId: -1, attract: true });
   };
-  const toMenu = async (note) => {
-    menu = true; paused = false; session = null;
-    input.enabled = false; input.unlock(); lobby.leave(); game.stop();
+  const pause = () => {
+    if (menu || busy || paused || !game.running || game.phase === 'matchEnd') return;
+    paused = true; input.unlock(); ui.showPause(true);
+  };
+  const backstage = () => {
+    flow++; ready = null; busy = false; menu = true; paused = false;
+    input.enabled = false; input.unlock(); game.stop();
     attract(); ui.showMenu();
+  };
+  const toMenu = (note) => {
+    lobby.leave(); backstage(); guardOff();
     if (note) ui.toast(note);
   };
-  const begin = async (cfg, opts) => {
-    if (busy) return;
-    busy = true;
+  /** Draws a map behind the loading page. Resolves to false when something else took over in the meantime. */
+  const load = (id) => {
+    if (ready && ready.map === id) return ready.done;
+    const f = ++flow, name = MAPS.find((m) => m.id === id)?.name || '';
+    menu = false; paused = false; busy = true; preview.hide(); input.enabled = false;
+    ui.showLoading('Rysuję mapę: ' + name, 0.35);
+    guardOn();
+    const run = async () => {
+      try {
+        await nextFrame(); await nextFrame();
+        if (f !== flow) return false;
+        game.stop(); game.loadMap(id);
+        ui.showLoading('Ostatnie kreski', 0.75);
+        await nextFrame();
+        if (f !== flow) return false;
+        await renderer.warmup();
+        if (f !== flow) return false;
+        ui.showLoading(lobby.active ? 'Czekamy na pozostałych' : 'Gotowe', 1);
+        return true;
+      } catch (err) {
+        if (f === flow) { console.error(err); toMenu('Nie udało się uruchomić meczu.'); }
+        return false;
+      }
+    };
+    return (ready = { map: id, done: run() }).done;
+  };
+  const begin = async (cfg, opts, started) => {
+    if (!(await load(cfg.map))) return;
+    ready = null;
+    const f = flow;
     try {
-      menu = false; paused = false; preview.hide();
-      input.enabled = false;
-      ui.showLoading('Rysuję mapę: ' + (MAPS.find((m) => m.id === cfg.map)?.name || ''), 0.4);
-      await nextFrame(); await nextFrame();
-      session = { cfg, opts };
       game.start(cfg, opts);
-      ui.showLoading('Ostatnie kreski', 0.9);
-      await nextFrame();
+      if (started) started();
       await renderer.warmup();
-      ui.hideAll();
-      if (!document.pointerLockElement) input.lock();
+      await nextFrame();
+      if (f !== flow) return;
+      busy = false; clickT = 0.6;
+      ui.hideAll(); input.lock();
       last = performance.now();
     } catch (err) {
       console.error(err);
-      await toMenu('Nie udało się uruchomić meczu.');
-    } finally { busy = false; }
+      if (f === flow) toMenu('Nie udało się uruchomić meczu.');
+    }
   };
   const startSolo = (raw) => {
+    if (busy) return undefined;
+    if (lobby.active) lobby.leave();
+    ready = null;
     const c = cleanRoom({ ...raw, fill: true });
     const players = makePlayers(c.mode, [{ name: settings.name, loadout: settings.loadout }], Math.max(1, botCount(c, 1)), c.skill, settings.loadout);
     return begin({ mode: c.mode, map: c.map, target: c.rounds, wave: c.bots, players }, { auth: true, localId: 0 });
   };
-  const toRoom = () => {
-    game.stop(); menu = true; paused = false; input.unlock();
-    attract(); ui.showMenu(); lobby.refresh();
-  };
   const lobby = new Lobby({
     net, ui, settings, game,
-    onStart: (cfg, opts) => begin(cfg, opts),
+    onLoad: (map) => { ready = null; return load(map); },
+    onStart: begin,
     onClosed: (why, note) => {
-      if (why === 'back') toRoom(); else { toMenu(); ui.lobby({ error: note }); }
+      if (why === 'back') { backstage(); lobby.refresh(); } else { backstage(); guardOff(); ui.lobby({ error: note }); }
     },
   });
+  const enter = async (job) => {
+    audio.unlock();
+    try { await job(); if (lobby.active) guardOn(); } catch (err) {
+      if (err.code === 'cancelled') return;
+      if (!err.code) console.error(err);
+      ui.lobby({ error: err.message });
+    }
+  };
 
   let lastSolo = null;
   bus.on('ui:play', (c) => { audio.unlock(); lastSolo = c; startSolo(c); });
-  bus.on('ui:host', async (c) => {
-    audio.unlock();
-    try { await lobby.host(c || {}); } catch (err) { ui.lobby({ error: err.message }); }
-  });
-  bus.on('ui:join', async (c) => {
-    audio.unlock();
-    try { await lobby.join(c.code); } catch (err) { ui.lobby({ error: err.message }); }
-  });
+  bus.on('ui:host', (c) => enter(() => lobby.host(c || {})));
+  bus.on('ui:join', (c) => enter(() => lobby.join(c && c.code)));
   bus.on('ui:config', (c) => lobby.setCfg(c));
   bus.on('ui:ready', (on) => lobby.setReady(on));
+  bus.on('ui:kick', (id) => lobby.kick(id));
   bus.on('ui:start', (c) => { lobby.setCfg(c); lobby.start(); });
-  bus.on('ui:resume', () => { paused = false; ui.showPause(false); input.enabled = true; input.lock(); });
+  bus.on('ui:resume', () => { if (menu) return; paused = false; ui.showPause(false); input.enabled = true; input.lock(); });
   // From a match: back to the main menu. From the room or a pending connection: only the network closes.
-  bus.on('ui:leave', () => { if (menu) lobby.leave(); else toMenu(); });
-  bus.on('ui:rematch', () => {
-    if (!lobby.active) { if (lastSolo) startSolo(lastSolo); } else if (lobby.isHost()) { net.broadcast({ t: 'back' }); toRoom(); }
-  });
+  bus.on('ui:leave', () => { if (menu) { lobby.leave(); guardOff(); } else toMenu(); });
+  bus.on('ui:rematch', () => { if (!lobby.active) { if (lastSolo) startSolo(lastSolo); } else if (lobby.isHost()) lobby.end(); });
   bus.on('ui:settings', (key) => { renderer.applySettings(settings); audio.setVolume(settings.volume); if (key === 'name') lobby.setMe(); });
   bus.on('ui:loadout', () => { saveSettings(settings); lobby.setMe(); if (game.local) game.local.loadout = { ...settings.loadout }; });
   bus.on('ui:preview', (id) => {
@@ -130,16 +188,17 @@ async function boot() {
 
   input.onLockChange = (locked) => {
     if (locked) { if (paused) { paused = false; ui.showPause(false); } return; }
-    if (menu || busy || !game.running || game.phase === 'matchEnd') return;
-    paused = true; ui.showPause(true);
+    pause();
   };
   addEventListener('resize', () => renderer.resize());
-  addEventListener('beforeunload', (e) => { if (!menu && lobby.active) e.preventDefault(); });
+  addEventListener('beforeunload', (e) => { if (lobby.busy) e.preventDefault(); });
+  // Say goodbye on the way out, so nobody has to wait for a timeout.
+  addEventListener('pagehide', () => { if (lobby.active) lobby.leave(); });
+  addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 
   // ---------------------------------------------------------------- loop
   const fxState = { time: 0, exposure: 1, flash: 0, hurt: 0, dead: 0, suppress: 0, aim: 0, scope: 0, camYawVel: 0, camPitchVel: 0, lens: 0.5, grain: 0.5, indoor: 0 };
   const hud = {};
-  let last = performance.now(), slow = 1, torch = false;
   const spotDir = new THREE.Vector3();
 
   const tick = (now, draw) => {
@@ -147,7 +206,7 @@ async function boot() {
     if (!(dt > 0)) return;
     dt = Math.min(dt, 0.1);
     // Offline a pause really pauses; online the world goes on without you.
-    const halt = paused && net.role === 'off';
+    const halt = paused && !lobby.active;
     const inGame = !menu && game.running;
     if (!halt) {
       if (inGame && game.local) {
@@ -161,6 +220,8 @@ async function boot() {
       audio.update(dt);
       lobby.update(dt);
     }
+    // The browser gives the mouse away only after a click, and a guest may have clicked long ago.
+    if (inGame && !busy && !paused && !input.locked && !document.hidden && game.phase !== 'matchEnd' && (clickT -= dt) <= 0) { clickT = 6; ui.toast('Kliknij w obraz, żeby przejąć mysz.'); }
     if (inGame) {
       const h = game.fillHud(hud);
       if (h) { h.fps = renderer.stats.fps; h.ms = renderer.stats.frameMs; ui.hud(h); }
@@ -178,9 +239,9 @@ async function boot() {
   };
   const frame = (now) => { requestAnimationFrame(frame); tick(now, true); };
 
-  // A hidden tab stops requestAnimationFrame. The host keeps the match alive from a worker clock.
+  // A hidden tab stops requestAnimationFrame. A worker clock keeps the room and the match alive.
   const clock = new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),33)'], { type: 'text/javascript' })));
-  clock.onmessage = () => { if (document.hidden && net.role !== 'off') tick(performance.now(), false); };
+  clock.onmessage = () => { if (document.hidden && lobby.active) tick(performance.now(), false); };
 
   ui.showLoading('Rysuję świat', 0.55);
   await nextFrame();

@@ -36,8 +36,8 @@ const CLASS = {
 
 // Automatic burst lengths [min, max] at close, middle and long range.
 const BURST = {
-  pistol: [5, 9, 3, 5, 2, 3], smg: [7, 14, 4, 7, 2, 4], rifle: [5, 11, 3, 5, 2, 3], shotgun: [2, 4, 1, 2, 1, 1],
-  marksman: [1, 2, 1, 1, 1, 1], sniper: [1, 1, 1, 1, 1, 1], lmg: [12, 28, 8, 14, 4, 8],
+  pistol: [5, 9, 3, 5, 2, 3], smg: [7, 14, 4, 7, 2, 4], rifle: [5, 11, 3, 5, 2, 4], shotgun: [2, 4, 1, 2, 1, 1],
+  marksman: [1, 2, 1, 1, 1, 1], sniper: [1, 1, 1, 1, 1, 1], lmg: [12, 28, 6, 11, 3, 5],
 };
 
 const hit = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thickness: 0 };
@@ -111,12 +111,15 @@ export class BotBrain {
 
   setSkill(skill) {
     const s = (this._skill = clamp01(skill));
-    this.latency = lerp(0.15, 0.06, s);
-    this.errAmp = lerp(2.1, 0.5, s) * DEG;
-    this.aimFreq = lerp(1.7, 3.3, s);
-    this.maxTurn = lerp(7, 12.5, s);
-    this.comp = lerp(0.35, 0.84, s);
-    this.headBias = lerp(0.06, 0.45, s);
+    // Most of the difference between a beginner and an average player is accuracy; between an average and a
+    // very good one it is time.
+    const e = Math.pow(s, 0.8);
+    this.latency = lerp(0.17, 0.06, s);
+    this.errAmp = lerp(3.1, 0.5, e) * DEG;
+    this.aimFreq = lerp(1.35, 3.2, s);
+    this.maxTurn = lerp(6, 12.5, s);
+    this.comp = lerp(0.25, 0.84, s);
+    this.headBias = lerp(0.03, 0.42, s);
   }
 
   get stateName() { return STATE_NAMES[this.state]; }
@@ -130,6 +133,8 @@ export class BotBrain {
   reset() {
     const a = this.actor, b = a.body;
     if (this.env.time !== undefined) this.now = this.env.time;
+    // The clock starts again with every match; a throw from the last one must not hold back this one.
+    if (this.shared.nadeT > this.now) this.shared.nadeT = -1e9;
     this.yaw = a.yaw || 0; this.pitch = a.pitch || 0;
     this.yawS.set(this.yaw); this.pitchS.set(this.pitch);
     this.outYaw = this.yaw; this.outPitch = this.pitch;
@@ -151,7 +156,10 @@ export class BotBrain {
     this.avX = 0; this.avZ = 0; this.avR = 0;
     this.wx = 0; this.wz = 0; this.sprint = false; this.walk = false;
     this.arrived = true; this.pauseT = 0.2 + this.phase * 0.7;
-    this.hunchT = 0; this.nextHunch = rng.range(0.8, 1.3); this.goalPoi = -1; this.searchLeft = 0;
+    this.goT = this.now; this.second = false;
+    this.holdOff = this.env.mode === 'waves' ? rng.range(0, 16) * (1.1 - this.skill) : 0;
+    this.openT = (rng.range(2, 4) + this.aggr * 3) * (this.env.small ? 0.4 : 1); this.creep = false; this.opened = false; this.holdLow = false;
+    this.hunchT = 0; this.nextHunch = this.env.mode === 'waves' ? rng.range(0.5, 5) : rng.range(0.8, 1.3); this.goalPoi = -1; this.searchLeft = 0;
 
     this.strafe = chance(0.5) ? 1 : -1; this.strafeT = 0; this.moveCheckT = 0; this.moveOk = true;
     this.crouchT = 0; this.stand = true;
@@ -167,7 +175,7 @@ export class BotBrain {
     this.adsT = 0; this.laneOk = true; this.reloadAsk = 0; this.slotAsk = 0; this.slotT = 0; this.switchT = 0; this.primaryDry = -1e9; this.meleeT = 0;
     this.shotsAt = 0;
 
-    this.nade = 0; this.nadeTime = 0; this.nadeYaw = 0; this.nadePitch = 0; this.nadeT = this.now + rng.range(3, 8);
+    this.nade = 0; this.nadeTime = 0; this.nadeYaw = 0; this.nadePitch = 0; this.nadeT = this.now + rng.range(1.5, 5);
     this.nadeCount = 0; this.nadeType = '';
 
     this.stT = 0; this.stX = b.x; this.stZ = b.z; this.stuck = 0; this.unstickT = 0; this.unstickSide = 1; this.jumpT = 0;
@@ -186,7 +194,7 @@ export class BotBrain {
     return m;
   }
 
-  _reaction() { return clamp(lerp(0.41, 0.21, this.skill) * rng.range(0.88, 1.14), 0.19, 0.45); }
+  _reaction() { return clamp(lerp(0.58, 0.2, this.skill) * rng.range(0.85, 1.25), 0.18, 0.75); }
 
   /**
    * Something made a sound. loudness = the distance in metres at which it can just be heard in the open
@@ -248,8 +256,16 @@ export class BotBrain {
     if (intensity > 0.45) { this.flinch = 1; this.wantCover = true; }
   }
 
-  /** Optional: a bullet passed close by. */
-  suppressed(amount = 0.3) { this.stress = Math.min(1, this.stress + amount * lerp(1, 0.6, this.skill)); this.alertT = this.now; }
+  /** A bullet passed close by. */
+  suppressed(amount = 0.3, from = null) {
+    this.stress = Math.min(1, this.stress + amount * lerp(1.3, 0.6, this.skill));
+    this.alertT = this.now;
+    if (this.target || this.stress < 0.25) return;
+    // Under fire from somebody unseen: get small, and behind something if this goes on.
+    if (this.crouchT <= 0 && chance(this.crouchy * 0.35)) this.crouchT = rng.range(0.5, 1.2);
+    if (this.stress > 0.5 && this.contact && chance(0.3 * (1 - this.aggr) + 0.05)) this.wantCover = true;
+    if (from && !this._mem(from).aware) this.contactT = this.now;
+  }
 
   // ------------------------------------------------------------------------------------------- think
 
@@ -377,7 +393,7 @@ export class BotBrain {
 
   /** The first look at a new target always lands beside it. */
   _acquire(m) {
-    const k = lerp(4.6, 1.7, this.skill) * DEG * (0.6 + 0.4 * clamp01(m.dist / 10));
+    const k = lerp(8, 1.7, Math.sqrt(this.skill)) * DEG * (0.6 + 0.4 * clamp01(m.dist / 10));
     this.acqY = rng.sign() * rng.range(0.45, 1) * k;
     this.acqP = rng.gauss() * 0.45 * k;
     this.aimHead = chance(this.headBias * (m.dist < 16 ? 1 : 0.5));
@@ -452,6 +468,7 @@ export class BotBrain {
 
     this._weaponCare(t, age);
     if (this.nade > 0) return;
+    if (this.env.mode === 'waves') this._rank(t);
 
     if (t) {
       const empty = w.ammo <= 0 || w.state === 'reload';
@@ -517,7 +534,7 @@ export class BotBrain {
       }
       default: {
         // PATROL: something was heard, seen by a friend or felt.
-        if (!c || age > FORGET) return;
+        if (!c || age > FORGET || this._waiting()) return;
         if (this.wantCover && this._seekCover(c)) return;
         if (this._considerThrow(c, age)) return;
         const d = Math.hypot(c.x - this.ex, c.z - this.ez);
@@ -526,6 +543,19 @@ export class BotBrain {
         else if (chance(this.cunning * 0.35)) this._flank(c); else this._search(c);
       }
     }
+  }
+
+  /** A crowd does not fire as one: only the closest few press the same person, the rest shoot less and worse. */
+  _rank(t) {
+    this.second = false;
+    if (!t) return;
+    const list = this.shared.brains, room = 1 + Math.floor(this.skill * 4);
+    let before = 0;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (b !== this && b.actor.alive && b.target && b.target.actor === t.actor && b.target.dist < t.dist) before++;
+    }
+    this.second = before >= room;
   }
 
   _reactToLoss(c, cls) {
@@ -680,7 +710,8 @@ export class BotBrain {
       if (this.burst <= 0) {
         this.burst = 0;
         const d = this.target ? this.target.dist : 12;
-        this.gapT = (d < 8 ? rng.range(0.08, 0.22) : d < 20 ? rng.range(0.18, 0.42) : rng.range(0.32, 0.7)) * lerp(1.25, 0.9, this.skill);
+        this.gapT = (d < 8 ? rng.range(0.08, 0.22) : d < 20 ? rng.range(0.18, 0.42) : rng.range(0.32, 0.7)) * lerp(3.2, 0.8, Math.sqrt(this.skill));
+        if (this.second) this.gapT += rng.range(0.5, 1.4);
       }
     }
   }
@@ -695,9 +726,9 @@ export class BotBrain {
     if (!info) return false;
     let tx = c.x + c.vx * 0.5, ty = c.y, tz = c.z + c.vz * 0.5;
     const d = Math.hypot(tx - this.ex, tz - this.ez);
-    let p = 0.1 + this.skill * 0.22 + this.cunning * 0.12;
+    let p = 0.18 + this.skill * 0.35 + this.cunning * 0.2;
     if (th.type === 'frag') {
-      if (d < info.radius + 1 || d > 24 || c.conf < 0.45) return false;
+      if (d < 6.5 || d > 24 || c.conf < 0.4) return false;
     } else if (th.type === 'flash') {
       if (d < 4 || d > 18) return false;
     } else {
@@ -871,7 +902,7 @@ export class BotBrain {
 
     if (a.frozen) {
       // Waiting for the round to start: look around, plan nothing, count nothing as being stuck.
-      this.wx = this.wz = 0; this.stT = 0; this.wpT = 0; this.contactT = this.hunchT = now;
+      this.wx = this.wz = 0; this.stT = 0; this.wpT = 0; this.contactT = this.hunchT = this.goT = now;
       return;
     }
     if (this.nade > 0) { this.wx = this.wz = 0; this._throwStep(dt); this.stT = 0; return; }
@@ -905,13 +936,41 @@ export class BotBrain {
     this._unstick(dt);
   }
 
+  /** One life per round: people move as if every corner could be the last one. */
+  _tense() { return this.env.mode === 'duel' || this.env.mode === 'teams'; }
+
+  /** Waves come in one after another: a bot that has not been touched yet stays put until its turn. */
+  _waiting() { return this.holdOff > 0 && this.now - this.goT < this.holdOff && this.hurtT < this.goT; }
+
+  /** Metres to the next real turn of the route, up to `max`. */
+  _cornerAhead(max) {
+    const p = this.path, b = this.actor.body;
+    let x = b.x, z = b.z, s = 0, ux = 0, uz = 0;
+    for (let i = this.pi; i < p.length; i++) {
+      const dx = p[i].x - x, dz = p[i].z - z, d = Math.hypot(dx, dz);
+      if (d < 0.05) continue;
+      if (i > this.pi && s > 0 && (dx * ux + dz * uz) / d < 0.75) return s;
+      ux = dx / d; uz = dz / d; s += d; x = p[i].x; z = p[i].z;
+      if (s > max) break;
+    }
+    return max;
+  }
+
   _movePatrol(dt) {
+    if (this._waiting()) { this.wx = this.wz = 0; return; }
+    const tense = this._tense(), t = this.now - this.goT, late = t > 50;
     if (this.arrived) {
       this.wx = this.wz = 0;
       this.pauseT -= dt;
-      if (this.pauseT > 0) return;
+      if (this.pauseT > 0) { if (this.holdLow) this.stand = false; return; }
       this._pickPatrol();
-      this.pauseT = chance(0.45) ? rng.range(0.15, 0.5) : rng.range(0.6, 2.2) * (0.5 + this.patience);
+      const first = !this.opened;
+      this.opened = true;
+      if (tense && !late && chance((first ? 0.55 : 0.3) + this.patience * 0.55)) {
+        // Hold the angle for a while: watch, listen, often from a crouch.
+        this.pauseT = rng.range(1.4, first ? 7 : 5) * (0.55 + this.patience) * (this.env.small ? 1.5 : 1);
+        this.holdLow = chance(this.crouchy * 0.6);
+      } else { this.pauseT = chance(0.45) ? rng.range(0.15, 0.5) : rng.range(0.6, 2.2) * (0.5 + this.patience); this.holdLow = false; }
     }
     this._follow(dt);
     this._sidestep(dt);
@@ -920,15 +979,23 @@ export class BotBrain {
     if (this.pi < p.length) left = Math.hypot(p[this.pi].x - this.ex, p[this.pi].z - this.ez);
     const quiet = this.now - this.alertT > 5;
     const more = p.length - this.pi > 1;
-    this.sprint = quiet && (left > 4.5 || (more && left > 2.4)) && noise1(this.now * 0.21 + this.seed, 2) < 0.1 + this.aggr * 0.5;
+    const keen = noise1(this.now * 0.21 + this.seed, 2);
+    this.sprint = quiet && (left > 4.5 || (more && left > 2.4)) && keen < 0.1 + this.aggr * 0.5;
     this.walk = !quiet && this.aggr < 0.6;
+    if (tense && t > this.openT) {
+      // After the opening rush to a first position nobody runs into the unknown any more.
+      if (keen > this.aggr - 0.75 || !late) this.sprint = this.sprint && keen < this.aggr - 0.75;
+      const c = this._cornerAhead(3);
+      this.creep = this.creep ? c < 2.8 : c < 2 + this.patience * 0.6;
+      this.walk = !this.sprint && !late && (this.creep ? this.aggr < 0.85 : noise1(this.now * 0.13 + this.seed, 7) < (this.env.small ? 0.8 : 0.45) - this.aggr);
+    }
   }
 
   _pickPatrol() {
     const env = this.env, nav = env.nav, acts = env.actors, a = this.actor, now = this.now;
     this._set(PATROL);
     // Nobody around for a while: follow a hunch. It points at the area of an opponent, never at the opponent.
-    const wait = (env.mode === 'waves' ? 2 : env.mode === 'duel' ? 6 : 11) * this.nextHunch;
+    const wait = (env.mode === 'waves' ? 2 : now - this.goT > 50 ? 5 : 12) * this.nextHunch;
     if (now - Math.max(this.contactT, this.hunchT) > wait) {
       let n = 0, pick = null;
       for (let i = 0; i < acts.length; i++) {
@@ -936,8 +1003,8 @@ export class BotBrain {
         if (o !== a && o.alive && env.isEnemy(a, o) && chance(1 / ++n)) pick = o;
       }
       if (pick) {
-        this.hunchT = now; this.nextHunch = rng.range(0.7, 1.3);
-        const off = lerp(6, 3.5, this.skill), b = pick.body;
+        this.hunchT = now; this.nextHunch = env.mode === 'waves' ? rng.range(1, 4.5) : rng.range(0.7, 1.3);
+        const off = (now - this.goT > 65 ? 0.6 : 1) * lerp(8, 4.5, this.skill), b = pick.body;
         if (nav.randomNear(b.x + rng.gauss() * off * 0.5, b.y, b.z + rng.gauss() * off * 0.5, off, rng, spot)) { this._goTo(spot.x, spot.y, spot.z); return; }
       }
     }
@@ -950,7 +1017,8 @@ export class BotBrain {
         if (i === this.goalPoi) continue;
         const p = pois[i];
         const d = Math.hypot(p.x - this.ex, p.z - this.ez) + Math.abs(p.y - a.body.y) * 1.5;
-        let s = Math.abs(d - 12) * 0.35 - Math.min(60, now - this.poiSeen[i]) * 0.3 + rng.range(0, 9);
+        // The first move of a round is to a good spot close by, not across the whole map.
+        let s = Math.abs(d - (this.opened || !this._tense() ? 12 : this.env.small ? 5 : 8)) * (this.opened ? 0.35 : 1) - Math.min(60, now - this.poiSeen[i]) * 0.3 + rng.range(0, 9);
         for (let k = 0; k < list.length; k++) {
           const o = list[k];
           if (o === this || !o.actor.alive || env.isEnemy(a, o.actor)) continue;
@@ -1148,7 +1216,7 @@ export class BotBrain {
       // Tracking error: grows with how fast the target crosses, with own movement, pain and stress.
       const cross = Math.abs((tb.vx - a.body.vx) * dz - (tb.vz - a.body.vz) * dx) / (flat * flat);
       const own = Math.hypot(a.body.vx, a.body.vz);
-      const amp = this.errAmp * (0.55 + 0.55 * Math.min(2, cross) + 0.09 * own + this.flinch * 1.2 + this.stress * 0.9) * (a.cmd.ads ? 0.85 : 1.2);
+      const amp = this.errAmp * (0.55 + 0.55 * Math.min(2, cross) + 0.09 * own + this.flinch * 1.2 + this.stress * 0.9) * (a.cmd.ads ? 0.85 : 1.2) * (this.second ? 1.6 : 1);
       yaw = bearingTo(dx, dz) + this.acqY + fbm1(now * 1.15 + this.seed, this.lane) * amp * 1.5;
       pitch = Math.atan2(dy, flat) + this.acqP + fbm1(now * 1.05 + this.seed + 40, this.lane + 1) * amp * 1.1;
       freq = this.aimFreq; zeta = lerp(0.72, 0.86, s);
@@ -1315,7 +1383,8 @@ export class BotBrain {
       if (this.burst <= 0) {
         if (this.gapT > 0 || err > tol || !clear || !settled) return;
         const tab = BURST[def.cls] || BURST.rifle, i = t.dist < 8 ? 0 : t.dist < 20 ? 2 : 4;
-        this.burst = rng.int(tab[i], tab[i + 1]);
+        // Beginners let go of the trigger early and need a while to find the target again.
+        this.burst = Math.max(tab[i] > 1 ? 2 : 1, Math.round(rng.range(tab[i], tab[i + 1]) * lerp(0.4, 1.1, this.skill)));
       }
       if (err > tol * 2.4 || !clear) { this.burst = 0; this.gapT = 0.1; return; }
       cmd.fire = true;
@@ -1325,7 +1394,7 @@ export class BotBrain {
     if (now < this.nextPress || err > tol || !clear || !settled) return;
     this.pressT = 0.05;
     cmd.fire = true;
-    const human = lerp(0.27, 0.13, this.skill) * (1 + clamp01((t.dist - 6) / 26) * 1.3) * (w.mode === 'burst' ? 1.7 : 1);
+    const human = lerp(0.52, 0.13, Math.sqrt(this.skill)) * (1 + clamp01((t.dist - 6) / 26) * 1.3) * (w.mode === 'burst' ? 1.7 : 1);
     this.nextPress = now + Math.max(60 / def.rpm, human) * rng.range(0.9, 1.35) + 0.05;
   }
 
@@ -1386,7 +1455,7 @@ export class BotBrain {
         if (right !== left) want = right ? 1 : -1;
       }
     }
-    if (want === 0 && !this.arrived && this.pi < this.path.length - 1 && now - this.alertT < 9 && !this.target && !this.sprint) {
+    if (want === 0 && !this.arrived && this.pi < this.path.length - 1 && (now - this.alertT < 9 || (this.walk && this._tense())) && !this.target && !this.sprint) {
       // Slicing a corner on the route: tip the head into the turn just before it.
       const p = this.path[this.pi], n = this.path[this.pi + 1];
       const ax = p.x - b.x, az = p.z - b.z, d = Math.hypot(ax, az);

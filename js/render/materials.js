@@ -480,12 +480,15 @@ void main() {
   float cover = clamp((0.34 + 0.62 * h.a) * (1.06 - 0.34 * t), 0.0, 1.0);
   vec3 pig = mix(vec3(1.0), vC, cover);
   // Graphite: more layers of crossing strokes the darker it gets, over a faint smudge.
-  float g1 = h.r * (1.0 - smoothstep(0.50, 0.80, t));
-  float g2 = h.g * (1.0 - smoothstep(0.30, 0.56, t));
+  float g1 = h.r * (1.0 - smoothstep(0.54, 0.86, t));
+  float g2 = h.g * (1.0 - smoothstep(0.34, 0.64, t));
   float g3 = h.b * (1.0 - smoothstep(0.10, 0.34, t));
-  float g = 1.0 - (1.0 - 0.56 * g1) * (1.0 - 0.54 * g2) * (1.0 - 0.66 * g3);
+  float g = 1.0 - (1.0 - 0.56 * g1) * (1.0 - 0.47 * g2) * (1.0 - 0.66 * g3);
   g = 1.0 - (1.0 - g) * (1.0 - 0.34 * (1.0 - t) * (1.0 - t));
   vec3 lead = mix(vec3(1.0), vec3(0.20, 0.20, 0.235), g);
+  // A blue pencil laid over the shadows, so sunlit paper looks warm next to them. Strong colours keep their hue.
+  float grey = 1.0 - min(1.0, 1.6 * (max(vC.r, max(vC.g, vC.b)) - min(vC.r, min(vC.g, vC.b))));
+  lead *= mix(vec3(1.0), vec3(0.885, 0.915, 0.975), (1.0 - smoothstep(0.38, 0.90, t)) * grey);
   oColor = vec4(pig * lead * mix(vec3(1.0), warm, 0.5 * t), 1.0);
   #ifdef K_VIEW
   oNormal = vec4(n * 0.375 + 0.5, vI.x);

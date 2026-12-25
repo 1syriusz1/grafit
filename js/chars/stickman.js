@@ -7,7 +7,7 @@
 // Foot space: u forward, w up, origin = point on the floor under the ankle of a flat foot.
 
 import * as THREE from 'three';
-import { clamp, clamp01, lerp, damp, dampAngle, wrapAngle, smooth01, smoothstep, minJerk, noise1, solveTwoBone, rayCapsule, PI, TAU, DEG } from '../core/math.js';
+import { clamp, clamp01, lerp, damp, dampAngle, wrapAngle, smooth01, smoothstep, minJerk, noise1, solveTwoBone, rayCapsule, rng, PI, TAU, DEG } from '../core/math.js';
 import { WEAPONS } from '../weapons/defs.js';
 import { getWeaponModel, thirdPersonGeometry } from '../weapons/models.js';
 import * as MATERIALS from '../render/materials.js';
@@ -26,7 +26,7 @@ const ANK_H = 0.078, SOLE = 0.03, HEEL_U = -0.05, TOE_U = 0.15;
 const ANK_W = ANK_H - SOLE;                                   // ankle above the centre line of the foot
 const TOE_R = Math.hypot(TOE_U, ANK_W), TOE_A = Math.atan2(ANK_W, -TOE_U);
 const HEEL_R = Math.hypot(HEEL_U, ANK_W), HEEL_A = Math.atan2(ANK_W, -HEEL_U);
-const PELVIS_STAND = 0.925, PELVIS_CROUCH = 0.44;
+const PELVIS_STAND = 0.914, PELVIS_CROUCH = 0.44;
 const HEAD_R = 0.13;
 const FAR = 35;                                               // metres; beyond it figures update at half rate
 
@@ -208,7 +208,7 @@ function weaponData(id) {
 
 // Right hand with the pencil and with a grenade, chest frame.
 const GRIP0 = [0, 0, 0];
-const STAB = track([0, WPN, GRIP0], [0.16, CHE, [0.17, -0.36, -0.03]], [0.36, CHE, [0.27, -0.05, 0.1]], [0.58, CHE, [0.03, 0.0, -0.57]], [0.66, CHE, [-0.02, -0.02, -0.55]], [0.82, CHE, [0.12, -0.28, -0.22]], [1, WPN, GRIP0]);
+const STAB = track([0, WPN, GRIP0], [0.16, CHE, [0.17, -0.36, -0.03]], [0.36, CHE, [0.35, -0.24, 0.04]], [0.58, CHE, [0.03, 0.0, -0.57]], [0.66, CHE, [-0.02, -0.02, -0.55]], [0.82, CHE, [0.12, -0.28, -0.22]], [1, WPN, GRIP0]);
 const HURL = track([0, WPN, GRIP0], [0.1, CHE, [0.15, -0.36, -0.06]], [0.22, CHE, [0.05, -0.14, -0.27]], [0.31, CHE, [0.06, -0.13, -0.27]], [0.47, CHE, [0.33, 0.12, 0.19]], [0.55, CHE, [0.24, 0.34, -0.05]], [0.62, CHE, [0.09, 0.27, -0.42]], [0.74, CHE, [-0.08, -0.16, -0.4]], [0.84, CHE, [0.04, -0.3, -0.26]], [1, WPN, GRIP0]);
 const PULL = track([0, WPN, GRIP0], [0.08, WPN, GRIP0], [0.21, CHE, [0.0, -0.12, -0.3]], [0.25, CHE, [0.0, -0.12, -0.3]], [0.31, CHE, [-0.11, -0.1, -0.28]], [0.45, CHE, [-0.17, 0.02, -0.46]], [0.6, CHE, [-0.24, -0.2, -0.2]], [0.8, CHE, [-0.18, -0.3, -0.24]], [1, WPN, GRIP0]);
 
@@ -296,12 +296,13 @@ const PLANTED = 0, SWING = 1, AIR = 2;
 class Foot {
   constructor(side) {
     this.i = side; this.side = side ? 1 : -1;
-    this.mode = PLANTED; this.s = 0; this.quick = 0; this.frozen = false;
+    this.mode = PLANTED; this.s = 0; this.quick = 0;
     this.bx = this.by = this.bz = 0; this.yaw = 0; this.pitch = 0;           // planted contact
     this.ax = this.ay = this.az = 0;                                         // ankle
     this.fx = this.fy = this.fz = 0; this.fyaw = 0; this.fpitch = 0; this.floor = 0;   // where the swing began
     this.tx = this.ty = this.tz = 0; this.tyaw = 0; this.tpitch = 0;         // where it goes
-    this.bulge = 0; this.lead = false; this.shift = 0; this.want = 0; this.th = 0;
+    this.track = false; this.rx = this.ry = this.rz = this.ux = this.uy = this.uz = this.ox = this.oy = this.oz = 0;     // see the end of _swing
+    this.from = 0; this.stand = 1; this.bulge = 0; this.lead = false; this.shift = 0; this.want = 0; this.th = 0;
   }
 }
 
@@ -321,11 +322,12 @@ export class Stickman {
     this.HR = new Float64Array(9);                                           // head orientation relative to the body when dead
     this.wp = new Float64Array(6); this.wo = new Float64Array(6); this.wl = new Float64Array(6);      // weapon pose, settling offset, last pose
     this.hl = new Float64Array(3); this.hr = new Float64Array(3);            // settling offsets of the hands, chest frame
+    this.joint = new Float64Array(36);                                       // knees and elbows, see _calm
     this.scarf = new Float64Array(12); this.scarfV = new Float64Array(12);
     this.ragdoll = new Ragdoll(); this.drop = new DropBody();
     this.wd = null; this.geo = null; this.geoKey = ''; this.lastAct = 'none'; this.lastActT = 0; this.actRate = 0;
     this.side = 1; this.lastHit = -1; this.lastHitT = 0; this.seed = slot * 7.31 + 1.7;
-    this.fresh = true; this.stale = true; this.drawn = false; this.skip = 0; this.pend = 0; this.steps = 0; this.handErrL = 0; this.handErrR = 0;
+    this.ink = 1; this.near = false; this.settled = false; this.fresh = true; this.stale = true; this.drawn = false; this.skip = 0; this.pend = 0; this.steps = 0; this.handErrL = 0; this.handErrR = 0;
     const g = opts.group, mat = sys.weaponMaterial;
     this.mesh = new THREE.Mesh(undefined, mat); this.meshA = new THREE.Mesh(undefined, mat); this.meshB = new THREE.Mesh(undefined, mat); this.prop = new THREE.Mesh(undefined, mat);
     for (const m of [this.mesh, this.meshA, this.meshB, this.prop]) { m.matrixAutoUpdate = false; m.visible = false; m.frustumCulled = false; m.layers.enable(2); g.add(m); }
@@ -381,7 +383,12 @@ export class Stickman {
     if (this.time - this.lastHitT < 0.35 && this.lastHit >= 0) at = this.lastHit;
     if (part === 'head') at = HED; else if (part === 'torso') { if (at !== PEL && at !== NEK && at !== SP1) at = SP2; }
     else if (part === 'arm') { if (at < SHL || at > HAR) at = this.side > 0 ? ELR : ELL; } else if (part === 'leg' && (at < HIL || at > TOR)) at = this.side > 0 ? KNR : KNL;
-    this.ragdoll.start(P, VEL, dx, dy + 0.08, dz, clamp(1.3 + 0.75 * force, 1.5, 5.2), at);
+    // How the body gives up: the legs go first, the trunk goes first, or it topples stiffly; a head shot lets go at once.
+    const r = this.ragdoll, u = rng.next(), blast = force > 4.4 ? 1 : 0;
+    if (part === 'head') { r.legs = 0.05 + 0.3 * u * u; r.trunk = 0.06; } else if (part === 'leg') { r.legs = 0.05; r.trunk = 0.5; } else if (u < 0.45) { r.legs = 0.08; r.trunk = 0.45; } else if (u < 0.75) { r.legs = 0.5; r.trunk = 0.3; } else { r.legs = 0.3; r.trunk = 0.15; }
+    r.posture(roll);
+    const twist = part === 'head' ? 1 : at === SP2 || at === PEL || at === SP1 ? 2.2 : 3.6, side = at === SHL || at === ELL || at === HAL ? -1 : at === SHR || at === ELR || at === HAR ? 1 : rng.sign();
+    r.start(P, VEL, dx, dy + 0.08 + 0.25 * blast, dz, clamp(1.3 + 0.75 * force, 1.5, 5.2), at, side * twist * (0.3 + 0.7 * rng.next()));
     // Orientation of the head relative to a frame that the particles can rebuild.
     this._headBase(F1);
     const A = F1, B = this.H, R = this.HR;
@@ -449,13 +456,13 @@ export class Stickman {
     this.sx.fill(0); this.sv.fill(0); this.wo.fill(0); this.hl.fill(0); this.hr.fill(0);
     this.sx[CRO] = s.crouch; this.sx[PEEK] = s.lean;
     this.time = this.seed; this.lx = s.x; this.ly = s.y; this.lz = s.z; this.lyaw = s.yaw; this.lpitch = s.pitch; this.yawRate = 0;
-    this.vx = s.vx; this.vz = s.vz; this.ax = this.az = 0; this.yOff = 0;
+    this.vx = s.vx; this.vz = s.vz; this.ax = this.az = 0; this.yOff = 0; this.slope = 0; this.climb = 0; this.edge = false; this.ex = this.ey = this.ez = 0; this.es = 0; this.ec = 1;
     this.pYaw = s.yaw; this.restYaw = s.yaw; this.turnT = 0; this.idleT = 1; this.back = false; this.running = false; this.runW = 0; this.moveW = 0; this.boost = 0;
-    this.moving = false; this.phase = 0; this.air = false; this.airT = 0; this.drop0 = 0; this.alert = 0; this.shotT = 9;
+    this.moving = false; this.phase = 0; this.air = false; this.airT = 0; this.drop0 = 0; this.dropV = 0; this.calmed = false; this.alert = 0; this.hotW = 0; this.shotT = 9;
     this.adsW = s.ads; this.lowW = 0; this.carryW = s.sprint; this.wall = 0; this.wallT = 0; this.wallProbe = this.slot; this.tubeDur = 0; this.bal = 0;
     const cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
     for (let i = 0; i < 2; i++) {
-      const f = this.feet[i], u = i ? -0.13 : 0.11, r = i ? 0.125 : -0.115;
+      const f = this.feet[i], u = i ? -0.15 : 0.14, r = i ? 0.135 : -0.125;
       f.mode = PLANTED; f.quick = 0; f.pitch = 0; f.yaw = s.yaw + (i ? -0.5 : 0.1);
       f.bx = s.x + cy * r - sy * u; f.bz = s.z - sy * r - cy * u; f.by = this._floor(f.bx, f.bz, s.y);
       this._ankle(f, f.pitch);
@@ -468,6 +475,33 @@ export class Stickman {
     const h = w.floorBelow(x, y + 0.3, z, 0.95);
     return h > y - 0.62 && h < y + 0.4 ? h : y;
   }
+
+  /**
+   * Height of the ground as the hips feel it: the floor averaged over two stair treads along the way of travel, so
+   * a flight of stairs is a ramp and not a row of jolts. Writes T[0] height, T[1] slope along (ux, uz).
+   */
+  _ramp(ux, uz) {
+    const s = this.state, m = this._floor(s.x, s.z, s.y);
+    if (this.far || !this.sys.world) { T[0] = m; T[1] = 0; return; }
+    const a1 = this._next(s.x + ux * 0.145, s.z + uz * 0.145, m), a2 = this._next(s.x + ux * 0.29, s.z + uz * 0.29, a1);
+    const b1 = this._next(s.x - ux * 0.145, s.z - uz * 0.145, m), b2 = this._next(s.x - ux * 0.29, s.z - uz * 0.29, b1);
+    T[0] = (m + a1 + b1 + (a2 + b2) * 0.5) * 0.25; T[1] = (a1 + a2 - b1 - b2) / 0.87;
+  }
+  /** The ledge in front of a climbing body: where the left hand rests and where the foot goes. */
+  _findEdge(sa, ca) {
+    const s = this.state, w = this.sys.world;
+    this.edge = false;
+    if (this.far || !w) return;
+    for (let d = 0.28; d < 1.0; d += 0.06) {
+      const h = w.floorBelow(s.x - sa * d, s.y + 1.45, s.z - ca * d, 1.2);
+      if (h < s.y + 0.35) continue;
+      this.edge = true; this.ex = s.x - sa * (d + 0.03); this.ey = h; this.ez = s.z - ca * (d + 0.03); this.es = sa; this.ec = ca;
+      return;
+    }
+  }
+
+  /** Floor one sample further on; ledges and crates do not count as stairs. */
+  _next(x, z, h) { const n = this._floor(x, z, h); return Math.abs(n - h) < 0.26 ? n : h; }
 
   /** Ankle of a foot standing on its contact with a given pitch (heel up positive, about the ball; toe up about the heel). */
   _ankle(f, th) {
@@ -483,19 +517,19 @@ export class Stickman {
     this._ankle(f, th);
     const ex = hx - f.ax, ey = hy - f.ay, ez = hz - f.az;
     if (ex * ex + ey * ey + ez * ez <= LMAX * LMAX || L2 <= 0) return th;
-    if (u > 0.04) {
+    if (u > 0) {
       // The body has moved on: the leg peels the heel off the floor, about the ball of the foot.
       const pu = u - TOE_U, D2 = pu * pu + dy * dy, D = Math.sqrt(D2), cb = (TOE_R * TOE_R + D2 - L2) / (2 * TOE_R * D);
       const beta = cb >= 1 ? 0 : cb <= -1 ? PI : Math.acos(cb);
-      return clamp(TOE_A - (Math.atan2(dy, pu) + beta), Math.max(th, 0), 1.12);
+      return Math.max(Math.max(th, 0), Math.min(TOE_A - (Math.atan2(dy, pu) + beta), 1.12 * clamp01(u / 0.06)));
     }
     const pu = u - HEEL_U, D2 = pu * pu + dy * dy, D = Math.sqrt(D2), cb = (HEEL_R * HEEL_R + D2 - L2) / (2 * HEEL_R * D);
     const beta = cb >= 1 ? 0 : cb <= -1 ? PI : Math.acos(cb);
-    return clamp(-(Math.atan2(dy, pu) - beta - HEEL_A), -0.6, Math.min(th, 0));
+    return Math.min(Math.min(th, 0), Math.max(-(Math.atan2(dy, pu) - beta - HEEL_A), -0.6 * clamp01(-u / 0.16)));
   }
 
   _lift(f, quick) {
-    f.mode = SWING; f.s = 0; f.quick = quick; f.frozen = false;
+    f.mode = SWING; f.s = 0; f.quick = quick; f.track = false;
     f.fx = f.ax; f.fy = f.ay; f.fz = f.az; f.fyaw = f.yaw; f.fpitch = f.pitch; f.floor = f.by;
     f.tx = f.bx; f.ty = f.by; f.tz = f.bz; f.tyaw = f.yaw; f.bulge = 0; f.shift = 0; f.want = 0; f.th = f.by;
   }
@@ -505,18 +539,21 @@ export class Stickman {
 
   /** Sets the landing place of a swinging foot, on whatever floor is there. */
   _aimFoot(f, x, z, yaw, pitch, dt) {
-    const y = this.state.y, sx = -Math.sin(yaw), sz = -Math.cos(yaw);
+    const s = this.state, y = s.y, sx = -Math.sin(yaw), sz = -Math.cos(yaw);
     // Which step to use is decided in the first half of the swing and then kept.
     let h = f.th, shift = f.want;
     if (f.s < 0.5 && (this.far || !this.sys.world)) { h = y; shift = 0; } else if (f.s < 0.5) {
-      h = this._floor(x, z, y); shift = 0;
-      const toe = this._floor(x + sx * 0.14, z + sz * 0.14, y);
+      // On a flight of stairs the landing place is a good deal higher or lower than the body is now: feel the way there.
+      const wx = x - s.x, wz = z - s.z, n = Math.min(8, Math.ceil(Math.sqrt(wx * wx + wz * wz) / 0.2));
+      h = y; shift = 0;
+      for (let i = 1; i <= n; i++) h = this._floor(s.x + (wx * i) / n, s.z + (wz * i) / n, h);
+      const toe = this._floor(x + sx * 0.14, z + sz * 0.14, h);
       if (toe > h + 0.045) {
         // A riser in front of the toes: put the whole foot on the step, or stop short of it.
-        const up = this._floor(x + sx * 0.1, z + sz * 0.1, y);
-        if (up > h + 0.045 && toe - y < 0.34) { shift = 0.13; h = toe; } else shift = -0.09;
+        const up = this._floor(x + sx * 0.1, z + sz * 0.1, h);
+        if (up > h + 0.045) { shift = 0.13; h = toe; } else shift = -0.09;
       } else {
-        const heel = this._floor(x - sx * 0.05, z - sz * 0.05, y);
+        const heel = this._floor(x - sx * 0.05, z - sz * 0.05, h);
         if (heel > h + 0.045) shift = 0.07;                              // going down: clear the edge with the heel
       }
     }
@@ -567,11 +604,15 @@ export class Stickman {
 
     // ---- floor height: the hips follow the feet, not the collider that already stands on the next step
     if (s.grounded && !this.air) {
-      const a = feet[0], b = feet[1], mid = this._floor(s.x, s.z, s.y);
-      const lo = a.mode === PLANTED && b.mode === PLANTED ? Math.min(a.by, b.by) : a.mode === PLANTED ? a.by : b.mode === PLANTED ? b.by : mid;
-      const want = clamp((mid + clamp(lo, mid - 0.25, mid + 0.25)) * 0.5 - s.y, -0.42, 0.3);
-      if (first) this.yOff = want; else this.yOff = damp(clamp(this.yOff - my, -0.5, 0.5), want, 11, dt);
-    } else this.yOff = damp(this.yOff, 0, 11, dt);
+      const go = v > 0.25;
+      this._ramp(go ? vx / v : -Math.sin(this.pYaw), go ? vz / v : -Math.cos(this.pYaw));
+      const mid = T[0], a = feet[0], b = feet[1];
+      this.slope = damp(this.slope, clamp(T[1], -0.8, 0.8), 10, dt);
+      // Standing on two steps the hips settle toward the lower foot.
+      const lo = a.mode === PLANTED && b.mode === PLANTED ? Math.min(a.by, b.by) : mid;
+      const want = clamp(mid + clamp(lo - mid, -0.25, 0) * 0.6 * (1 - this.moveW) - s.y, -0.42, 0.42);
+      if (first) this.yOff = want; else this.yOff = damp(clamp(this.yOff - my, -0.5, 0.5), want, lerp(11, 20, this.moveW), dt);
+    } else { this.yOff = damp(this.yOff, 0, 11, dt); this.slope = damp(this.slope, 0, 8, dt); }
     const gy = s.y + this.yOff;
     this.lx = s.x; this.ly = s.y; this.lz = s.z; this.lyaw = yaw; this.lpitch = s.pitch;
 
@@ -584,6 +625,12 @@ export class Stickman {
       feet[0].lead = lf >= rf; feet[1].lead = !feet[0].lead;
       for (let i = 0; i < 2; i++) { const f = feet[i]; f.mode = AIR; f.fx = f.ax - s.x; f.fy = f.ay - s.y; f.fz = f.az - s.z; }
     }
+    // Climbing: the body rises although it is not falling or jumping. The free hand goes to the edge.
+    const climbing = !s.grounded && Math.abs(s.vy) < 0.02 && !first && (this.climb > 0.02 ? my >= -1e-4 : my > dt * 0.4);
+    if (climbing && this.climb <= 0.02) this._findEdge(sa, ca);
+    this.climb = damp(this.climb, climbing ? 1 : 0, climbing ? 16 : 9, dt);
+    if (this.climb < 0.01) this.climb = 0;
+    const climb = this.climb;
     if (s.grounded) {
       if (this.air) {
         const impact = this.pend > 0 ? this.pend : clamp(this.airT * 5, 0, 4);
@@ -632,7 +679,9 @@ export class Stickman {
     const duty = dutyOf(v, run, cr);
     let hz = strideHz(v, run, cr) * (cf >= 0 ? 1 + 0.4 * (1 - cf) : 1.28 + 0.12 * (1 + cf));
     this.boost = Math.max(0, this.boost - dt * 3.6);
-    hz = Math.min(hz, 1.72) * (1 + this.boost);
+    // Stairs are taken in short quick steps, two treads at most when walking.
+    const up = Math.max(0, this.slope), down = Math.max(0, -this.slope), stairs = clamp01((up + down) / 0.55) * move;
+    hz = Math.min(hz * (1 + 0.5 * stairs), 1.72 + 0.7 * stairs) * (1 + this.boost);
     if (this.moving && !wasMoving && !this.air) this._startGait(vx, vz, duty);
     if (!this.moving && wasMoving && !this.air) for (let i = 0; i < 2; i++) if (feet[i].mode === SWING) this._rebase(feet[i], 0.19);
     const dph = this.moving && !this.air ? hz * dt : 0;
@@ -651,7 +700,7 @@ export class Stickman {
     const idle = 1 - move, tm = this.time;
     const breath = Math.sin(tm * 1.55) * (0.6 + 0.4 * idle), shift = noise1(tm * 0.31, 11) * idle * (1 - ads * 0.6) * (1 - 0.6 * cr);
 
-    let ph = lerp(PELVIS_STAND, PELVIS_CROUCH, cr) - 0.03 * run - 0.02 * ads * (1 - cr) - 0.02 * move * (1 - run) * (1 - cr) - 0.03 * leanAbs - land - (buckL + buckR) * 0.45 + bob + breath * 0.0018 - Math.abs(shift) * 0.006;
+    let ph = lerp(PELVIS_STAND, PELVIS_CROUCH, cr) - 0.03 * run - 0.02 * ads * (1 - cr) - 0.02 * move * (1 - run) * (1 - cr) - 0.03 * leanAbs - land - (buckL + buckR) * 0.45 + bob + breath * 0.0018 - Math.abs(shift) * 0.006 - (down * 0.15 + up * 0.05) * move * (1 - 0.6 * cr);
     if (this.air) {
       const push = smoothstep(0, 0.05, this.airT) * (1 - smoothstep(0.09, 0.22, this.airT));
       ph += (s.vy > 0.5 || this.airT < 0.12 ? 0.035 * push : 0);
@@ -659,7 +708,7 @@ export class Stickman {
     const sway = lerp(lerp(0.036, 0.02, clamp01((v - 0.7) / 1)), 0.009, run) * (1 + 0.5 * cr) * -Math.cos(TAU * (this.phase - duty * 0.5)) * move * slow;
     const lat = sway + shift * 0.022;
     // Leaning the trunk forward sends the hips back, so the weight stays over the feet.
-    const leanF = lerp(0.12 + 0.05 * ads, 0.56, cr) + (lerp(0.02, lerp(0.09, 0.2, clamp01((v - 3) / 2.6)), run) * Math.max(0, cf) - 0.05 * Math.max(0, -cf)) * move * (1 - cr) + trunkF + land * 0.55;
+    const leanF = lerp(0.12 + 0.05 * ads, 0.56, cr) + (lerp(0.02, lerp(0.09, 0.2, clamp01((v - 3) / 2.6)), run) * Math.max(0, cf) - 0.05 * Math.max(0, -cf)) * move * (1 - cr) + trunkF + land * 0.55 + (up * 0.22 - down * 0.08) * move * (1 - cr) + climb * 0.22;
     this.bal = damp(this.bal, Math.sin(leanF - trunkF) * 0.52 * lerp(0.42, 0.12, run * (1 - cr)), 14, dt);
     const px = s.x + offX + stX + cp * lat + ca * peek * 0.075 + sa * this.bal, pz = s.z + offZ + stZ - sp * lat - sa * peek * 0.075 + ca * this.bal;
 
@@ -675,27 +724,45 @@ export class Stickman {
     const hxl = -HIP_X * VF[0] + HIP_Y * VF[3], hyl = -HIP_X * VF[1] + HIP_Y * VF[4], hzl = -HIP_X * VF[2] + HIP_Y * VF[5];
     const hxr = HIP_X * VF[0] + HIP_Y * VF[3], hyr = HIP_X * VF[1] + HIP_Y * VF[4], hzr = HIP_X * VF[2] + HIP_Y * VF[5];
     if (this.air) this._airFeet(dt, gy, ph, v, vx, vz, sp, cp);
-    else this._feet(dt, dph, hz, duty, v, vx, vz, cf, px, py, pz, cr, peek, stX, stZ, ph - bob - lerp(aw, ar * 0.4, run) * move);
+    else this._feet(dt, dph, hz, duty, v, vx, vz, cf, px, py, pz, cr, peek, stX, stZ, ph - bob - lerp(aw, ar * 0.4, run) * move, down);
     // What the planted legs cannot reach, the pelvis gives.
     let need = 0;
     for (let i = 0; i < 2; i++) {
       const f = feet[i];
-      if (f.mode !== PLANTED) continue;
       const hx = px + (i ? hxr : hxl), hy = py + (i ? hyr : hyl), hz2 = pz + (i ? hzr : hzl);
-      f.pitch = this._pull(f, hx, hy, hz2, f.pitch);
+      if (f.mode === SWING) {
+        // Going down, the hips sink so that the foot in the air can reach the lower step.
+        if (f.s > 0.4 && f.ty < f.floor - 0.06) {
+          const dx = hx - f.tx, dz = hz2 - f.tz, n = (hy - f.ty - ANK_H - 0.03 - Math.sqrt(Math.max(0.3, LMAX * LMAX - dx * dx - dz * dz))) * smoothstep(0.4, 0.95, f.s);
+          if (n > need) need = n;
+        }
+        continue;
+      }
+      if (f.mode !== PLANTED) continue;
+      f.stand += dt;
+      f.pitch = clamp(this._pull(f, hx, hy, hz2, f.pitch), f.pitch - 40 * dt, f.pitch + 40 * dt);
       this._ankle(f, f.pitch);
       const dx = hx - f.ax, dz = hz2 - f.az, flat = dx * dx + dz * dz;
       const top = f.ay + Math.sqrt(Math.max(0, LMAX * LMAX - flat)), o = feet[1 - i];
       // Out of reach while moving: that foot lets go. Standing: the hips come down.
-      if (this.moving && hy - top > 0.012 && (run > 0.3 || o.mode === PLANTED || o.s > 0.45)) { this._lift(f, 0); continue; }
+      if (this.moving && hy - top > 0.012 && f.stand > 0.09 && (run > 0.3 || o.mode === PLANTED || o.s > 0.45)) {
+        const k = 1 - LMAX / Math.sqrt(flat + (hy - f.ay) * (hy - f.ay));
+        f.ax += dx * k; f.ay += (hy - f.ay) * k; f.az += dz * k;
+        this._lift(f, 0); continue;
+      }
       if (hy - top > need) need = hy - top;
     }
-    this.drop0 = Math.max(Math.min(need, 0.2), damp(this.drop0, 0, 11, dt));
+    // Critically damped: quick on the way down, unhurried on the way up, never a jolt.
+    if (first) { this.drop0 = Math.min(need, 0.2); this.dropV = 0; } else {
+      const to = Math.min(need, 0.26), w = to > this.drop0 ? 38 : 15, d = this.drop0 - to, b = this.dropV + w * d, e = Math.exp(-w * dt);
+      this.drop0 = Math.max(0, to + (d + b * dt) * e); this.dropV = (this.dropV - w * b * dt) * e;
+    }
     py -= this.drop0;
     P[0] = px; P[1] = py; P[2] = pz;
     P[HIL * 3] = px + hxl; P[HIL * 3 + 1] = py + hyl; P[HIL * 3 + 2] = pz + hzl;
     P[HIR * 3] = px + hxr; P[HIR * 3 + 1] = py + hyr; P[HIR * 3 + 2] = pz + hzr;
     this._legs(cr, peek, buckL, buckR);
+    this._calm(dt, HIL, KNL, 0); this._calm(dt, HIR, KNR, 1);
 
     // ---- action
     const d = this.wd, act = this._actionState(dt), at = this.lastActT;
@@ -758,13 +825,18 @@ export class Stickman {
     this.boost = 0.75;
   }
 
-  _feet(dt, dph, hz, duty, v, vx, vz, cf, px, py, pz, cr, peek, stX, stZ, ph) {
+  _feet(dt, dph, hz, duty, v, vx, vz, cf, px, py, pz, cr, peek, stX, stZ, ph, down) {
     const s = this.state, feet = this.feet, run = this.runW, sp = Math.sin(this.pYaw), cp = Math.cos(this.pYaw);
     const inv = v > 1e-3 ? 1 / v : 0, ux = vx * inv, uz = vz * inv;
     // Touch down so that the leg works through equal angles in front of and behind the hip.
     const D = v * (duty / hz), room = Math.sqrt(Math.max(0.01, LMAX * LMAX - (ph - 0.02 - ANK_H) * (ph - 0.02 - ANK_H)));
     let lead = lerp((D - 0.13 * Math.max(0, cf)) * 0.5, Math.min(0.31, D * 0.4), run);
     lead = Math.min(Math.max(0, lead), room * 0.93);
+    if (down > 0.05) {
+      // Below the hip there is one more step to reach down to.
+      const h = ph - 0.03 - ANK_H + down * lead;
+      lead = Math.min(lead, Math.sqrt(Math.max(0.0025, LMAX * LMAX - h * h)) * 0.93);
+    }
     const width = lerp(lerp(0.062, 0.03, run), 0.115, cr) + (1 - Math.abs(cf)) * 0.05;
     for (let i = 0; i < 2; i++) {
       const f = feet[i], o = feet[1 - i], side = f.side, phi = frac(this.phase + i * 0.5);
@@ -781,25 +853,25 @@ export class Stickman {
       if (f.mode === SWING) {
         // Progress: by phase while walking, by time for single corrective steps and landings.
         let ds;
+        if (f.s === 0) f.from = phi;
+        // Phase left until touchdown; none once the cycle has gone past it.
+        const left = phi >= f.from && f.from > duty * 0.5 ? 1 - phi : 0;
         if (f.quick > 0) ds = dt / f.quick;
-        else if (this.moving) {
-          const left = phi > duty * 0.75 ? 1 - phi : 0;
-          ds = left > 0 ? ((1 - f.s) * dph) / (left + dph) : dt / 0.16;
-          if (phi < duty * 0.75 && f.s > 0.6) ds = dt / 0.07;
-        } else ds = dt / 0.2;
+        else if (this.moving) ds = left > 0 ? ((1 - f.s) * dph) / (left + dph) : dt / (f.s > 0.6 ? 0.07 : 0.16);
+        else ds = dt / 0.2;
         f.s = Math.min(1, f.s + ds);
         if (f.s < 0.8) {
           if (this.moving) {
-            const tau = Math.min(0.5, (phi > duty * 0.75 ? 1 - phi : 0.1) / hz);
+            const tau = Math.min(0.5, left > 0 ? left / hz : (1 - f.s) * 0.12);
             const x = s.x + vx * tau + ux * lead + cp * side * width + stX, z = s.z + vz * tau + uz * lead - sp * side * width + stZ;
             const land = cf >= 0 ? -lerp(0.3 * clamp01(v / 1.3), lerp(0.1, -0.06, clamp01((v - 3.5) / 2)), run) * cf : 0.24 * -cf;
-            this._aimFoot(f, x, z, this.pYaw - side * lerp(0.12, 0.05, run) - side * 0.16 * cr, land * (1 - 0.7 * cr), dt);
+            this._aimFoot(f, x, z, this.pYaw - side * lerp(0.12, 0.05, run) - side * 0.16 * cr, lerp(land * (1 - 0.7 * cr), cf > 0 ? 0.26 : 0.1, clamp01(down * 2.2)), dt);
           } else {
             this._stance(f, cr, stX, stZ);
             this._aimFoot(f, T[0], T[1], T[2], 0, dt);
           }
         }
-        this._swing(f, v, run, cr, px, py, pz, sp, cp);
+        this._swing(dt, f, v, run, cr, px, py, pz, sp, cp);
         if (f.s >= 1) this._plant(f);
       }
     }
@@ -808,14 +880,15 @@ export class Stickman {
   /** Relaxed fighting stance around the body: writes x, z, yaw into T. */
   _stance(f, cr, stX, stZ) {
     const s = this.state, y = this.restYaw, sy = Math.sin(y), cy = Math.cos(y), long = this.wd ? this.wd.long : true;
-    const r = f.i ? lerp(0.125, 0.15, cr) : -lerp(0.115, 0.14, cr), u = f.i ? -lerp(long ? 0.14 : 0.09, 0.2, cr) : lerp(long ? 0.12 : 0.08, 0.24, cr);
+    const r = f.i ? lerp(0.135, 0.15, cr) : -lerp(0.125, 0.14, cr), u = f.i ? -lerp(long ? 0.16 : 0.1, 0.2, cr) : lerp(long ? 0.14 : 0.09, 0.24, cr);
     T[0] = s.x + stX * 1.5 + cy * r - sy * u; T[1] = s.z + stZ * 1.5 - sy * r - cy * u; T[2] = y + (f.i ? -0.5 : 0.1);
   }
 
   _idleFoot(f, o, dt, cr, peek, stX, stZ) {
     this._stance(f, cr, stX, stZ);
     const dx = T[0] - f.bx, dz = T[1] - f.bz, e = Math.sqrt(dx * dx + dz * dz), ty = Math.abs(wrapAngle(T[2] - f.yaw));
-    const tol = this.idleT > 0.45 ? 0.085 : 0.12;
+    // On stairs the foot was moved to where the tread is: that is no reason to step again.
+    const tol = (this.idleT > 0.45 ? 0.085 : 0.12) + Math.abs(f.shift) * 1.1;
     // One foot at a time, the worse one first.
     if ((e > tol || ty > 0.45) && o.mode === PLANTED && Math.abs(peek) < 0.4) {
       const score = e + ty * 0.25, yo = this.restYaw + (o.i ? -0.5 : 0.1);
@@ -842,44 +915,64 @@ export class Stickman {
     f.pitch = damp(f.pitch, want, q < 0.3 ? 34 : 60, dt);
   }
 
-  _swing(f, v, run, cr, px, py, pz, sp, cp) {
+  _swing(dt, f, v, run, cr, px, py, pz, sp, cp) {
     const t = f.s, e = smooth01(t), k = e, gait = this.moving && f.quick <= 0;
-    const lift = f.quick > 0 && f.quick < 0.12 ? 0.012 : gait ? lerp(lerp(0.045, 0.075, clamp01(v / 1.4)), lerp(0.17, 0.34, clamp01((v - 2.8) / 3)), run) * (1 - 0.35 * cr) : 0.05;
-    f.yaw = f.fyaw + wrapAngle(f.tyaw - f.fyaw) * smooth01(t * 1.1);
+    // Running on a flight of stairs the whole body sinks or climbs under the swinging foot: the foot goes with it.
+    const rise = f.ty - f.floor, dive = clamp01(-rise * 3) * run, ride = clamp01(Math.abs(rise) * 3) * run;
+    const lift = f.quick > 0 && f.quick < 0.12 ? 0.012 : gait ? lerp(lerp(0.045, 0.075, clamp01(v / 1.4)), lerp(0.17, 0.34, clamp01((v - 2.8) / 3)) * (1 - 0.7 * dive) * (1 - 0.4 * ride), run) * (1 - 0.35 * cr) : 0.05;
+    // The foot may be told to land in another direction half way; it turns there at the speed of an ankle.
+    f.yaw += clamp(wrapAngle(f.fyaw + wrapAngle(f.tyaw - f.fyaw) * smooth01(t * 1.1) - f.yaw), -15 * dt, 15 * dt);
     // Pitch: the heel leads up and out of the push-off, then the toes come up for the landing.
     const peak = gait ? Math.max(f.fpitch, lerp(0.5 * clamp01(v / 1.2), lerp(1.0, 1.45, clamp01((v - 3) / 3)), run) * Math.max(0.15, -Math.sin(this.pYaw) * this.vx / Math.max(v, 0.2) - Math.cos(this.pYaw) * this.vz / Math.max(v, 0.2))) : Math.max(f.fpitch, 0.3);
-    f.pitch = t < 0.27 ? lerp(f.fpitch, peak, smooth01(t / 0.27)) : lerp(peak, f.tpitch, smooth01((t - 0.27) / 0.6));
+    const tip = t < 0.27 ? lerp(f.fpitch, peak, smooth01(t / 0.27)) : lerp(peak, f.tpitch, smooth01((t - 0.27) / 0.6));
+    f.pitch = clamp(tip, f.pitch - 20 * dt, f.pitch + 20 * dt);
     // Ankle of the landing pose is where the path ends.
     const sx = -Math.sin(f.tyaw), sz = -Math.cos(f.tyaw), c = Math.cos(f.tpitch), sn = Math.sin(f.tpitch), pu = f.tpitch >= 0 ? TOE_U : HEEL_U;
     const fu = pu - pu * c + ANK_W * sn, fw = SOLE + pu * sn + ANK_W * c;
     let x = f.fx + (f.tx + sx * fu - f.fx) * k, z = f.fz + (f.tz + sz * fu - f.fz) * k;
-    const ty = f.ty + fw, up = ty > f.fy ? smooth01(t / 0.62) : smooth01((t - 0.3) / 0.7);
+    const ty = f.ty + fw, up = lerp(ty > f.fy ? smooth01(t / 0.62) : smooth01((t - 0.3) / 0.7), ty > f.fy ? e : t, ride);
     let y = f.fy + (ty - f.fy) * lerp(e, up, smoothstep(0, 0.12, Math.abs(f.ty - f.floor))) + (lift + Math.max(0, f.ty - f.floor) * 0.25) * bump(t);
     if (f.bulge !== 0) {
       const ax = f.tx - f.fx, az = f.tz - f.fz, l = Math.sqrt(ax * ax + az * az) + 1e-6, b = f.bulge * Math.sin(PI * e);
       x += (-az / l) * b; z += (ax / l) * b;
     }
     // Toes and heel stay clear of the floor on the way.
-    const th = f.pitch, floor = f.floor + (f.ty - f.floor) * (f.ty > f.floor ? smooth01(t / 0.45) : smooth01((t - 0.35) / 0.6));
+    const th = f.pitch, floor = f.floor + (f.ty - f.floor) * (f.ty > f.floor ? lerp(smooth01(t / 0.45), e, ride) : lerp(smooth01((t - 0.35) / 0.6), clamp01(t * 1.5), ride));
     const low = th > 0 ? TOE_U * Math.sin(th) + ANK_W * Math.cos(th) : HEEL_U * Math.sin(th) + ANK_W * Math.cos(th);
     const min = floor + SOLE + low + 0.014 * bump(t);
     if (y < min) y = min;
     // Never further from the hip than the leg is long: shorten the step instead of stretching the leg.
     const hx = px + cp * HIP_X * f.side, hz = pz - sp * HIP_X * f.side, dy = py + HIP_Y - y, ex = x - hx, ez = z - hz;
-    const r2 = LMAX * LMAX - dy * dy, l2 = ex * ex + ez * ez;
-    if (l2 > r2) {
+    const l2 = ex * ex + ez * ez, d = Math.sqrt(l2 + dy * dy);
+    // In the air the knee never locks: the last stretch of the leg is used up softly.
+    const give = LMAX * 0.09 * smoothstep(0, 0.3, t) * (1 - smoothstep(0.72, 1, t)) + 1e-4, near = LMAX - give;
+    if (d > near) {
       // Just off the ground the foot is drawn in along the leg, before touchdown along the floor.
-      const w = smoothstep(0.35, 0.7, t), a = LMAX / Math.sqrt(l2 + dy * dy), b = Math.sqrt(Math.max(r2, 0.0025) / l2), q = a + (b - a) * w;
+      const r = LMAX - give * Math.exp((near - d) / give), w = smoothstep(0.35, 0.7, t), a = r / d, b = Math.sqrt(Math.max(r * r - dy * dy, 0.0025) / l2), q = a + (b - a) * w;
       x = hx + ex * q; z = hz + ez * q; y = py + HIP_Y - dy * (a + (1 - a) * w);
+    } else if (cr < 0.5 && d < 0.38) {
+      // Nor does the heel go through the seat: the foot is held off below the hip, but never pushed into the floor.
+      const k = 0.38 / Math.max(d, 0.05);
+      x = hx + ex * k; z = hz + ez * k; y = Math.max(min, py + HIP_Y - Math.max(dy * k, 0.12));
     }
-    f.ax = x; f.ay = y; f.az = z;
+    // A change of plan in mid-step (a new landing place, another stair) may not throw the foot: whatever goes beyond
+    // a plausible acceleration is taken as an offset and worked off on the way down.
+    const rx = x - hx, ry = y - py, rz = z - hz, id = 1 / dt;
+    if (f.track) {
+      const jx = rx - f.rx - f.ux * dt, jy = ry - f.ry - f.uy * dt, jz = rz - f.rz - f.uz * dt, j = Math.sqrt(jx * jx + jy * jy + jz * jz), most = 7.5 * Math.min(dt, 0.02);
+      if (j > most) { const k = 1 - most / j; f.ox -= jx * k; f.oy -= jy * k; f.oz -= jz * k; } else { f.ux = (rx - f.rx) * id; f.uy = (ry - f.ry) * id; f.uz = (rz - f.rz) * id; }
+      const fade = Math.exp(-16 * dt) * (t > 0.8 ? 1 - smoothstep(0.8, 1, t) * 0.4 : 1);
+      f.ox *= fade; f.oy *= fade; f.oz *= fade;
+    } else { f.track = true; f.ux = f.uy = f.uz = f.ox = f.oy = f.oz = 0; }
+    f.rx = rx; f.ry = ry; f.rz = rz;
+    f.ax = x + f.ox; f.ay = Math.max(y + f.oy, Math.min(y, min)); f.az = z + f.oz;
   }
 
   /** The ankle is down: from now on the contact point does not move. */
   _plant(f) {
     const th = f.pitch, c = Math.cos(th), s = Math.sin(th), pu = th >= 0 ? TOE_U : HEEL_U, fu = pu - pu * c + ANK_W * s;
     f.bx = f.ax + Math.sin(f.yaw) * fu; f.bz = f.az + Math.cos(f.yaw) * fu; f.by = f.ty;
-    f.mode = PLANTED; f.quick = 0; f.s = 0;
+    f.mode = PLANTED; f.quick = 0; f.s = 0; f.stand = 0;
     this.steps++;
     if (this.sys.onFootstep) this.sys.onFootstep(this, f.i, f.bx, f.by, f.bz);
   }
@@ -890,7 +983,15 @@ export class Stickman {
     for (let i = 0; i < 2; i++) {
       const f = this.feet[i], a = inv > 0 ? (f.lead ? lerp(0.24, 0.2, down) : lerp(-0.34, -0.12, down)) : f.lead ? 0.1 : -0.07;
       const ux = inv > 0 ? vx * inv : -sp, uz = inv > 0 ? vz * inv : -cp, r = f.side * 0.11;
-      const reach = lerp(0.8, inv > 0 && !f.lead ? 0.56 : 0.6, tuck), tx = ux * a + cp * r, tz = uz * a - sp * r, ty = gy - s.y + ph + HIP_Y - reach;
+      const reach = lerp(0.8, inv > 0 && !f.lead ? 0.56 : 0.6, tuck);
+      let tx = ux * a + cp * r, tz = uz * a - sp * r, ty = gy - s.y + ph + HIP_Y - reach;
+      if (this.climb > 0.1 && this.edge) {
+        // One foot steps onto the ledge as soon as the hips are high enough, the other pushes off and trails.
+        const hip = s.y + ph, on = f.lead ? smoothstep(0.38, 0.62, hip - this.ey) : 0, side = f.side * 0.1;
+        tx = lerp(-sp * (f.lead ? 0.2 : -0.14) + cp * side, this.ex - this.es * 0.14 + this.ec * side - s.x, on); tz = lerp(-cp * (f.lead ? 0.2 : -0.14) - sp * side, this.ez - this.ec * 0.14 - this.es * side - s.z, on);
+        ty = lerp(ph - (f.lead ? 0.42 : 0.78), this.ey + ANK_H - s.y, on);
+        if (!f.lead) { const over = clamp01(1 - ((this.ex - s.x) * -this.es + (this.ez - s.z) * -this.ec) / 0.4); ty = lerp(ty, Math.max(ty, this.ey + 0.2 - s.y), over); }
+      }
       f.fx += (tx - f.fx) * k; f.fy += (ty - f.fy) * k; f.fz += (tz - f.fz) * k;
       f.ax = s.x + f.fx; f.ay = s.y + f.fy; f.az = s.z + f.fz;
       f.yaw = dampAngle(f.yaw, this.pYaw - f.side * 0.1, 12, dt);
@@ -915,6 +1016,23 @@ export class Stickman {
     }
   }
 
+  /**
+   * Knees and elbows swing round when a hand or a foot passes close to its shoulder or hip. The part of that motion
+   * no joint could make is held back and let go over a few frames; the bone keeps its length.
+   */
+  _calm(dt, root, j, i) {
+    const P = this.P, M = this.joint, o = i * 9, a = root * 3, b = j * 3, x = P[b] - P[a], y = P[b + 1] - P[a + 1], z = P[b + 2] - P[a + 2];
+    if (!this.calmed) { M[o] = x; M[o + 1] = y; M[o + 2] = z; for (let k = 3; k < 9; k++) M[o + k] = 0; return; }
+    const jx = x - M[o] - M[o + 3] * dt, jy = y - M[o + 1] - M[o + 4] * dt, jz = z - M[o + 2] - M[o + 5] * dt, l = Math.sqrt(jx * jx + jy * jy + jz * jz), most = 7 * Math.min(dt, 0.02);
+    if (l > most) { const k = 1 - most / l; M[o + 6] -= jx * k; M[o + 7] -= jy * k; M[o + 8] -= jz * k; } else { M[o + 3] = (x - M[o]) / dt; M[o + 4] = (y - M[o + 1]) / dt; M[o + 5] = (z - M[o + 2]) / dt; }
+    M[o] = x; M[o + 1] = y; M[o + 2] = z;
+    const fade = Math.exp(-15 * dt);
+    M[o + 6] *= fade; M[o + 7] *= fade; M[o + 8] *= fade;
+    if (Math.abs(M[o + 6]) + Math.abs(M[o + 7]) + Math.abs(M[o + 8]) < 1e-4) return;
+    const nx = x + M[o + 6], ny = y + M[o + 7], nz = z + M[o + 8], len = Math.sqrt(x * x + y * y + z * z), n = Math.sqrt(nx * nx + ny * ny + nz * nz), k = len / Math.max(n, len * 0.3);
+    P[b] = P[a] + nx * k; P[b + 1] = P[a + 1] + ny * k; P[b + 2] = P[a + 2] + nz * k;
+  }
+
   // ------------------------------------------------------------------ weapon
   _actionState(dt) {
     const s = this.state, d = this.wd;
@@ -934,7 +1052,8 @@ export class Stickman {
 
   _weapon(dt, K, act, at, v, ads, carry, cr, peek, bob, pitchRate, first) {
     const s = this.state, d = this.wd, P = this.P, C = this.C, W = this.W, O = this.O, wp = this.wp, H = this.H, long = d.long;
-    const hot = clamp01(this.alert * 2.2), busy = act !== 'none';
+    this.hotW = damp(this.hotW, clamp01(this.alert * 2.2), this.alert > 0.5 ? 32 : 9, dt);
+    const hot = this.hotW, busy = act !== 'none';
     // Low ready on the move, half raised when standing, level as soon as a shot has been fired.
     this.lowW = damp(this.lowW, smoothstep(0.5, 2.6, v) * (busy ? 0.3 : 1), 9, dt);
     const low = this.lowW * (1 - hot) * (1 - ads);
@@ -952,6 +1071,8 @@ export class Stickman {
       const f = c > 0 ? c : 0;
       mix(wp, carry, 0.18 - f * 0.08, -0.3 + f * 0.14 + Math.abs(c) * 0.02, -0.12 - c * 0.2, 0.12 + f * 0.25, -0.35 + c * 0.55, -0.1);
     }
+    // Climbing: the gun goes up in the right hand, out of the way.
+    if (this.climb > 0) { if (long) mix(wp, this.climb, 0.17, -0.3, -0.1, 0.12, 0.85, -0.25); else mix(wp, this.climb, 0.21, -0.27, -0.2, 0, 0.7, -0.1); }
     // Reloads and bolt work: the gun is brought into the working space in front of the face.
     let slung = 0, drawn = 0;
     const scene = act === 'reload' ? d.scene : act === 'cycle' ? PRESENT[d.def.cycle] : null;
@@ -969,7 +1090,7 @@ export class Stickman {
       const cp = Math.cos(s.pitch), fx = -Math.sin(s.yaw) * cp, fy = Math.sin(s.pitch), fz = -Math.cos(s.yaw) * cp, len = (long ? 0.1 - this.geo.muzzleZ : 0.62) + 0.06;
       this.wallT = world.raycast(P[NEK * 3], P[NEK * 3 + 1] - 0.06, P[NEK * 3 + 2], fx, fy, fz, len + 0.12, RH, 'walk') ? clamp01((len + 0.05 - RH.t) / 0.3) : 0;
     }
-    this.wall = damp(this.wall, this.wallT * (1 - carry), 11, dt);
+    this.wall = damp(this.wall, this.wallT * (1 - carry) * (1 - this.climb), 11, dt);
     if (this.wall > 0.01) { const w = this.wall; wp[4] += w * (long ? 0.95 : 0.6); wp[2] += w * 0.05; wp[1] -= w * 0.09; wp[3] += w * 0.15; }
 
     // Changing what the hands do never jumps: the difference fades out.
@@ -990,7 +1111,7 @@ export class Stickman {
     const N = NEK * 3, sx = wp[0], sy = wp[1] + wy - hurt * 0.1, sz = wp[2] + rb * (long ? 0.55 : 1);
     let ox = P[N] + C[0] * sx + C[3] * sy + C[6] * sz, oy = P[N + 1] + C[1] * sx + C[4] * sy + C[7] * sz, oz = P[N + 2] + C[2] * sx + C[5] * sy + C[8] * sz;
     if (long) {
-      const k = (1 - carry) * (1 - slung * 0.6), st = d.stock;
+      const k = (1 - carry) * (1 - slung * 0.6) * (1 - this.climb), st = d.stock;
       ox -= (W[3] * st[1] + W[6] * st[2]) * k; oy -= (W[4] * st[1] + W[7] * st[2]) * k; oz -= (W[5] * st[1] + W[8] * st[2]) * k;
       ox += W[6] * rb * 0.45; oy += W[7] * rb * 0.45; oz += W[8] * rb * 0.45;
     }
@@ -1077,6 +1198,10 @@ export class Stickman {
       }
     }
     let lx = T[0], ly = T[1], lz = T[2];
+    if (this.climb > 0 && this.edge) {
+      const w = smooth01(this.climb * 1.15), hx = this.ex - this.ec * 0.17, hz = this.ez + this.es * 0.17, hy = this.ey + 0.045;
+      lx += (hx - lx) * w; ly += (hy - ly) * w; lz += (hz - lz) * w;
+    }
     // Settle after a change of plan.
     const hl = this.hl, hr = this.hr;
     if (first) { hl.fill(0); hr.fill(0); } else if (this.changed) { this._rel(P, HAL, lx, ly, lz, hl); this._rel(P, HAR, rx, ry, rz, hr); }
@@ -1086,10 +1211,13 @@ export class Stickman {
     rx += C[0] * hr[0] + C[3] * hr[1] + C[6] * hr[2]; ry += C[1] * hr[0] + C[4] * hr[1] + C[7] * hr[2]; rz += C[2] * hr[0] + C[5] * hr[1] + C[8] * hr[2];
 
     const pump = long ? 0 : carry;
-    this._arm(0, lx, ly, lz, lerp(-0.55, -0.3, pump), lerp(-0.85, -0.35, pump), lerp(0.12, 0.95, pump), act === 'none' && long ? lh : null);
+    this._arm(0, lx, ly, lz, lerp(-0.55, -0.3, pump), lerp(-0.85, -0.35, pump), lerp(0.12, 0.95, pump), act === 'none' && (long || carry < 0.01) && this.climb === 0 ? lh : null);
+    // How far the hand is from the place on the gun it settled for (sliding along the fore-end is no error).
+    this.handErrL = loose || this.climb > 0 ? 0 : Math.hypot(P[HAL * 3] - T[0], P[HAL * 3 + 1] - T[1], P[HAL * 3 + 2] - T[2]);
     this._arm(1, rx, ry, rz, lerp(lerp(0.62, 0.72, ads), 0.3, pump), lerp(lerp(-0.85, -0.62, ads), -0.35, pump), lerp(0.3, 0.95, pump), null);
-    const e = HAL * 3, g = HAR * 3;
-    this.handErrL = loose ? 0 : Math.hypot(P[e] - lx, P[e + 1] - ly, P[e + 2] - lz); this.handErrR = Math.hypot(P[g] - rx, P[g + 1] - ry, P[g + 2] - rz);
+    this._calm(dt, SHL, ELL, 2); this._calm(dt, SHR, ELR, 3); this.calmed = true;
+    const g = HAR * 3;
+    this.handErrR = Math.hypot(P[g] - rx, P[g + 1] - ry, P[g + 2] - rz);
   }
 
   /** Offset from a target to where the hand still is, in the chest frame. */
@@ -1146,9 +1274,10 @@ export class Stickman {
       dx = x - P[n] - cx; dy = y - P[n + 1] - cy; dz = z - P[n + 2] - cz; l = Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
     if (slide && l > ARM * 0.985) {
-      const W = this.W, m = Math.min(0.16, (l - ARM * 0.985) * 1.25);
+      const W = this.W, m = Math.min(0.24, (l - ARM * 0.985) * 1.35);
       x += W[6] * m; y += W[7] * m; z += W[8] * m;
     }
+    T[0] = x; T[1] = y; T[2] = z;
     P[sh] = P[n] + cx; P[sh + 1] = P[n + 1] + cy; P[sh + 2] = P[n + 2] + cz;
     solveTwoBone(P[sh], P[sh + 1], P[sh + 2], x, y, z, UPPER, FORE, C[0] * px + C[3] * py + C[6] * pz, C[1] * px + C[4] * py + C[7] * pz, C[2] * px + C[5] * py + C[8] * pz, IK, 0);
     P[el] = IK[0]; P[el + 1] = IK[1]; P[el + 2] = IK[2]; P[ha] = IK[3]; P[ha + 1] = IK[4]; P[ha + 2] = IK[5];
@@ -1253,10 +1382,10 @@ export class Stickman {
 
   _write() {
     const sys = this.sys, m = sys.limbs.instanceMatrix.array, base = this.slot * LIMBS * 16, P = this.P, C = this.C, V = this.V, W = this.W, O = this.O, H = this.H;
-    const X0 = C[0], X1 = C[1], X2 = C[2];
+    const X0 = C[0], X1 = C[1], X2 = C[2], ink = this.ink * 0.0001;
     for (let i = 0; i < DRAW.length; i += 4) {
       const a = DRAW[i + 1] * 3, b = DRAW[i + 2] * 3;
-      bone(m, base + DRAW[i] * 16, P[a], P[a + 1], P[a + 2], P[b], P[b + 1], P[b + 2], DRAW[i + 3] * 0.0001, X0, X1, X2);
+      bone(m, base + DRAW[i] * 16, P[a], P[a + 1], P[a + 2], P[b], P[b + 1], P[b + 2], DRAW[i + 3] * ink, X0, X1, X2);
     }
     // Neck ends inside the ball of the head.
     let a = NEK * 3, b = HED * 3;
@@ -1267,8 +1396,8 @@ export class Stickman {
     for (let i = 0; i < 3; i++) { const o = i * 3; bone(m, base + (L_SCARF + 1 + i) * 16, S[o], S[o + 1], S[o + 2], S[o + 3], S[o + 4], S[o + 5], 0.03 - i * 0.004, X0, X1, X2); }
     for (let i = 0; i < 2; i++) {
       const s = (SHL + i) * 3, e = (ELL + i) * 3, h = (HAL + i) * 3;
-      // Band on the upper arm; hands continue the forearm.
-      bone(m, base + (L_BAND + i) * 16, lerp(P[s], P[e], 0.4), lerp(P[s + 1], P[e + 1], 0.4), lerp(P[s + 2], P[e + 2], 0.4), lerp(P[s], P[e], 0.62), lerp(P[s + 1], P[e + 1], 0.62), lerp(P[s + 2], P[e + 2], 0.62), 0.041, X0, X1, X2);
+      // Cuff at the elbow, where the sleeve ends; hands continue the forearm.
+      bone(m, base + (L_BAND + i) * 16, lerp(P[s], P[e], 0.84), lerp(P[s + 1], P[e + 1], 0.84), lerp(P[s + 2], P[e + 2], 0.84), lerp(P[s], P[e], 0.95), lerp(P[s + 1], P[e + 1], 0.95), lerp(P[s + 2], P[e + 2], 0.95), 0.0385, X0, X1, X2);
       const k = 1 / FORE, dx = (P[h] - P[e]) * k, dy = (P[h + 1] - P[e + 1]) * k, dz = (P[h + 2] - P[e + 2]) * k;
       bone(m, base + (L_HAND + i) * 16, P[h] - dx * 0.014, P[h + 1] - dy * 0.014, P[h + 2] - dz * 0.014, P[h] + dx * 0.02, P[h + 1] + dy * 0.02, P[h + 2] + dz * 0.02, 0.037, X0, X1, X2);
       // Two paper-white strokes for eyes.
@@ -1280,8 +1409,8 @@ export class Stickman {
     // Head and headband.
     const hm = sys.heads.instanceMatrix.array;
     for (let i = 0; i < 2; i++) {
-      const o = (this.slot * 2 + i) * 16, sx = i ? HEAD_R * 1.012 : HEAD_R * 0.97, sy = i ? 0.024 : HEAD_R * 1.05, up = i ? 0.058 : 0;
-      const w = i ? 0.93 : 1;
+      const o = (this.slot * 2 + i) * 16, sx = i ? HEAD_R * 1.012 : HEAD_R * 0.97, sy = i ? 0.036 : HEAD_R * 1.05, up = i ? 0.062 : 0;
+      const w = i ? 0.945 : 1;
       hm[o] = H[0] * sx * w; hm[o + 1] = H[1] * sx * w; hm[o + 2] = H[2] * sx * w; hm[o + 4] = H[3] * sy; hm[o + 5] = H[4] * sy; hm[o + 6] = H[5] * sy; hm[o + 8] = H[6] * sx * w; hm[o + 9] = H[7] * sx * w; hm[o + 10] = H[8] * sx * w;
       hm[o + 12] = P[b] + H[3] * up; hm[o + 13] = P[b + 1] + H[4] * up; hm[o + 14] = P[b + 2] + H[5] * up; hm[o + 15] = 1;
     }
@@ -1339,6 +1468,8 @@ export class Stickman {
   }
 }
 
+const roll = () => rng.next();
+
 /** Blends a weapon pose toward another one. */
 function mix(p, w, a, b, c, d, e, f) {
   if (w <= 0) return;
@@ -1357,8 +1488,8 @@ const RAY = [
 ];
 // Drawn capsules: slot, joints a, b, radius in 0.1 mm.
 const DRAW = [
-  L_SPINE1, PEL, SP1, 370, L_SPINE2, SP1, SP2, 385, L_SPINE3, SP2, NEK, 390, L_CLAV, NEK, SHL, 310, L_CLAV + 1, NEK, SHR, 310,
-  L_UPPER, SHL, ELL, 305, L_UPPER + 1, SHR, ELR, 305, L_FORE, ELL, HAL, 272, L_FORE + 1, ELR, HAR, 272,
+  L_SPINE1, PEL, SP1, 385, L_SPINE2, SP1, SP2, 455, L_SPINE3, SP2, NEK, 480, L_CLAV, NEK, SHL, 370, L_CLAV + 1, NEK, SHR, 370,
+  L_UPPER, SHL, ELL, 345, L_UPPER + 1, SHR, ELR, 345, L_FORE, ELL, HAL, 272, L_FORE + 1, ELR, HAR, 272,
   L_HIP, PEL, HIL, 345, L_HIP + 1, PEL, HIR, 345, L_THIGH, HIL, KNL, 365, L_THIGH + 1, HIR, KNR, 365, L_SHIN, KNL, ANL, 325, L_SHIN + 1, KNR, ANR, 325,
   L_FOOT, HEL, TOL, 300, L_FOOT + 1, HER, TOR, 300,
 ];
@@ -1413,15 +1544,16 @@ export class StickmanSystem {
   }
   _top() { let t = 0; for (let i = 0; i < this.max; i++) if (this.slots[i]) t = i + 1; return t; }
 
-  /** Graphite body; scarf, headband and arm bands in the player's colour. */
+  /** Graphite body in a pullover of the player's colour, with a darker scarf and cuffs, and a wide headband. */
   _paint(s, color) {
     const hex = new THREE.Color().set(color).getHex(THREE.SRGBColorSpace), c = [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255];
     const lc = this.limbs.instanceColor, li = this.limbs.geometry.attributes.aInstId, hc = this.heads.instanceColor, hi = this.heads.geometry.attributes.aInstId;
     const id = 2 + s.slot * 5;
     for (let i = 0; i < LIMBS; i++) {
-      const k = s.slot * LIMBS + i, tint = i >= L_SCARF && i < L_BAND + 2, eye = i === L_EYE || i === L_EYE + 1;
-      if (tint) lc.setXYZ(k, c[0], c[1], c[2]); else if (eye) lc.setXYZ(k, 1, 1, 1); else if (i === L_LAMP) lc.setXYZ(k, 1, 0.95, 0.7); else if (i === L_PROP) lc.setXYZ(k, 0.74, 0.42, 0.26); else lc.setXYZ(k, GRAPHITE[0], GRAPHITE[1], GRAPHITE[2]);
-      li.setX(k, id + (tint ? 1 : eye ? 2 : i >= L_LAMP ? 3 : 0));
+      const k = s.slot * LIMBS + i, trim = i >= L_SCARF && i < L_BAND + 2, eye = i === L_EYE || i === L_EYE + 1;
+      const tint = i === L_SPINE2 || i === L_SPINE3 || (i >= L_CLAV && i < L_FORE);
+      if (tint) lc.setXYZ(k, c[0] + (1 - c[0]) * 0.2, c[1] + (1 - c[1]) * 0.2, c[2] + (1 - c[2]) * 0.2); else if (trim) lc.setXYZ(k, c[0] * 0.62, c[1] * 0.62, c[2] * 0.62); else if (eye) lc.setXYZ(k, 1, 1, 1); else if (i === L_LAMP) lc.setXYZ(k, 1, 0.95, 0.7); else if (i === L_PROP) lc.setXYZ(k, 0.74, 0.42, 0.26); else lc.setXYZ(k, GRAPHITE[0], GRAPHITE[1], GRAPHITE[2]);
+      li.setX(k, id + (tint ? 1 : trim ? 4 : eye ? 2 : i >= L_LAMP ? 3 : 0));
     }
     const h = s.slot * 2;
     hc.setXYZ(h, GRAPHITE[0], GRAPHITE[1], GRAPHITE[2]); hc.setXYZ(h + 1, c[0], c[1], c[2]); hi.setX(h, id); hi.setX(h + 1, id + 1);
@@ -1454,6 +1586,8 @@ export class StickmanSystem {
       if (far && !s.fresh && ((this.frame + s.slot) & 1)) { s.skip += dt; continue; }
       const h = Math.min(dt + s.skip, 0.1);
       s.skip = 0; s.near = d2 < 196;
+      // Far away the pencil presses harder: strokes thinner than the outline would lose their colour.
+      s.ink = d2 < 100 ? 1 : 1 + 0.7 * clamp01((Math.sqrt(d2) - 10) / 30);
       s._equip();
       if (s.alive) { s._animate(h, this.springs(h), far); s.settled = false; } else if (!s._fallen(h) && s.drawn) continue;
       s._write(); s.drawn = true;

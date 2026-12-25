@@ -19,7 +19,7 @@
 
 import * as THREE from 'three';
 import {
-  clamp, clamp01, lerp, damp, smooth01, smoothstep, minJerk, Spring, Spring3, solveTwoBone, fbm1, noise1, rng, DEG, TAU, PI,
+  clamp, clamp01, lerp, damp, approach, smooth01, smoothstep, minJerk, Spring, Spring3, solveTwoBone, fbm1, noise1, rng, DEG, TAU, PI,
 } from '../core/math.js';
 import { WEAPONS, MELEE, THROWABLES } from './defs.js';
 import { buildWeapon, movePart, setBeltRounds, preloadWeapons } from './models.js';
@@ -71,12 +71,12 @@ const CLASS = {
   pistol: { hip: [0.050, -0.122, -0.385, 0, 0, 3.5], aim: 0.345, optic: 0.33, sprint: [0.105, -0.165, -0.320, -10, 10, -10], wall: [0.035, -0.138, -0.255, -10, 8, 6] },
   smg: { hip: [0.082, -0.160, -0.285, 0, 0, 4], aim: 0.155, optic: 0.175, sprint: [0.070, -0.168, -0.310, -8, 42, 12], wall: [0.105, -0.225, -0.215, 50, 10, -8] },
   rifle: { hip: [0.088, -0.168, -0.300, 0, 0, 4], aim: 0.160, optic: 0.180, sprint: [0.075, -0.178, -0.310, -8, 45, 13], wall: [0.110, -0.235, -0.215, 56, 8, -8] },
-  shotgun: { hip: [0.088, -0.150, -0.300, 0, 0, 4], aim: 0.225, optic: 0.185, sprint: [0.060, -0.240, -0.270, 30, 34, -14], wall: [0.110, -0.225, -0.215, 57, 8, -8] },
-  marksman: { hip: [0.092, -0.172, -0.300, 0, 0, 4], aim: 0.160, optic: 0.180, sprint: [0.060, -0.250, -0.270, 32, 32, -14], wall: [0.112, -0.240, -0.215, 58, 8, -8] },
-  sniper: { hip: [0.096, -0.172, -0.300, 0, 0, 4], aim: 0.160, optic: 0.180, sprint: [0.060, -0.255, -0.270, 34, 32, -14], wall: [0.114, -0.240, -0.215, 58, 8, -8] },
+  shotgun: { hip: [0.088, -0.150, -0.300, 0, 0, 4], aim: 0.225, optic: 0.185, sprint: [0.055, -0.245, -0.285, 20, 38, -12], wall: [0.110, -0.225, -0.215, 57, 8, -8] },
+  marksman: { hip: [0.092, -0.172, -0.300, 0, 0, 4], aim: 0.160, optic: 0.180, sprint: [0.055, -0.250, -0.285, 20, 38, -12], wall: [0.112, -0.240, -0.215, 58, 8, -8] },
+  sniper: { hip: [0.096, -0.172, -0.300, 0, 0, 4], aim: 0.160, optic: 0.180, sprint: [0.055, -0.255, -0.285, 20, 39, -12], wall: [0.114, -0.240, -0.215, 58, 8, -8] },
   lmg: { hip: [0.100, -0.192, -0.290, 0, 0, 5], aim: 0.160, optic: 0.180, sprint: [0.075, -0.208, -0.310, -4, 40, 9], wall: [0.114, -0.255, -0.215, 50, 8, -8] },
 };
-const HOLSTER = [0.10, -0.50, -0.20, -48, 22, 24];
+const HOLSTER = [0.10, -0.42, -0.22, -46, 22, 24];
 const STOWED = [0.17, -0.47, -0.20, -38, -12, -20];
 /** Guns whose action stays open after the last round. */
 const HOLDS_OPEN = { szpak: 1, dzieciol: 1, kos: 1, jaskolka: 1, sokol: 1, orlik: 1, myszolow: 1, krogulec: 1 };
@@ -196,7 +196,10 @@ function buildFrames(rig) {
   const foreNode = P.pump || (style === 'break' ? P.barrels : root);
   if (D.support === 'under') {
     const w = D.foreWidth / 2, g = A.gripL;
-    L.fore = F(foreNode, [g.x - 0.010 - (w - 0.02) * 0.3, g.y - 0.0015, g.z + 0.010], [0.86, 0.10, -0.50], [-0.46, 0.22, -0.86], 'under');
+    L.fore = F(foreNode, [g.x - 0.019 - (w - 0.02) * 0.3, g.y + 0.0005, g.z + 0.014], [0.80, 0.02, -0.60], [-0.56, 0.24, -0.79], 'under');
+    // Thinner handguards need fingers that close further.
+    const tight = 1 + clamp(0.0225 - w, 0, 0.012) * 26;
+    L.fore.shape = SHAPES.under.map((v, i) => (i < 9 ? v * tight : v));
   } else if (D.support === 'foregrip') {
     const g = A.gripL;
     L.fore = F(root, [g.x - 0.0165, g.y, g.z + 0.010], [-0.40, 0.18, -0.92], [0, 1, 0.12], 'post');
@@ -233,13 +236,13 @@ function buildFrames(rig) {
       L.bolt = F(P.bolt, [b.x - 0.026, b.y - 0.002, b.z - 0.014], [0.93, -0.08, -0.30], [0.05, 0.94, -0.30], 'hook');
       L.boltBack = F(root, [b.x - 0.040, b.y + 0.004, b.z - 0.014 + back + 0.012], [0.90, -0.05, -0.38], [0.05, 0.94, -0.30], 'open');
     } else {
-      R.bolt = F(P.bolt, [b.x + 0.026, b.y - 0.002, b.z - 0.014], [-0.93, -0.08, -0.30], [-0.05, 0.94, -0.30], 'hook');
-      R.boltBack = F(root, [b.x + 0.042, b.y + 0.004, b.z - 0.014 + back + 0.012], [-0.90, -0.05, -0.38], [-0.05, 0.94, -0.30], 'open');
+      R.bolt = F(P.bolt, [b.x + 0.026, b.y - 0.002, b.z - 0.014], [-0.84, 0.30, -0.44], [0.22, 0.92, 0.20], 'hook');
+      R.boltBack = F(root, [b.x + 0.042, b.y + 0.004, b.z - 0.014 + back + 0.012], [-0.80, 0.32, -0.50], [0.22, 0.92, 0.20], 'open');
     }
   }
   if (style === 'boltmag') {
     const b = A.bolt;
-    R.bolt = looseFrame(rig, P.bolt, [b.x, b.y, b.z], [0.024, 0.006, 0.030], [-0.50, 0.10, -0.86], [-0.30, 0.92, 0.24], 'pinch', 0.22);
+    R.bolt = looseFrame(rig, P.bolt, [b.x, b.y, b.z], [0.024, -0.002, 0.030], [-0.48, 0.40, -0.78], [-0.10, 0.86, 0.50], 'pinch', 0.22);
     R.boltBack = R.bolt;
   }
   // Bolt catch on the left side of the receiver; slapped with the flat hand.
@@ -253,15 +256,19 @@ function buildFrames(rig) {
   if (P.slide) {
     const b = A.bolt;
     const s = P.slide.userData;
-    L.slide = F(P.slide, [b.x - 0.010, b.y + 0.018, b.z - 0.030], [0.95, -0.22, -0.18], [0.18, 0.10, 0.97], 'over');
-    L.slideBack = F(root, [b.x - 0.022, b.y + 0.040, b.z - 0.030 + s.travel + 0.022], [0.93, -0.12, -0.30], [0.28, 0.20, 0.94], 'open');
+    L.slide = F(P.slide, [b.x - 0.010, b.y + 0.018, b.z - 0.030], [0.93, 0.12, -0.34], [0.32, 0.08, 0.94], 'over');
+    L.slideBack = F(root, [b.x - 0.022, b.y + 0.040, b.z - 0.030 + s.travel + 0.022], [0.90, 0.20, -0.38], [0.36, 0.14, 0.92], 'open');
   }
   if (style === 'tube' || style === 'break') {
     // The shell sits on the fingertips, thumb behind the rim.
     const h = P.shell;
     L.obj = style === 'tube' ? F(h, [-0.004, -0.028, 0.026], [0.24, 0.40, -0.88], [-0.94, 0.06, -0.32], 'pinch')
-      : F(h, [-0.034, 0.030, 0.022], [0.66, -0.22, -0.72], [0.62, 0.42, 0.44], 'pinch');
-    if (style === 'tube') L.port = F(root, [A.port.x - 0.004, A.port.y - 0.032, A.port.z + 0.050], [0.18, 0.34, -0.92], [-0.95, 0.05, -0.28], 'open');
+      : looseFrame(rig, h, [0, 0, 0], [-0.034, 0.022, 0.034], [0.64, 0.06, -0.76], [0.60, 0.42, 0.54], 'pinch', 0.35);
+    if (style === 'tube') {
+      // Where the hand ends up when the shell is all the way in; the shell itself is already on its next trip.
+      L.seat = F(root, [A.port.x - 0.004, A.port.y + 0.012 - 0.028, A.port.z - 0.052 + 0.026], [0.24, 0.40, -0.88], [-0.94, 0.06, -0.32], 'pinch');
+      L.port = F(root, [A.port.x - 0.004, A.port.y - 0.032, A.port.z + 0.050], [0.18, 0.34, -0.92], [-0.95, 0.05, -0.28], 'open');
+    }
   }
   if (style === 'break') L.under = F(P.barrels, [-0.006, 0.006, -0.215], [0.80, 0.18, -0.56], [-0.56, 0.18, -0.80], 'under');
   if (style === 'cylinder') {
@@ -272,7 +279,7 @@ function buildFrames(rig) {
     const eb = P.ejector.geometry.boundingBox, tip = [0, 0, eb.min.z];
     for (let k = P.ejector; k !== root; k = k.parent) { tip[0] += k.userData.rest.x; tip[1] += k.userData.rest.y; tip[2] += k.userData.rest.z; }
     L.eject = looseFrame(rig, P.ejector, tip, [-0.004, 0.004, -0.002], [0.94, 0.20, 0.12], [-0.12, 0.96, -0.1], 'flat', 0);
-    L.obj = looseFrame(rig, P.speedloader, [0, 0, 0.030], [-0.020, -0.024, 0.034], [0.42, 0.26, -0.87], [-0.62, 0.76, -0.08], 'ball', 0.1);
+    L.obj = looseFrame(rig, P.speedloader, [0, 0, 0.030], [-0.021, -0.014, 0.030], [0.16, 0.42, -0.89], [-0.30, 0.88, 0.36], 'mag', 0.1);
   }
   if (style === 'belt') {
     const c = A.coverGrip;
@@ -293,11 +300,11 @@ function buildFrames(rig) {
   L.jabHit = Vw([0.004, -0.095, -0.545], [0.16, 0.02, -0.99], [0.62, 0.78, 0.05], 'pencil');
   L.jabOut = Vw([0.030, -0.215, -0.430], [0.35, -0.30, -0.88], [0.55, 0.80, 0], 'pencil');
   // Overhand throw.
-  R.nade = Vw([0.105, -0.180, -0.345], [-0.42, 0.36, -0.82], [-0.10, 0.90, 0.36], 'ball');
-  R.nadeUp = Vw([0.265, 0.020, -0.110], [-0.05, 0.86, 0.30], [-0.55, -0.20, 0.80], 'ball');
+  R.nade = Vw([0.085, -0.140, -0.360], [-0.42, 0.36, -0.82], [-0.10, 0.90, 0.36], 'ball');
+  R.nadeUp = Vw([0.262, 0.055, -0.185], [-0.05, 0.86, 0.30], [-0.55, -0.20, 0.80], 'ball');
   R.nadeGo = Vw([0.130, 0.040, -0.520], [-0.12, 0.55, -0.82], [-0.92, 0.20, 0.20], 'open');
   R.nadeEnd = Vw([-0.020, -0.260, -0.400], [-0.45, -0.55, -0.70], [-0.75, 0.55, 0.20], 'open');
-  L.pull = Vw([-0.150, -0.215, -0.300], [0.55, 0.25, -0.78], [-0.20, 0.95, 0.15], 'hook');
+  L.pull = Vw([-0.150, -0.185, -0.320], [0.55, 0.25, -0.78], [-0.20, 0.95, 0.15], 'hook');
   // Free arm while running with a pistol.
   L.run = Vw([-0.170, -0.285, -0.250], [0.20, 0.32, -0.92], [0.30, 0.90, 0.20], 'fist');
   return { L, R };
@@ -319,13 +326,13 @@ function magTimeline(rig, empty) {
     s.pose = [[0, 0, 0, 0, 0, 0, 0], at(0.11), at(0.20, 0.3, -0.5, 0, -1.5, 0, 1), at(0.29, 0.8, -1.2, 0.4, -3.5, -2, 4), at(0.44, 0.8, -0.8, 0.2, -2.5, -1.5, 3),
       at(0.60, 0, 0.4, 0, 1.2, 0.6, -1), at(0.71, 0.2, 0.9, 0, 2, 0, -2), at(0.80, 0, -0.4, 0.2, -1, 0, 0), [0.90, W[0] * 0.35, W[1] * 0.35, W[2] * 0.4, W[3] * 0.3, W[4] * 0.3, W[5] * 0.35], [1, 0, 0, 0, 0, 0, 0]];
     if (!rock) {
-      s.L = [['fore', 0, 0.035], ['mag', 0.150, 0.695, [-3, -4, 0]], ['push', 0.732, 0.768, [-1, -3.5, 1]], ['mag', 0.802, 0.850, [-2, -1, 0], 0.7], ['fore', 0.965, 1, [-3, -3, 0]]];
+      s.L = [['fore', 0, 0.035], ['mag', 0.150, 0.672, [-3, -4, 0]], ['push', 0.744, 0.774, [-1, -3.5, 1]], ['mag', 0.832, 0.864, [-2, -1, 0], 0.7], ['fore', 0.965, 1, [-3, -3, 0]]];
       s.ch = {
-        thumb: [0.10, 0, 0.15, 1, 0.19, 1, 0.25, 0], mag: [0.165, 0, 0.245, 1, 0.585, 1, 0.630, 0.80, 0.650, 0.80, 0.694, 0.045, 0.746, 0.045, 0.760, 0, 0.812, 0, 0.828, 0.018, 0.846, 0],
-        place: [0.232, 0, 0.385, 1, 0.440, 1, 0.592, 0], tilt: [0.23, 0, 0.31, 0.30, 0.44, 0.34, 0.60, 0.13, 0.655, 0.02, 0.68, 0],
+        thumb: [0.10, 0, 0.15, 1, 0.19, 1, 0.25, 0], mag: [0.165, 0, 0.245, 1, 0.565, 1, 0.608, 0.80, 0.628, 0.80, 0.672, 0.045, 0.754, 0.045, 0.768, 0, 0.836, 0, 0.850, 0.018, 0.864, 0],
+        place: [0.232, 0, 0.385, 1, 0.430, 1, 0.573, 0], tilt: [0.23, 0, 0.31, 0.30, 0.44, 0.34, 0.58, 0.13, 0.635, 0.02, 0.66, 0],
       };
-      s.ev = [[0.05, 's', 'cloth', 0.35], [0.160, 's', 'magOut', 0.9], [0.170, 'hit', 'strip'], [0.36, 's', 'cloth', 0.6], [0.415, 'swap'], [0.632, 'hit', 'light'], [0.690, 's', 'magIn', 1], [0.692, 'hit', 'seat'],
-        [0.758, 's', 'magTap', 0.9], [0.760, 'hit', 'tap'], [0.828, 'hit', 'grab'], [0.95, 's', 'cloth', 0.3]];
+      s.ev = [[0.05, 's', 'cloth', 0.35], [0.160, 's', 'magOut', 0.9], [0.170, 'hit', 'strip'], [0.36, 's', 'cloth', 0.6], [0.410, 'swap'], [0.610, 'hit', 'light'], [0.668, 's', 'magIn', 1], [0.670, 'hit', 'seat'],
+        [0.766, 's', 'magTap', 0.9], [0.768, 'hit', 'tap'], [0.850, 'hit', 'grab'], [0.95, 's', 'cloth', 0.3]];
     } else {
       s.L = [['fore', 0, 0.03], ['mag', 0.145, 0.835, [-3, -4, 0]], ['fore', 0.960, 1, [-3, -3, 0]]];
       s.ch = {
@@ -342,43 +349,43 @@ function magTimeline(rig, empty) {
   s.pose = [[0, 0, 0, 0, 0, 0, 0], at(0.085, 0, 0, 0, 2, 0, 1), at(0.17, 0.3, -0.4, 0, -1, 0, 1), at(0.31, 0.5, -0.8, 0.2, -2, -1, 3), at(0.44, 0, 0.4, 0, 1, 0, -1), at(0.56, 0.2, 0.7, 0, 1.6, 0, -2)];
   if (rock) {
     // Hooked magazines are pulled and thrown aside; the right hand leaves the grip for the handle.
-    s.L = [['fore', 0, 0.02], ['mag', 0.110, 0.232, [-3, -4, 0]], ['vest', 0.330, 0.340, [-6, 1, 0]], ['mag', 0.352, 0.640], ['fore', 0.745, 1, [-3, -3, 0]]];
+    s.L = [['fore', 0, 0.02], ['mag', 0.110, 0.232, [-3, -4, 0]], ['vest', 0.318, 0.322, [-4, 1, 0]], ['mag', 0.352, 0.640], ['fore', 0.745, 1, [-3, -3, 0]]];
     s.ch = {
       thumb: [0.07, 0, 0.115, 1, 0.16, 1, 0.20, 0], rock: [0.120, 0, 0.170, 1, 0.525, 1, 0.572, 0], mag: [0.160, 0, 0.212, 1, 0.458, 1, 0.520, 0.02, 0.572, 0, 0.602, 0, 0.616, 0.015, 0.632, 0],
       place: [0.205, 0, 0.234, 0.22, 0.2345, 1, 0.355, 1, 0.470, 0], tilt: [0.20, 0, 0.23, 0.2, 0.36, 0.26, 0.48, 0.10, 0.515, 0],
-      bolt: [0.795, 0, 0.848, 1, 0.862, 1, 0.880, 0],
+      bolt: [0.795, 0, 0.848, 1, 0.871, 1, 0.889, 0],
     };
-    s.R = [['grip', 0, 0.665], ['bolt', 0.778, 0.853, [4, 3, 0]], ['boltBack', 0.870, 0.880, [1.5, 1, 1], 0.9], ['grip', 0.965, 1, [3, 1, 0]]];
+    s.R = [['grip', 0, 0.665], ['bolt', 0.778, 0.849, [4, 3, 0]], ['boltBack', 0.877, 0.887, [0.6, 0.5, 0.3], 0.9], ['grip', 0.965, 1, [3, 1, 0]]];
     const T = [-W[0] * 0.5, -W[1] * 0.35, 0, -W[3] * 0.35, -W[4] - 6, -W[5] + 15];     // turned over so that the handle faces up
     s.pose.push(at(0.70, ...T.map((v) => v * 0.7)), at(0.78, ...T), at(0.855, T[0], T[1] - 0.4, 1.4, T[3] + 1.5, T[4], T[5] + 3), at(0.89, T[0], T[1], -0.6, T[3] - 1, T[4], T[5]), end);
     s.ev = [[0.03, 's', 'cloth', 0.35], [0.126, 's', 'magOut', 0.9], [0.132, 'hit', 'strip'], [0.234, 'drop', 0.9, -0.25], [0.30, 's', 'cloth', 0.6], [0.345, 'swap'], [0.516, 's', 'magTap', 0.45], [0.518, 'hit', 'light'],
-      [0.566, 's', 'magIn', 1], [0.568, 'hit', 'tap'], [0.616, 'hit', 'grab'], [0.800, 's', 'boltBack', 1], [0.846, 'hit', 'back'], [0.868, 's', 'boltForward', 1], [0.880, 'hit', 'close'], [0.97, 's', 'cloth', 0.3]];
+      [0.566, 's', 'magIn', 1], [0.568, 'hit', 'tap'], [0.616, 'hit', 'grab'], [0.800, 's', 'boltBack', 1], [0.846, 'hit', 'back'], [0.873, 's', 'boltForward', 1], [0.889, 'hit', 'close'], [0.97, 's', 'cloth', 0.3]];
     return s;
   }
-  s.L = [['fore', 0, 0.02], ['vest', 0.190, 0.200, [-5, -2, 0]], ['mag', 0.222, 0.520], ['push', 0.552, 0.590, [-1, -3.5, 1]]];
+  s.L = [['fore', 0, 0.02], ['vest', 0.190, 0.200, [-5, -2, 0]], ['mag', 0.222, 0.500], ['push', 0.566, 0.594, [-1, -3.5, 1]]];
   s.ch = {
-    thumb: [0.02, 0, 0.055, 1, 0.10, 1, 0.15, 0], mag: [0.060, 0, 0.0845, 0.42, 0.085, 1, 0.412, 1, 0.455, 0.80, 0.472, 0.80, 0.516, 0.045, 0.568, 0.045, 0.582, 0],
-    place: [0.0845, 0, 0.085, 1, 0.245, 1, 0.420, 0], tilt: [0.085, 0.3, 0.25, 0.34, 0.43, 0.13, 0.475, 0.02, 0.50, 0],
+    thumb: [0.02, 0, 0.055, 1, 0.10, 1, 0.15, 0], mag: [0.060, 0, 0.0845, 0.42, 0.085, 1, 0.395, 1, 0.437, 0.80, 0.455, 0.80, 0.498, 0.045, 0.574, 0.045, 0.586, 0],
+    place: [0.0845, 0, 0.085, 1, 0.245, 1, 0.404, 0], tilt: [0.085, 0.3, 0.25, 0.34, 0.41, 0.13, 0.46, 0.02, 0.485, 0],
   };
-  s.ev = [[0.03, 's', 'cloth', 0.35], [0.058, 's', 'magOut', 0.9], [0.0843, 'drop', 0, 0], [0.086, 'hit', 'drop'], [0.18, 's', 'cloth', 0.6], [0.205, 'swap'], [0.457, 'hit', 'light'],
-    [0.512, 's', 'magIn', 1], [0.514, 'hit', 'seat'], [0.580, 's', 'magTap', 0.9], [0.582, 'hit', 'tap']];
+  s.ev = [[0.03, 's', 'cloth', 0.35], [0.058, 's', 'magOut', 0.9], [0.0843, 'drop', 0, 0], [0.086, 'hit', 'drop'], [0.18, 's', 'cloth', 0.6], [0.205, 'swap'], [0.439, 'hit', 'light'],
+    [0.494, 's', 'magIn', 1], [0.496, 'hit', 'seat'], [0.584, 's', 'magTap', 0.9], [0.586, 'hit', 'tap']];
   if (holds && F.L.release) {
     s.L.push(['release', 0.690, 0.735, bull ? [-1, -3, 2] : [-4, -1, 0]], ['fore', 0.900, 1, [-4, -3, 0]]);
     s.pose.push(at(0.68, 0.4, -0.6, 0, -2, 1, 3), at(0.74, 0.8, -0.8, 0, -3, 2, 6), [0.87, W[0] * 0.4, W[1] * 0.35, W[2] * 0.4, W[3] * 0.3, W[4] * 0.35, W[5] * 0.35], end);
     s.ev.push([0.694, 'hit', 'press'], [0.698, 'shut'], [0.699, 's', 'boltForward', 1], [0.712, 'hit', 'close'], [0.93, 's', 'cloth', 0.3]);
   } else if (!rightRack) {
-    s.L.push(['bolt', 0.700, 0.782, [-4, 2, 0]], ['boltBack', 0.800, 0.815, [-1.5, 1, 1], 0.9], ['fore', 0.930, 1, [-4, -2, 0]]);
-    s.ch.bolt = [0.715, 0, 0.775, 1, 0.792, 1, 0.812, 0];
+    s.L.push(['bolt', 0.700, 0.776, [-4, 2, 0]], ['boltBack', 0.808, 0.818, [-0.6, 0.5, 0.3], 0.9], ['fore', 0.930, 1, [-4, -2, 0]]);
+    s.ch.bolt = [0.715, 0, 0.775, 1, 0.801, 1, 0.820, 0];
     const T = [0.5, -2.5, 0, -7, -2, 8];
     s.pose.push(at(0.70, ...T), at(0.78, T[0], T[1], 1.4, T[3] + 1.5, T[4], T[5] + 2), at(0.82, T[0], T[1], -0.5, T[3] - 1, T[4], T[5]), end);
-    s.ev.push([0.720, 's', 'boltBack', 1], [0.772, 'hit', 'back'], [0.800, 's', 'boltForward', 1], [0.812, 'hit', 'close'], [0.95, 's', 'cloth', 0.3]);
+    s.ev.push([0.720, 's', 'boltBack', 1], [0.772, 'hit', 'back'], [0.804, 's', 'boltForward', 1], [0.820, 'hit', 'close'], [0.95, 's', 'cloth', 0.3]);
   } else {
     s.L.push(['fore', 0.715, 1, [-4, -3, 0]]);
-    s.R = [['grip', 0, 0.630], ['bolt', 0.745, 0.832, [4, 3, 0]], ['boltBack', 0.850, 0.862, [1.5, 1, 1], 0.9], ['grip', 0.955, 1, [3, 1, 0]]];
-    s.ch.bolt = [0.765, 0, 0.825, 1, 0.842, 1, 0.862, 0];
+    s.R = [['grip', 0, 0.630], ['bolt', 0.745, 0.826, [4, 3, 0]], ['boltBack', 0.858, 0.868, [0.6, 0.5, 0.3], 0.9], ['grip', 0.955, 1, [3, 1, 0]]];
+    s.ch.bolt = [0.765, 0, 0.825, 1, 0.851, 1, 0.870, 0];
     const T = [-W[0] * 0.5, -W[1] * 0.35, 0, -W[3] * 0.35, -W[4] - 6, -W[5] + 15];
     s.pose.push(at(0.67, ...T.map((v) => v * 0.7)), at(0.75, ...T), at(0.83, T[0], T[1] - 0.4, 1.4, T[3] + 1.5, T[4], T[5] + 3), at(0.87, T[0], T[1], -0.6, T[3] - 1, T[4], T[5]), end);
-    s.ev.push([0.770, 's', 'boltBack', 1], [0.822, 'hit', 'back'], [0.848, 's', 'boltForward', 1], [0.862, 'hit', 'close'], [0.96, 's', 'cloth', 0.3]);
+    s.ev.push([0.770, 's', 'boltBack', 1], [0.822, 'hit', 'back'], [0.854, 's', 'boltForward', 1], [0.870, 'hit', 'close'], [0.96, 's', 'cloth', 0.3]);
   }
   void parts;
   return s;
@@ -390,32 +397,32 @@ function pistolTimeline(rig, empty) {
   const end = [1, 0, 0, 0, 0, 0, 0];
   if (!empty) {
     return {
-      L: [['fore', 0, 0.025], ['mag', 0.135, 0.690, [-4, -3, 0]], ['push', 0.728, 0.770, [0, -4, 1]], ['fore', 0.940, 1, [-4, -1.5, 0]]],
+      L: [['fore', 0, 0.025], ['mag', 0.135, 0.655, [-4, -3, 0]], ['push', 0.746, 0.780, [0, -4, 1]], ['fore', 0.940, 1, [-4, -1.5, 0]]],
       pose: [[0, 0, 0, 0, 0, 0, 0], at(0.12), at(0.24, 0.2, -0.6, 0, -3, -1, 3), at(0.42, 0.2, -0.3, 0, -1.5, -1, 2), at(0.60, 0, 0.3, 0, 1.5, 0, -1), at(0.72, 0, 0.8, 0, 2.5, 0, -1), at(0.80, 0, -0.5, 0, -2, 0, 1), [0.91, -0.4, 1.8, 1.2, 4, 3, -6], end],
       ch: {
-        thumb: [0.07, 0, 0.125, 1, 0.165, 1, 0.23, 0], mag: [0.140, 0, 0.235, 1, 0.590, 1, 0.632, 0.80, 0.645, 0.80, 0.690, 0.05, 0.742, 0.05, 0.756, 0],
-        place: [0.215, 0, 0.385, 1, 0.430, 1, 0.600, 0], tilt: [0.21, 0, 0.30, 0.25, 0.43, 0.30, 0.60, 0.12, 0.65, 0],
+        thumb: [0.07, 0, 0.125, 1, 0.165, 1, 0.23, 0], mag: [0.140, 0, 0.235, 1, 0.558, 1, 0.600, 0.80, 0.612, 0.80, 0.655, 0.05, 0.758, 0.05, 0.771, 0],
+        place: [0.215, 0, 0.385, 1, 0.415, 1, 0.568, 0], tilt: [0.21, 0, 0.30, 0.25, 0.42, 0.30, 0.57, 0.12, 0.62, 0],
       },
-      ev: [[0.04, 's', 'cloth', 0.3], [0.132, 's', 'magOut', 0.8], [0.145, 'hit', 'strip'], [0.36, 's', 'cloth', 0.5], [0.408, 'swap'], [0.634, 'hit', 'light'], [0.686, 's', 'magIn', 0.95], [0.690, 'hit', 'seat'],
-        [0.754, 's', 'magTap', 0.85], [0.756, 'hit', 'tap'], [0.93, 's', 'cloth', 0.25]],
+      ev: [[0.04, 's', 'cloth', 0.3], [0.132, 's', 'magOut', 0.8], [0.145, 'hit', 'strip'], [0.36, 's', 'cloth', 0.5], [0.400, 'swap'], [0.602, 'hit', 'light'], [0.651, 's', 'magIn', 0.95], [0.655, 'hit', 'seat'],
+        [0.769, 's', 'magTap', 0.85], [0.771, 'hit', 'tap'], [0.93, 's', 'cloth', 0.25]],
     };
   }
   const s = {
-    L: [['fore', 0, 0.02], ['vest', 0.200, 0.210, [-5, -1, 0]], ['mag', 0.232, 0.540], ['push', 0.572, 0.612, [0, -4, 1]]],
+    L: [['fore', 0, 0.02], ['vest', 0.188, 0.192, [-5, -1, 0]], ['mag', 0.232, 0.512], ['push', 0.588, 0.616, [0, -4, 1]]],
     pose: [[0, 0, 0, 0, 0, 0, 0], at(0.09, 0, 0, 0, 3, 0, 4), at(0.19, 0.2, -0.4, 0, -1.5, 0, 1), at(0.33, 0.2, -0.3, 0, -1.5, -1, 2), at(0.46, 0, 0.3, 0, 1.5, 0, -1), at(0.57, 0, 0.7, 0, 2.5, 0, -1)],
     ch: {
-      thumb: [0.02, 0, 0.055, 1, 0.09, 1, 0.14, 0], mag: [0.060, 0, 0.0845, 0.45, 0.085, 1, 0.440, 1, 0.482, 0.80, 0.495, 0.80, 0.536, 0.05, 0.585, 0.05, 0.598, 0],
-      place: [0.0845, 0, 0.085, 1, 0.255, 1, 0.450, 0], tilt: [0.085, 0.25, 0.26, 0.30, 0.45, 0.12, 0.50, 0],
+      thumb: [0.02, 0, 0.055, 1, 0.09, 1, 0.14, 0], mag: [0.060, 0, 0.0845, 0.45, 0.085, 1, 0.415, 1, 0.457, 0.80, 0.470, 0.80, 0.511, 0.05, 0.597, 0.05, 0.609, 0],
+      place: [0.0845, 0, 0.085, 1, 0.255, 1, 0.425, 0], tilt: [0.085, 0.25, 0.26, 0.30, 0.43, 0.12, 0.48, 0],
     },
-    ev: [[0.03, 's', 'cloth', 0.3], [0.058, 's', 'magOut', 0.8], [0.0843, 'drop', 0, 0], [0.086, 'hit', 'drop'], [0.19, 's', 'cloth', 0.5], [0.215, 'swap'], [0.484, 'hit', 'light'], [0.532, 's', 'magIn', 0.95], [0.536, 'hit', 'seat'],
-      [0.596, 's', 'magTap', 0.85], [0.598, 'hit', 'tap'], [0.94, 's', 'cloth', 0.25]],
+    ev: [[0.03, 's', 'cloth', 0.3], [0.058, 's', 'magOut', 0.8], [0.0843, 'drop', 0, 0], [0.086, 'hit', 'drop'], [0.19, 's', 'cloth', 0.5], [0.215, 'swap'], [0.459, 'hit', 'light'], [0.507, 's', 'magIn', 0.95], [0.511, 'hit', 'seat'],
+      [0.607, 's', 'magTap', 0.85], [0.609, 'hit', 'tap'], [0.94, 's', 'cloth', 0.25]],
   };
   if (rig.id === 'dzieciol') {
     // Heavy slide: pulled over the top with the whole hand and let go.
-    s.L.push(['slide', 0.705, 0.775, [-3, 6, 0]], ['slideBack', 0.792, 0.805, [0, 1.5, 1], 0.9], ['fore', 0.945, 1, [-6, 1, 0]]);
-    s.ch.slide = [0.715, 1, 0.765, 1.12, 0.783, 1.12, 0.800, 0];
-    s.pose.push(at(0.70, 0.5, -3, -1, -12, -8, 14), at(0.78, 0.5, -3, 0.8, -11, -8, 16), at(0.82, 0.5, -3.2, -1, -14, -8, 14), [0.92, -0.3, 0.8, 0.8, 1, 1, -2], end);
-    s.ev.push([0.722, 's', 'slideBack', 0.9], [0.760, 'hit', 'back'], [0.784, 'free'], [0.786, 's', 'slideForward', 1], [0.800, 'hit', 'close']);
+    s.L.push(['slide', 0.732, 0.783, [-3, 5, 0]], ['slideBack', 0.812, 0.822, [0, 0.6, 0.3], 0.9], ['fore', 0.945, 1, [-6, 1, 0]]);
+    s.ch.slide = [0.740, 1, 0.782, 1.12, 0.808, 1.12, 0.823, 0];
+    s.pose.push(at(0.71, 0.5, -3, -1, -12, -8, 14), at(0.79, 0.5, -3, 0.8, -11, -8, 16), at(0.83, 0.5, -3.2, -1, -14, -8, 14), [0.92, -0.3, 0.8, 0.8, 1, 1, -2], end);
+    s.ev.push([0.744, 's', 'slideBack', 0.9], [0.778, 'hit', 'back'], [0.808, 'free'], [0.809, 's', 'slideForward', 1], [0.823, 'hit', 'close']);
   } else {
     // Light slide: the right thumb drops the catch while the left hand is still coming back.
     s.L.push(['fore', 0.835, 1, [-4, -1.5, 0]]);
@@ -430,16 +437,16 @@ const TIMELINES = {
   tube(rig, T) {
     const W = [-4, 9.5, -3, 24, 16, -52], at = (t, ...d) => [t, ...shift(W, ...d)];
     T.tubeStart = {
-      L: [['fore', 0, 0.06], ['vest', 0.72, 0.80, [-5, -2, 0]], ['obj', 0.86, 1]],
+      L: [['fore', 0, 0.06], ['obj', 0.80, 1, [-5, -2, 0]]],
       pose: [[0, 0, 0, 0, 0, 0, 0], at(0.62), at(1)],
-      ch: { obj: [0, 1, 1, 1], objPlace: [0, 1, 1, 1] },
+      ch: { obj: [0, 1, 1, 1], objPlace: [0, 1, 1, 1], objTwist: [0, 1, 1, 1] },
       ev: [[0.08, 's', 'cloth', 0.5], [0.80, 'show']],
     };
     T.tubeShell = {
-      L: [['obj', 0, 0.690], ['port', 0.735, 0.765, [0, -1, 1]], ['vest', 0.930, 0.945, [-4, -2, 0]], ['obj', 1, 1]],
+      L: [['obj', 0, 0.650], ['seat', 0.651, 0.665], ['obj', 1, 1, [-4, -2, 1]]],
       pose: [at(0), at(0.40, 0, 0.3, 0, 1, 0, 0), at(0.72, 0.2, 0.8, -0.4, 2.2, 0, -1.5), at(1)],
-      ch: { objPlace: [0.02, 1, 0.40, 0, 0.90, 0, 0.901, 1], obj: [0.42, 1, 0.52, 0.72, 0.715, 0, 0.90, 0, 0.901, 1], objTwist: [0.05, 1, 0.44, 0.35, 0.56, 0] },
-      ev: [[0.46, 'hit', 'light'], [0.690, 's', 'shellIn', 0.95], [0.705, 'hit', 'seat'], [0.742, 'hide'], [0.95, 'show']],
+      ch: { objPlace: [0.0, 1, 0.37, 0, 0.655, 0, 0.656, 1], obj: [0.37, 1, 0.46, 0.72, 0.650, 0, 0.655, 0, 0.656, 1], objTwist: [0.04, 1, 0.40, 0.35, 0.51, 0] },
+      ev: [[0.42, 'hit', 'light'], [0.624, 's', 'shellIn', 0.95], [0.642, 'hit', 'seat'], [0.652, 'hide'], [0.92, 'show']],
     };
     const last = (rack, t0) => ({
       L: rack ? [['port', 0, 0.02], ['fore', 0.44, 1, [-3, -3, 0]]] : [['port', 0, 0.02], ['fore', 0.70, 1, [-3, -3, 0]]],
@@ -450,9 +457,9 @@ const TIMELINES = {
     });
     T.tubeEnd = last(false); T.tubeEndRack = last(true);
     T.tubeLast = {
-      L: [['obj', 0, 0.690], ['port', 0.735, 1, [0, -1, 1]]], pose: T.tubeShell.pose,
-      ch: { objPlace: [0.02, 1, 0.40, 0], obj: [0.42, 1, 0.52, 0.72, 0.715, 0], objTwist: [0.05, 1, 0.44, 0.35, 0.56, 0] },
-      ev: [[0.46, 'hit', 'light'], [0.690, 's', 'shellIn', 0.95], [0.705, 'hit', 'seat'], [0.742, 'hide']],
+      L: [['obj', 0, 0.650], ['port', 0.86, 1, [0, -1, 1]]], pose: T.tubeShell.pose,
+      ch: { objPlace: [0.0, 1, 0.37, 0], obj: [0.37, 1, 0.46, 0.72, 0.650, 0], objTwist: [0.04, 1, 0.40, 0.35, 0.51, 0] },
+      ev: [[0.42, 'hit', 'light'], [0.624, 's', 'shellIn', 0.95], [0.642, 'hit', 'seat'], [0.670, 'hide']],
     };
     T.cycle = {
       L: [['fore', 0, 1]],
@@ -490,8 +497,8 @@ const TIMELINES = {
     const s = {
       L: [['fore', 0, 0.030], ['cyl', 0.095, 0.120, [-3, 1, 0]], ['hold', 0.165, 0.205], ['eject', 0.245, 0.318, [-3, -3, -2]], ['vest', 0.420, 0.435, [-5, -2, 0]], ['obj', 0.460, 0.735], ['cyl', 0.815, 0.838, [-4, 0, 0]],
         ['cylShut', 0.862, 0.875], ['fore', 0.960, 1, [-3, -2, 0]]],
-      pose: [[0, 0, 0, 0, 0, 0, 0], [0.08, -2, 5, 4, 8, 6, -8], [0.16, -3, 7, 6, 20, 10, -12], [0.235, -4, 6.5, 8, 62, 8, -4], [0.31, -4, 6.5, 8, 64, 8, -4], [0.42, -4, 9, 7, -14, 14, -10], [0.57, -4, 9.5, 7, -20, 16, -10],
-        [0.70, -4, 9.6, 7, -19, 16, -10], [0.80, -3, 7.5, 6, 4, 10, 4], [0.87, -2, 5, 4, 8, 6, 9], [1, 0, 0, 0, 0, 0, 0]],
+      pose: [[0, 0, 0, 0, 0, 0, 0], [0.08, -2, 5, 4, 8, 6, -8], [0.16, -3, 7, 6, 20, 10, -12], [0.235, -4, 5, 5, 60, 8, -4], [0.31, -4, 5, 5, 62, 8, -4], [0.42, -3, 6.5, 1.5, -10, 12, -10], [0.57, -3, 6.5, 0, -15, 14, -10],
+        [0.70, -3, 6.6, 0, -14, 14, -10], [0.80, -2.6, 5.5, 1.5, 4, 9, 4], [0.87, -2, 4, 2, 8, 6, 9], [1, 0, 0, 0, 0, 0, 0]],
       ch: {
         thumb: [0.03, 0, 0.075, 2, 0.12, 2, 0.17, 0], cyl: [0.095, 0, 0.165, 1, 0.835, 1, 0.866, 0], eject: [0.268, 0, 0.282, 1, 0.296, 1, 0.318, 0], rounds: [0.268, 0, 0.282, 0.8, 0.2825, 0],
         objPlace: [0.445, 1, 0.600, 0], obj: [0, 1, 0.610, 1, 0.668, 0], objTwist: [0.45, 1, 0.60, 0, 0.676, 0, 0.706, -0.55], drum: [0.815, 0, 0.90, 1],
@@ -525,10 +532,10 @@ const TIMELINES = {
       };
       if (empty) {
         // The right hand cocks the action while the left one returns to the handguard.
-        s.R = [['grip', 0, 0.815], ['bolt', 0.868, 0.918, [4, 3, 0]], ['boltBack', 0.932, 0.936, [1.5, 1, 1], 0.9], ['grip', 0.985, 1, [3, 1, 0]]];
-        s.ch.bolt = [0.874, 0, 0.912, 1, 0.922, 1, 0.940, 0];
+        s.R = [['grip', 0, 0.815], ['bolt', 0.868, 0.913, [4, 3, 0]], ['boltBack', 0.934, 0.940, [0.6, 0.5, 0.3], 0.9], ['grip', 0.985, 1, [3, 1, 0]]];
+        s.ch.bolt = [0.874, 0, 0.912, 1, 0.932, 1, 0.948, 0];
         s.pose.push([0.875, -2.5, 2, -3, 2, 0, 12], [0.915, -2.5, 1.8, -1.6, 3, 0, 13], [0.945, -1.5, 1, -2.6, 0, 0, 7]);
-        s.ev.push([0.876, 's', 'boltBack', 1], [0.910, 'hit', 'back'], [0.926, 's', 'boltForward', 1], [0.940, 'hit', 'close']);
+        s.ev.push([0.876, 's', 'boltBack', 1], [0.910, 'hit', 'back'], [0.934, 's', 'boltForward', 1], [0.948, 'hit', 'close']);
       }
       s.pose.push([1, 0, 0, 0, 0, 0, 0]);
       return s;
@@ -543,28 +550,28 @@ const TIMELINES = {
     const W = [-3.5, 8, -3, 15, 10, -20], at = (t, ...d) => [t, ...shift(W, ...d)];
     // Tactical: only the magazine is changed. Empty: the bolt is opened first, the spent case thrown out, closed last.
     T.reload = {
-      L: [['fore', 0, 0.04], ['mag', 0.175, 0.700, [-3, -4, 0]], ['push', 0.735, 0.775, [-1, -3, 1]], ['fore', 0.945, 1, [-3, -3, 0]]],
+      L: [['fore', 0, 0.04], ['mag', 0.175, 0.682, [-3, -4, 0]], ['push', 0.744, 0.780, [-1, -3, 1]], ['fore', 0.945, 1, [-3, -3, 0]]],
       pose: [[0, 0, 0, 0, 0, 0, 0], at(0.13), at(0.24, 0.3, -0.8, 0, -2, 0, 2), at(0.42, 0.4, -0.6, 0, -2, -1, 3), at(0.60, 0, 0.4, 0, 1, 0, -1), at(0.72, 0, 0.8, 0, 2, 0, -1), at(0.80, 0, -0.4, 0, -1, 0, 1), [0.90, -1, 2.6, -1, 5, 3, -6], [1, 0, 0, 0, 0, 0, 0]],
       ch: {
-        thumb: [0, 0], mag: [0.190, 0, 0.270, 1, 0.595, 1, 0.645, 0.70, 0.660, 0.70, 0.700, 0.06, 0.748, 0.06, 0.762, 0], place: [0.255, 0, 0.405, 1, 0.450, 1, 0.605, 0], tilt: [0.25, 0, 0.33, 0.22, 0.45, 0.26, 0.61, 0.10, 0.66, 0],
+        thumb: [0, 0], mag: [0.190, 0, 0.270, 1, 0.580, 1, 0.628, 0.70, 0.643, 0.70, 0.682, 0.06, 0.756, 0.06, 0.769, 0], place: [0.255, 0, 0.405, 1, 0.445, 1, 0.590, 0], tilt: [0.25, 0, 0.33, 0.22, 0.45, 0.26, 0.595, 0.10, 0.645, 0],
       },
-      ev: [[0.04, 's', 'cloth', 0.35], [0.185, 's', 'magOut', 0.9], [0.195, 'hit', 'strip'], [0.38, 's', 'cloth', 0.6], [0.428, 'swap'], [0.647, 'hit', 'light'], [0.696, 's', 'magIn', 1], [0.700, 'hit', 'seat'], [0.760, 's', 'magTap', 0.9], [0.762, 'hit', 'tap'], [0.94, 's', 'cloth', 0.3]],
+      ev: [[0.04, 's', 'cloth', 0.35], [0.185, 's', 'magOut', 0.9], [0.195, 'hit', 'strip'], [0.38, 's', 'cloth', 0.6], [0.428, 'swap'], [0.630, 'hit', 'light'], [0.678, 's', 'magIn', 1], [0.682, 'hit', 'seat'], [0.767, 's', 'magTap', 0.9], [0.769, 'hit', 'tap'], [0.94, 's', 'cloth', 0.3]],
     };
     T.reloadEmpty = {
       R: [['grip', 0, 0.010], ['bolt', 0.075, 0.195, [3, 3, 0]], ['grip', 0.270, 0.780, [3, 1, 0]], ['bolt', 0.840, 0.930, [3, 3, 0]], ['grip', 0.985, 1, [3, 1, 0]]],
-      L: [['fore', 0, 0.170], ['mag', 0.290, 0.660, [-3, -4, 0]], ['push', 0.690, 0.725, [-1, -3, 1]], ['fore', 0.845, 1, [-3, -3, 0]]],
-      pose: [[0, 0, 0, 0, 0, 0, 0], [0.09, -1, 1.5, 0.5, -3, 0, 9], [0.18, -1, 1.8, 1.8, -2, 0, 11], at(0.29), at(0.36, 0.3, -0.7, 0, -2, 0, 2), at(0.48, 0.4, -0.6, 0, -2, -1, 3), at(0.60, 0, 0.4, 0, 1, 0, -1), at(0.68, 0, 0.8, 0, 2, 0, -1),
-        at(0.75, 0.5, -1.5, 0, -4, -2, 6), [0.84, -1, 1.8, 0.6, -2, 0, 10], [0.90, -1, 1.5, -1, -3, 0, 10], [1, 0, 0, 0, 0, 0, 0]],
+      L: [['fore', 0, 0.170], ['mag', 0.290, 0.650, [-3, -4, 0]], ['push', 0.697, 0.727, [-1, -3, 1]], ['fore', 0.845, 1, [-3, -3, 0]]],
+      pose: [[0, 0, 0, 0, 0, 0, 0], [0.09, -1.4, 0.8, -2.4, -3, 1, 9], [0.18, -1.6, 0.8, -1.4, -2, 1, 11], at(0.29), at(0.36, 0.3, -0.7, 0, -2, 0, 2), at(0.48, 0.4, -0.6, 0, -2, -1, 3), at(0.60, 0, 0.4, 0, 1, 0, -1), at(0.68, 0, 0.8, 0, 2, 0, -1),
+        at(0.75, 0.5, -1.5, 0, -4, -2, 6), [0.84, -1.6, 1.0, -1.8, -2, 1, 10], [0.90, -1.4, 0.8, -3.0, -3, 1, 10], [1, 0, 0, 0, 0, 0, 0]],
       ch: {
-        lift: [0.080, 0, 0.118, 1, 0.895, 1, 0.925, 0], bolt: [0.118, 0, 0.165, 1, 0.848, 1, 0.892, 0], mag: [0.300, 0, 0.360, 1, 0.560, 1, 0.608, 0.70, 0.620, 0.70, 0.658, 0.06, 0.700, 0.06, 0.712, 0],
+        lift: [0.080, 0, 0.118, 1, 0.895, 1, 0.925, 0], bolt: [0.118, 0, 0.165, 1, 0.848, 1, 0.892, 0], mag: [0.300, 0, 0.360, 1, 0.560, 1, 0.602, 0.70, 0.613, 0.70, 0.649, 0.06, 0.706, 0.06, 0.717, 0],
         place: [0.345, 0, 0.455, 1, 0.480, 1, 0.572, 0], tilt: [0.34, 0, 0.40, 0.22, 0.48, 0.26, 0.58, 0.10, 0.62, 0], thumb: [0, 0],
       },
-      ev: [[0.02, 's', 'cloth', 0.35], [0.084, 's', 'boltUp', 1], [0.122, 's', 'boltBack', 1], [0.160, 'eject'], [0.165, 'hit', 'back'], [0.298, 's', 'magOut', 0.9], [0.306, 'hit', 'strip'], [0.44, 's', 'cloth', 0.6], [0.467, 'swap'], [0.655, 's', 'magIn', 1],
-        [0.658, 'hit', 'seat'], [0.710, 's', 'magTap', 0.9], [0.712, 'hit', 'tap'], [0.852, 's', 'boltForward', 1], [0.892, 'hit', 'close'], [0.902, 's', 'boltDown', 1], [0.925, 'hit', 'light']],
+      ev: [[0.02, 's', 'cloth', 0.35], [0.084, 's', 'boltUp', 1], [0.122, 's', 'boltBack', 1], [0.160, 'eject'], [0.165, 'hit', 'back'], [0.298, 's', 'magOut', 0.9], [0.306, 'hit', 'strip'], [0.44, 's', 'cloth', 0.6], [0.467, 'swap'], [0.646, 's', 'magIn', 1],
+        [0.649, 'hit', 'seat'], [0.715, 's', 'magTap', 0.9], [0.717, 'hit', 'tap'], [0.852, 's', 'boltForward', 1], [0.892, 'hit', 'close'], [0.902, 's', 'boltDown', 1], [0.925, 'hit', 'light']],
     };
     T.cycle = {
       R: [['grip', 0, 0.015], ['bolt', 0.165, 0.830, [3, 3, 0]], ['grip', 0.975, 1, [3, 1, 0]]],
-      pose: [[0, 0, 0, 0, 0, 0, 0], [0.18, -0.4, -0.2, 0.2, -1.2, 0, 3], [0.30, -0.5, 0.3, 0.3, 0.5, 0.6, 7], [0.46, -0.5, 0.2, 1.6, 1.4, 0.8, 8], [0.56, -0.4, 0.2, 1.2, 1, 0.6, 7], [0.70, -0.3, 0, -0.9, -1.2, 0.2, 5], [0.82, -0.2, -0.4, -0.2, -1.4, 0, 2], [1, 0, 0, 0, 0, 0, 0]],
+      pose: [[0, 0, 0, 0, 0, 0, 0], [0.18, -0.6, -0.2, -0.8, -1.2, 0.3, 3], [0.30, -1.0, 0.2, -1.8, 0.5, 1.0, 7], [0.46, -1.2, 0, -0.9, 1.4, 1.4, 8], [0.56, -1.1, 0, -1.2, 1, 1.2, 7], [0.70, -0.8, -0.2, -2.6, -1.2, 0.6, 5], [0.82, -0.4, -0.5, -1.0, -1.4, 0.2, 2], [1, 0, 0, 0, 0, 0, 0]],
       ch: { lift: [0.170, 0, 0.285, 1, 0.700, 1, 0.815, 0], bolt: [0.285, 0, 0.440, 1, 0.520, 1, 0.690, 0] },
       ev: [[0.185, 's', 'boltUp', 0.9], [0.300, 's', 'boltBack', 1], [0.425, 'eject'], [0.440, 'hit', 'back'], [0.535, 's', 'boltForward', 1], [0.690, 'hit', 'close'], [0.730, 's', 'boltDown', 0.9], [0.812, 'hit', 'light']],
     };
@@ -623,7 +630,7 @@ function buildTimelines(rig) {
     ch: { thumb: [0.05, 0, 0.32, 1, 0.48, 1, 0.8, 0] }, ev: [[0.36, 'hit', 'press']], soft: true,
   };
   T.melee = {
-    L: [['fore', 0, 0.01], ['jabBack', 0.265, 0.33, [-5, -7, 4]], ['jabHit', 0.585, 0.625], ['jabOut', 0.765, 0.775, [2, -2, 0]], ['fore', 0.985, 1, [-5, -7, 3]]],
+    L: [['fore', 0, 0.01], ['jabBack', 0.265, 0.33, [-5, -7, 4]], ['jabHit', 0.585, 0.625], ['jabOut', 0.765, 0.775, [2, -2, 0]], ['fore', 0.985, 1, [-3, -4, 2]]],
     pose: [[0, 0, 0, 0, 0, 0, 0], [0.24, 3.5, -4.5, 4, 10, -13, -12], [0.55, 5.5, -6, 6.5, 6, -21, -17], [0.74, 4, -4.5, 5, 4, -13, -10], [1, 0, 0, 0, 0, 0, 0]],
     ev: [[0.05, 's', 'cloth', 0.6], [0.07, 'knife', 1], [0.44, 'hit', 'jab'], [0.86, 'knife', 0]],
   };
@@ -850,7 +857,7 @@ export class ViewModel {
     this.lastShot = 9; this.shotGap = 0.1; this.drumT = 1; this.beltT = 1; this.beltN = 10; this.hammer = 1; this.hammerTo = 1;
     this.magOn = true; this.roundsOn = true; this.objOn = false; this.fall = { on: false, p: new V3(), v: new V3(), q: new Q4(), w: 0, obj: false };
     this.airT = 0; this.wasGround = true; this.crossed = false; this.fidget = 3; this.fidgetT = 9; this.fidgetA = 0; this.fidgetB = 0; this.loosen = 0;
-    this.spawnedShell = 0; this.time = 0;
+    this.dt = 0; this.runK = 1; this.safe = 0; this.wallS = new Spring(7, 1);
     this.setColor(0x3d7fa6);
 
     const l = this.settings.loadout;
@@ -893,7 +900,7 @@ export class ViewModel {
     rig.time = buildTimelines(rig);
 
     // Poses.
-    const d = def.sights && rig.attachments.sight !== 'iron' ? Math.max(C.optic, rig.dims.eyeRelief * 0.9) : Math.max(C.aim, 0.10);
+    const d = def.sights && rig.attachments.sight !== 'iron' ? Math.max(C.optic, rig.dims.eyeRelief * 0.9) : Math.max(C.aim, 0.10) + (P.barrels ? 0.055 : 0);       // the short gun kicks the hand towards the lens: held further out
     const eye = A.sight.z;
     rig.aim = new Float32Array([-A.sight.x, -A.sight.y, -d - eye, 0, 0, 0]);
     const h = C.hip;
@@ -927,7 +934,7 @@ export class ViewModel {
       rig.mag = carrier(rig, P.mag, rig.root, u.rest, u.axis, u.travel, new V3(-0.075, -0.360, -0.150), euler(pistol ? 18 : 8, 18, -14), new V3(pistol ? -0.030 : -0.050, -0.045, 0.012));
       rig.magBottom = P.mag.geometry.boundingBox.min.y;
     }
-    if (def.reload.style === 'tube') rig.obj = carrier(rig, P.shell, rig.root, new V3(A.port.x, A.port.y + 0.012, A.port.z - 0.052), new V3(0, -0.42, 0.91).normalize(), 0.085, new V3(-0.100, -0.400, -0.120), euler(20, -20, 0), new V3(-0.03, -0.03, 0));
+    if (def.reload.style === 'tube') rig.obj = carrier(rig, P.shell, rig.root, new V3(A.port.x, A.port.y + 0.012, A.port.z - 0.052), new V3(0, -0.42, 0.91).normalize(), 0.085, new V3(-0.110, -0.315, -0.200), euler(20, -20, 0), new V3(-0.03, -0.03, 0));
     if (def.reload.style === 'break') { const u = P.rounds.userData; rig.obj = carrier(rig, P.shell, P.barrels, u.rest, u.axis, u.travel + 0.008, new V3(-0.100, -0.400, -0.120), euler(20, -20, 0), new V3(-0.03, 0.05, 0.02)); }
     if (def.reload.style === 'cylinder') {
       const u = P.rounds.userData; rig.obj = carrier(rig, P.speedloader, P.drum, u.rest, u.axis, u.travel + 0.010, new V3(-0.100, -0.400, -0.120), euler(20, -20, 0), new V3(-0.04, 0.03, 0.02));
@@ -1217,6 +1224,7 @@ export class ViewModel {
   }
   _dropMag(side, up) {
     const rig = this.rig, M = P0(rig);
+    if (side) this.L.caught = true;                  // it held the magazine a moment ago: carry its swing on
     if (!M || !this.magOn) return;
     _p.copy(M.position).applyQuaternion(this.wquat).add(this.wpos);
     _q.copy(this.wquat).multiply(M.quaternion);
@@ -1241,7 +1249,7 @@ export class ViewModel {
     const rig0 = this.rig;
     if (!rig0) return;
     dt = clamp(dt || 0, 0, 0.1);
-    this.t += dt; this.lastShot += dt; this.cycT += dt;
+    this.dt = dt; this.t += dt; this.lastShot += dt; this.cycT += dt;
     const P = this.p0;
     P.ads = p.ads || 0; P.crouch = p.crouch || 0; P.vx = p.vx || 0; P.vz = p.vz || 0; P.sprint = p.sprint || 0; P.ammo = p.ammo === undefined ? 1 : p.ammo;
     this.adsAmount = smooth01(P.ads);
@@ -1259,7 +1267,7 @@ export class ViewModel {
     if (this.holT < this.holDur) {
       this.holT += dt;
       const k = clamp01(this.holT / this.holDur);
-      this.hol = this.holFrom + (this.holTo - this.holFrom) * (this.holTo > this.holFrom ? k * k * (1.6 - 0.6 * k) : minJerk(k));
+      this.hol = this.holFrom + (this.holTo - this.holFrom) * (this.holTo > this.holFrom ? k * k * (1.6 - 0.6 * k) : raise(k));
       if (k >= 1) { this.hol = this.holTo; if (this.next) this._raise(this.next, this.drawDur); else if (this.holTo === 0) this._hit('settle'); }
     }
     if (this.act) {
@@ -1299,7 +1307,7 @@ export class ViewModel {
       const S6 = rig.sprint;
       for (let i = 0; i < 6; i++) B[i] += (S6[i] - B[i]) * sprint;
     }
-    const wall = p.wall || 0;
+    const wall = clamp01(this.wallS.step(dt, p.wall || 0));      // arms fold with weight, they do not snap
     if (wall > 0.001) {
       // First the gun is drawn back, then the muzzle comes up (long) or the gun folds to the chest (short).
       const back = smooth01(wall / 0.5) * 0.055, k = smoothstep(0.28, 0.92, wall), W6 = rig.wall;
@@ -1548,12 +1556,14 @@ export class ViewModel {
   _hands(dt, p) {
     const R = this.R, L = this.L, sprint = smooth01(p.sprint || 0) * (1 - this.adsAmount);
     this._target(R, this.act ? this.act.R : null, this.rig.frames.R.grip, dt, 0);
-    if (this.nadeOn && this.nade) {
+    if (this.nade && (this.nadeOn || this.actName === 'throw')) {    // also before it is drawn: the other hand already reaches for its ring
       const r = this.nade.root, rad = this.nade.dims.gripWidth * 0.5;
       _p.set(-rad - 0.001, 0.004, -0.018).applyQuaternion(R.q).add(R.p);
       r.position.copy(_p); r.quaternion.copy(R.q).multiply(NADE_Q);
     }
-    this._target(L, this.act ? this.act.L : null, this.rig.frames.L.fore, dt, this.rig.long || this.act ? 0 : sprint);
+    // The free hand joins in only after the work is done, so a finished action never drops it.
+    this.runK = approach(this.runK, this.rig.long || this.act ? 0 : 1, dt * (this.act ? 9 : 4.5));
+    this._target(L, this.act ? this.act.L : null, this.rig.frames.L.fore, dt, sprint * smooth01(this.runK));
     if (this.nadeOn && this.nade && this.actName === 'throw') this._pin(L);
     if (this.knifeOn) {
       const r = this.pencil.root;
@@ -1667,7 +1677,9 @@ export class ViewModel {
     let fx = 2 * (q.x * q.z + q.w * q.y), fy = 2 * (q.y * q.z - q.w * q.x), fz = 1 - 2 * (q.x * q.x + q.y * q.y);   // hand +Z: towards the elbow
     fx = W[0] + fx * FORE - sx; fy = W[1] + fy * FORE - sy; fz = W[2] + fz * FORE - sz;
     d = 1 / (Math.sqrt(fx * fx + fy * fy + fz * fz) + 1e-6);
-    const px = 0.66 * s + fx * d * 0.85, py = -0.70 + fy * d * 0.85, pz = 0.12 + fz * d * 0.85, k = 1 - Math.exp(-16 * dt);
+    // People keep the elbow low: a wrist that asks for a raised elbow only gets a small part of it and bends instead.
+    fy *= d;
+    const px = 0.62 * s + fx * d * 0.85, py = -0.78 + fy * (fy > 0 ? 0.22 : 0.85), pz = 0.12 + fz * d * 0.85, k = 1 - Math.exp(-16 * dt);
     const P = h.pole; P.x += (px - P.x) * k; P.y += (py - P.y) * k; P.z += (pz - P.z) * k;
     solveTwoBone(sx, sy, sz, W[0], W[1], W[2], UPPER, FORE, P.x, P.y, P.z, _ik);
     h.el[0] = _ik[0]; h.el[1] = _ik[1]; h.el[2] = _ik[2];
@@ -1708,7 +1720,7 @@ export class ViewModel {
   _indexFinger(h, rig, l) {
     const tr = rig.anchors.trigger, w = h.hold;
     const safe = clamp01(smooth01(this.p0.sprint) + (this.act && !this.act.soft && this.actName !== 'cycle' && this.actName !== 'settle' ? 1 : 0));
-    this.safe = damp(this.safe || 0, safe, 12, 1 / 120);
+    this.safe = damp(this.safe, safe, 12, this.dt);
     const k = this.safe, gw = rig.dims.gripWidth / 2;
     // On the trigger the tip crosses to the left side; along the frame it lies above the guard on the right.
     _p.set(lerp(-0.004, gw + 0.004, k), tr.y + lerp(0.001, 0.021, k), tr.z + lerp(-0.0085 + this.press * 0.005, -0.030, k));
@@ -1763,7 +1775,9 @@ export class ViewModel {
     const dx = e[0] * x + e[4] * y + e[8] * z, dy = e[1] * x + e[5] * y + e[9] * z, dz = e[2] * x + e[6] * y + e[10] * z;
     if (!this.world.raycast(_p3.x, _p3.y, _p3.z, dx, dy, dz, 60, hitInfo, 'bullets')) return;
     dot.position.copy(_p).addScaledVector(_p2, Math.max(0.02, hitInfo.t - 0.01));
-    const s = Math.max(0.016, hitInfo.t * 0.0085) * (1 + 0.12 * noise1(this.t * 9, 21));
+    let s = Math.max(0.026, hitInfo.t * 0.017) * (1 + 0.12 * noise1(this.t * 9, 21));
+    // The view camera ends at 6 m: far dots are pulled towards the eye along the line of sight and shrunk to match.
+    if (dot.position.z < -4) { const k = -4 / dot.position.z; dot.position.multiplyScalar(k); s *= k; }
     dot.scale.set(s, s, 1); dot.quaternion.identity();
     dot.visible = dot.position.z < -0.1;
   }
@@ -1771,6 +1785,8 @@ export class ViewModel {
 
 const NADE_Q = euler(0, -20, 0);
 const PENCIL_Q = basis([0, 0.34, -0.94], [0, 0.94, 0.34]);
+/** Coming up: already moving when it enters the picture, then a long soft arrival. */
+const raise = (k) => { const q = 1 - k; return 1 - q * q * q * (1 + 1.4 * k); };
 const P0 = (rig) => rig.parts.mag || null;
 const P_ = (v) => v || 0;
 const P_busy = (p) => !!p.dead;

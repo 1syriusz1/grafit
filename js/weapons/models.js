@@ -745,7 +745,7 @@ function frontSight(p, kind, f, yb, yc, col = C.g1, tip = C.red) {
     p.lathe([[f - 2.6, 0], [f - 1.9, 1.9], [f, 2.6], [f + 1.9, 1.9], [f + 2.6, 0]], { y: top - 2.6, seg: 8, col: tip, crease: 0.2 });
   } else {                                       // 'blade'
     p.prism([[f - 15, yb], [f + 5, yb], [f + 5, top - 1.5], [f + 3, top], [f, top]], kind === 'bladeS' ? 3.4 : 3.8, { col });
-    p.prism([[f - 4.6, top - 5], [f - 0.4, top - 5], [f - 0.4, top + 0.02], [f - 0.9, top + 0.02]], 3, { col: tip });
+    p.prism([[f - 7.5, top - 5.5], [f - 0.4, top - 5.5], [f - 0.4, top + 0.05], [f - 1.6, top + 0.05]], kind === 'bladeS' ? 3.7 : 4.1, { col: tip });
   }
 }
 
@@ -1799,13 +1799,13 @@ export function lensMaterial() {
           vec3 ink = vec3(0.86, 0.16, 0.12);
           float d = length(p);
           if (kind < 1.5) {
-            float r0 = max(0.0032, aa * 2.0);
+            float r0 = max(0.0038, aa * 2.4);
             m = 1.0 - smoothstep(r0 - aa, r0 + aa, d);
             m = max(m, 0.25 * (1.0 - smoothstep(0.0, max(0.010, aa * 5.0), d)));
           } else if (kind < 2.5) {
-            float w = max(0.0009, aa * 0.8);
+            float w = max(0.0012, aa * 1.05);
             m = line(d - 0.0165, w, aa);
-            m = max(m, 1.0 - smoothstep(w * 1.5 - aa, w * 1.5 + aa, d));
+            m = max(m, 1.0 - smoothstep(w * 1.9 - aa, w * 1.9 + aa, d));
             vec2 q = abs(p);
             float tick = step(0.0165, max(q.x, q.y)) * step(max(q.x, q.y), 0.0225);
             m = max(m, line(min(q.x, q.y), w, aa) * tick);

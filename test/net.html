@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>GRAFIT: test sieci</title>
+<script type="importmap">{"imports":{"three":"../vendor/three.module.min.js"}}</script>
+<style>
+  body { margin: 0; background: #ddd; font: 13px/1.4 system-ui; }
+  #stage { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; }
+  iframe { width: 640px; height: 360px; border: 1px solid #555; background: #fff; }
+  pre { margin: 8px; white-space: pre-wrap; }
+  .bad { color: #b00; }
+</style>
+</head>
+<body>
+<!-- ?n=2 opens that many copies of the game side by side and plays the scenarios from net.js over the real room server.
+     Without n only the offline checks run. -->
+<div id="stage"></div>
+<pre id="log"></pre>
+<script type="module" src="net.js"></script>
+</body>
+</html>

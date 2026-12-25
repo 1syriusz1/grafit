@@ -19,6 +19,8 @@ export const MODES = {
 };
 const BOT_NAMES = ['Gryzak', 'Rysik', 'Gumka', 'Kleks', 'Temperówka', 'Kreskówka', 'Ekierka', 'Cyrkiel', 'Bazgroł', 'Szkicownik', 'Zszywka', 'Kalka'];
 const COUNTDOWN = 3, ROUND_END = 4.5;
+// Wounds close by themselves where people live longer than one round: fully in waves, only partly in free-for-all.
+const REGEN = { waves: { wait: 3.5, rate: 16, top: 100 }, ffa: { wait: 6, rate: 6, top: 60 } };
 const LOUD = { shot: 60, quiet: 14, step: 13 };
 
 const hitW = { t: 0, x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, box: -1, mat: '', thickness: 0 };
@@ -42,6 +44,10 @@ export function cleanLoadout(l, base) {
   return o;
 }
 export { cleanName };
+function shuffle(list) {
+  for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(rng.next() * (i + 1)), t = list[i]; list[i] = list[j]; list[j] = t; }
+  return list;
+}
 
 export class Game {
   /** ctx: { settings, renderer, audio, ui, bus, input, net, fx, projectiles, stickmen, player, viewmodel, world, materials } */
@@ -57,6 +63,7 @@ export class Game {
     this.flash = 0; this.hurtFx = 0; this.suppress = 0; this.exposure = 1; this.indoor = 0; this.probeT = 0; this.lookIndoor = 0;
     this.specId = -1; this.specT = 0; this.specYaw = 0; this.ammoShow = 0; this.hudState = {};
     this.rows = [];
+    this.judge = false; this.overtime = false; this.lastSet = ''; this.duelSets = null; this.frameDt = 0.016;
     this.projectiles.onDetonate = (type, x, y, z, owner) => { if (this.auth && this.running) this._detonate(type, x, y, z, owner, true); };
     this.fx.onShake = (x, y, z, power) => this._shakeFrom(x, y, z, power);
   }
@@ -77,8 +84,9 @@ export class Game {
     this.renderer.scene.add(this.mapGroup);
     this.renderer.bakeShadows(this.map.bounds, this.map.sun.dir);
     this.renderer.setEnvironment(this.map, this.world);
-    this.nav = null; this.mapId = id;
+    this.nav = null; this.mapId = id; this.duelSets = null; this.lastSet = '';
     this.env.pois = this.map.pois;
+    this.env.small = MAPS.some((m) => m.id === id && m.size === 'duel');
   }
   ensureNav() {
     if (!this.nav) { this.nav = new NavGrid(this.world, this.map.bounds); this.nav.build(); }
@@ -100,15 +108,16 @@ export class Game {
     for (const p of cfg.players) {
       const kind = p.id === localId ? 'local' : p.kind === 'bot' && auth ? 'bot' : 'remote';
       const a = new Actor(p.id, kind, p, this.world, this);
-      a.epoch = 0; a.human = p.kind !== 'bot'; a.link = p.link ?? -1;
+      a.epoch = 0; a.human = p.kind !== 'bot'; a.link = p.link ?? -1; a.baseSkill = clamp01(p.skill ?? 0.5);
       a.sm = this.stickmen.create({ color: p.color, name: p.name });
       a.sm.state.visible = false;
-      a.track = new Track(); a.stepMemo = 0; a.prevAction = 'none'; a.respawnT = 0; a.lastSeen = 0; a.shotBudget = 6;
-      if (kind === 'bot') a.brain = new BotBrain(a, this.env, clamp01(p.skill ?? 0.5));
+      a.track = new Track(); a.stepMemo = 0; a.prevAction = 'none'; a.respawnT = 0; a.lastSeen = 0; a.shotBudget = 6; a.airV = 0; a.meleeAt = -1;
+      if (kind === 'bot') a.brain = new BotBrain(a, this.env, a.baseSkill);
       this.actors.push(a); this.byId.set(a.id, a);
       if (kind === 'local') this.local = a;
     }
     if (this.local) this.player.attach(this.local);
+    this.judge = false; this.overtime = false;
     this.scores.clear();
     for (const a of this.actors) this.scores.set(a.team, 0);
     this.running = true; this.round = 0; this.wave = 0; this.time = 0; this.hurtFx = 0; this.flash = 0; this.suppress = 0;
@@ -128,13 +137,18 @@ export class Game {
   removePlayer(id) {
     const a = this.byId.get(id);
     if (!a) return;
-    if (a.alive && this.auth) { a.alive = false; a.sm.state.visible = false; this._checkRound(); }
-    a.gone = true; a.alive = false;
+    if (a.gone) return;
+    a.gone = true; a.alive = false; a.respawnT = 0;
     a.sm.state.visible = false;
     this.ui.toast(a.name + ' wychodzi z gry');
-    if (this.auth) this.net.broadcast({ t: 'left', id });
-    // Everyone else left: a duel against nobody ends at once.
-    if (this.auth && this.mode === 'duel' && this.phase !== 'matchEnd' && this.actors.filter((x) => !x.gone).length < 2) this._endMatch(this.local ? this.local.team : -1);
+    if (!this.auth) return;
+    this.net.broadcast({ t: 'left', id });
+    this.judge = true;
+    // Nobody left to play against: the match ends at once. Waves are won and lost by the round rules.
+    if (this.mode === 'waves' || this.phase === 'matchEnd') return;
+    let team = -1, sides = 0;
+    for (const x of this.actors) if (!x.gone && x.team !== team) { team = x.team; sides++; }
+    if (sides < 2) this._endMatch(team);
   }
 
   _beginRound() {
@@ -144,48 +158,98 @@ export class Game {
     const sp = this.map.spawns;
     this.epoch = (this.epoch + 1) & 255;
     if (this.mode === 'duel') {
-      const set = sp.duel[(this.round - 1 + Math.floor(rng.next() * sp.duel.length)) % sp.duel.length];
-      const order = [0, 1, 2, 3].sort(() => rng.next() - 0.5);
-      list.forEach((a, i) => spawns.push(this._spawnRec(a, set[order[i % 4]])));
+      const spots = this._duelSpots(Math.min(4, list.length));
+      shuffle(spots);
+      list.forEach((a, i) => spawns.push(this._spawnRec(a, spots[i % spots.length])));
     } else if (this.mode === 'teams') {
       const swap = this.round % 2 === 0;
-      const n = { 0: 0, 1: 0 };
-      for (const a of list) {
-        const pool = (a.team === 0) !== swap ? sp.a : sp.b;
-        spawns.push(this._spawnRec(a, pool[n[a.team]++ % pool.length]));
+      const pools = swap ? [sp.b, sp.a] : [sp.a, sp.b], size = [0, 0];
+      for (const a of list) size[a.team]++;
+      // Nobody should start looking down an enemy barrel: the best of a few random line-ups is used.
+      let best = pools, least = Infinity;
+      for (let k = 0; k < 120 && least > 0; k++) {
+        const p = [shuffle(pools[0].slice()), shuffle(pools[1].slice())];
+        let seen = 0;
+        for (let i = 0; i < Math.min(size[0], p[0].length); i++) for (let j = 0; j < Math.min(size[1], p[1].length); j++) if (this._facing(p[0][i], p[1][j])) seen++;
+        if (seen < least) { least = seen; best = p; }
       }
+      const n = [0, 0];
+      for (const a of list) { const p = best[a.team]; spawns.push(this._spawnRec(a, p[n[a.team]++ % p.length])); }
     } else if (this.mode === 'waves') {
       this.wave++;
-      let bots = Math.min(list.filter((a) => !a.human).length, (this.cfg.wave || 3) + Math.floor((this.wave - 1) * 1.5));
-      let h = 0;
-      const used = [];
+      const crew = this.crew = list.filter((a) => a.human).length;
+      let bots = Math.min(list.length - crew, (this.cfg.wave || 3) + Math.floor((this.wave - 1) * (0.6 + 0.3 * crew)));
+      const used = [], people = [], pool = sp.b.concat(sp.ffa, ...sp.duel);
+      // A few random places on top, so late waves neither run out of hidden corners nor get predictable.
+      for (let i = 0; i < 16 && this.nav; i++) {
+        const p = this.nav.randomPoint(rng);
+        if (p && this.world.canStand(p.x, p.y + 0.02, p.z, 0.3, 1.78)) pool.push({ x: p.x, y: p.y, z: p.z, yaw: Math.atan2(p.x, p.z) });
+      }
+      for (const a of list) if (a.human) { const s = sp.a[people.length % sp.a.length]; people.push(s); spawns.push(this._spawnRec(a, s)); }
       for (const a of list) {
-        if (a.human) { spawns.push(this._spawnRec(a, sp.a[h++ % sp.a.length])); continue; }
-        if (bots-- <= 0) continue;
-        const s = this._farSpawn(sp.b.concat(sp.ffa), sp.a, used);
+        if (a.human || bots-- <= 0) continue;
+        const s = this._farSpawn(pool, people, used);
         used.push(s);
-        if (a.brain) a.brain.skill = clamp01(0.15 + this.wave * 0.075);
+        // The chosen difficulty is where the last wave ends up; the first one is well below it.
+        if (a.brain) a.brain.skill = clamp01(a.baseSkill * (0.3 + 0.75 * clamp01((this.wave - 1) / Math.max(1, this.target - 1))));
         spawns.push(this._spawnRec(a, s));
       }
     } else {
       const used = [];
       for (const a of list) { const s = this._farSpawn(sp.ffa, used, used); used.push(s); spawns.push(this._spawnRec(a, s)); }
     }
+    this.judge = false; this.overtime = false;
     const msg = { t: 'round', n: this.round, e: this.epoch, w: this.wave, s: spawns, sc: [...this.scores], tm: this.cfg.time ?? this.rules.time };
     this.net.broadcast(msg);
     this._applyRound(msg);
   }
   _spawnRec(a, s) { return [a.id, s.x, s.y, s.z, s.yaw]; }
+  /** Could two people standing on these spots see each other? */
+  _facing(p, q) {
+    const w = this.world;
+    return w.losClear(p.x, p.y + 1.5, p.z, q.x, q.y + 1.5, q.z) || w.losClear(p.x, p.y + 1.5, p.z, q.x, q.y + 0.7, q.z) || w.losClear(p.x, p.y + 0.7, p.z, q.x, q.y + 1.5, q.z);
+  }
+  /** Far from everybody in `from`, out of their sight, and never on a spot that is already taken. */
   _farSpawn(pool, from, used) {
     let best = pool[0], bs = -Infinity;
     for (const s of pool) {
-      if (used.includes(s)) continue;
-      let near = 40;
-      for (const p of from) near = Math.min(near, Math.hypot(p.x - s.x, p.z - s.z) + Math.abs(p.y - s.y) * 2);
-      const score = near + rng.range(0, 5);
+      let near = 40, seen = 0, taken = 0;
+      for (const p of used) if (Math.hypot(p.x - s.x, p.z - s.z) + Math.abs(p.y - s.y) < 1) taken = 1;
+      for (const p of from) {
+        const d = Math.hypot(p.x - s.x, p.z - s.z) + Math.abs(p.y - s.y) * 2;
+        if (d < near) near = d;
+        if (!seen && d < 60 && this._facing(s, p)) seen = 1;
+      }
+      const score = near + rng.range(0, 5) - seen * 32 - taken * 100;
       if (score > bs) { bs = score; best = s; }
     }
     return best;
+  }
+  /** Start positions of a duel: mutually hidden and about equally far apart; never the same ones twice in a row. */
+  _duelSpots(n) {
+    if (!this.duelSets) this.duelSets = [];
+    let list = this.duelSets[n];
+    if (!list) {
+      list = this.duelSets[n] = [];
+      const all = [];
+      this.map.spawns.duel.forEach((set, k) => {
+        for (let mask = 1; mask < 1 << set.length; mask++) {
+          const pick = set.filter((_, i) => mask >> i & 1);
+          if (pick.length !== n) continue;
+          let near = Infinity, seen = 0;
+          for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+            near = Math.min(near, Math.hypot(pick[i].x - pick[j].x, pick[i].z - pick[j].z) + Math.abs(pick[i].y - pick[j].y) * 2);
+            if (this._facing(pick[i], pick[j])) seen++;
+          }
+          all.push({ key: k + ':' + mask, pick, near, seen });
+        }
+      });
+      const least = Math.min(...all.map((q) => q.seen)), hidden = all.filter((q) => q.seen === least), far = Math.max(...hidden.map((q) => q.near));
+      for (const q of hidden) if (q.near >= far * 0.62) list.push(q);
+    }
+    const other = list.filter((q) => q.key !== this.lastSet), q = rng.pick(other.length ? other : list);
+    this.lastSet = q.key;
+    return q.pick.slice();
   }
 
   _applyRound(m) {
@@ -218,10 +282,12 @@ export class Game {
     if (!this.rules.rounds) { a.protect = 1.5; if (this.phase === 'live') a.frozen = false; }
     a.sm.respawn(); this._pose(a);
     if (a.brain && a.brain.reset) a.brain.reset();
-    if (a === this.local) { this.player.onSpawn(); this.hurtFx = 0; this.specId = -1; this.ui.death(null); }
+    if (a === this.local) { this.player.onSpawn(); this.hurtFx = 0; this.flash = 0; this.suppress = 0; this.specId = -1; this.ui.death(null); }
   }
 
+  /** Runs once per frame after a death, so two people who fall in the same instant share the round. */
   _checkRound() {
+    this.judge = false;
     if (!this.auth || this.phase !== 'live' || !this.rules.rounds) return;
     if (this.mode === 'waves') {
       const humans = this.actors.some((a) => a.alive && a.human), bots = this.actors.some((a) => a.alive && !a.human);
@@ -229,15 +295,19 @@ export class Game {
       else if (!bots) { this.scores.set(0, this.wave); if (this.wave >= this.target) this._endMatch(0); else this._endRound(0); }
       return;
     }
-    let team = -1, teams = 0;
-    for (const a of this.actors) if (a.alive && a.team !== team) { if (teams === 0 || !this.actors.some((x) => x.alive && x.team === a.team && x.id < a.id)) teams++; team = a.team; }
-    if (teams <= 1) this._endRound(teams === 1 ? team : -1);
+    let team = -1;
+    for (const a of this.actors) {
+      if (!a.alive || a.team === team) continue;
+      if (team >= 0) return;                 // two sides still standing
+      team = a.team;
+    }
+    this._endRound(team);
   }
-  _endRound(team) {
+  _endRound(team, late = false) {
     if (this.phase !== 'live') return;
     if (team >= 0 && this.mode !== 'waves') this.scores.set(team, (this.scores.get(team) || 0) + 1);
     if (team >= 0 && this.mode !== 'waves' && this.scores.get(team) >= this.target) { this._endMatch(team); return; }
-    const msg = { t: 'rend', w: team, sc: [...this.scores] };
+    const msg = { t: 'rend', w: team, sc: [...this.scores], l: late ? 1 : 0 };
     this.net.broadcast(msg); this._applyRoundEnd(msg);
   }
   _applyRoundEnd(m) {
@@ -246,10 +316,12 @@ export class Game {
     if (this.attract) return;
     const won = this.local && m.w === this.local.team;
     const waves = this.mode === 'waves';
-    this.ui.roundEnd({ winner: this._teamInfo(m.w), me: won, title: waves ? `Fala ${this.wave} odparta` : m.w < 0 ? 'Remis' : '', scores: waves ? null : this._teamRows(), next: ROUND_END, final: false });
+    const sub = !m.l ? '' : m.w < 0 ? 'Koniec czasu, nikt nie ma przewagi.' : this.mode === 'teams' ? 'Koniec czasu. Decyduje liczba ocalałych.' : 'Koniec czasu. Decyduje zdrowie.';
+    this.ui.roundEnd({ winner: this._teamInfo(m.w), me: won, title: waves ? `Fala ${this.wave} odparta` : m.w < 0 ? 'Remis' : '', sub, scores: waves ? null : this._teamRows(), next: ROUND_END, final: false });
     this.audio.jingle(m.w < 0 ? 'draw' : won ? 'win' : 'lose');
   }
   _endMatch(team) {
+    if (this.phase === 'matchEnd') return;
     const msg = { t: 'mend', w: team, sc: [...this.scores], st: this.actors.map((a) => [a.id, a.stats.kills, a.stats.deaths, Math.round(a.stats.dmg)]) };
     this.net.broadcast(msg); this._applyMatchEnd(msg);
   }
@@ -266,7 +338,7 @@ export class Game {
       title: waves ? (won ? 'Wszystkie fale odparte' : `Koniec na fali ${this.wave}`) : '',
       sub: this.net.role === 'client' ? 'Rewanż włącza gospodarz.' : '',
     });
-    this.audio.jingle(won ? 'victory' : 'defeat');
+    this.audio.jingle(won ? 'victory' : m.w < 0 ? 'draw' : 'defeat');
   }
   _teamInfo(t) {
     if (t < 0) return null;
@@ -296,8 +368,9 @@ export class Game {
   // ------------------------------------------------------------------ frame
   update(dt, controls) {
     if (!this.running) return;
-    this.time += dt; this.env.time = this.time;
+    this.time += dt; this.env.time = this.time; this.frameDt = dt;
     this._phases(dt);
+    if (!this.running) return;
     const me = this.local;
     if (me) {
       if (me.alive) this.player.readInput(dt, controls && this.phase !== 'matchEnd');
@@ -310,13 +383,18 @@ export class Game {
       else {
         if (a.brain && a.alive) {
           a.brain.think(dt);
+          // Between rounds nobody shoots; after the match everyone lowers the gun and stops.
+          if (this.phase !== 'live') { a.cmd.fire = a.cmd.melee = a.cmd.throwing = false; if (this.phase === 'matchEnd') { a.cmd.mx = a.cmd.mz = 0; a.cmd.ads = a.cmd.sprint = a.cmd.jump = false; } }
           if (a.blind > 0.3) { a.cmd.fire = a.cmd.fire && rng.next() < 0.3; a.cmd.yaw += rng.range(-2, 2) * dt; }
         }
         // Long frames are cut so nothing tunnels and automatic fire stays even.
         const n = Math.max(1, Math.ceil(dt / 0.0168));
         for (let k = 0; k < n; k++) { a.step(dt / n); a.cmd.reload = false; a.cmd.slot = 0; a.cmd.melee = false; a.cmd.throwing = false; }
-        if (a.body.y < this.map.bounds.min[1] - 6 && a.alive && this.auth) this._damage(a, 999, a, 'fall', false, 'torso', 0, -1, 0);
       }
+      if (this.auth && a.alive) {
+        if (a.body.y < this.map.bounds.min[1] - 6) this._lost(a);
+        this._heal(a, dt);
+      } else if (a === this.local && a.alive) this._heal(a, dt);
       this._pose(a);
       if (!a.alive && a.respawnT > 0 && this.auth && this.phase === 'live') {
         a.respawnT -= dt;
@@ -324,6 +402,7 @@ export class Game {
       }
     }
     this.projectiles.update(dt);
+    if (this.judge) this._checkRound();
     this._camera(dt);
     const cam = this.renderer.camera;
     this.stickmen.update(dt, cam.position.x, cam.position.y, cam.position.z);
@@ -338,6 +417,7 @@ export class Game {
       if (this.phaseT <= 0) {
         this.phase = 'live';
         for (const a of this.actors) a.frozen = false;
+        this.judge = true;                    // somebody may have left during the countdown
         if (!this.attract) this.audio.ui('go');
       }
     } else if (this.phase === 'live') {
@@ -345,7 +425,7 @@ export class Game {
         this.timer -= dt;
         if (this.timer <= 0) {
           this.timer = 0;
-          if (this.auth) { if (this.rules.rounds) this._endRound(this._timeWinner()); else this._endMatch(this._leader()); }
+          if (this.auth) { if (this.rules.rounds) this._endRound(this._timeWinner(), true); else this._timeUp(); }
         }
       }
     } else if (this.phase === 'roundEnd') {
@@ -356,12 +436,42 @@ export class Game {
       if (this.phaseT <= 0) { for (const k of this.scores.keys()) this.scores.set(k, 0); this._beginRound(); }
     }
   }
-  /** When the clock runs out in a team round the side with more people standing takes it. */
+  /** When the clock runs out the side with more people standing takes the round; in a duel the healthier one. */
   _timeWinner() {
-    if (this.mode !== 'teams') return -1;
+    if (this.mode !== 'teams') {
+      let best = null, tie = false;
+      for (const a of this.actors) {
+        if (!a.alive) continue;
+        if (!best || a.hp > best.hp) { best = a; tie = false; } else if (a.hp === best.hp) tie = true;
+      }
+      return best && !tie ? best.team : -1;
+    }
     let n = 0;
     for (const a of this.actors) if (a.alive) n += a.team === 0 ? 1 : -1;
     return n > 0 ? 0 : n < 0 ? 1 : -1;
+  }
+  /** Free-for-all: a tie at the top goes into sudden death. */
+  _timeUp() {
+    const w = this._leader();
+    if (w >= 0) { this._endMatch(w); return; }
+    const msg = { t: 'over' };
+    this.net.broadcast(msg); this._applyOvertime();
+  }
+  _applyOvertime() {
+    this.overtime = true; this.timer = 0;
+    if (!this.attract) { this.ui.message('Dogrywka', 'Kto pierwszy obejmie prowadzenie, wygrywa.', 2600); this.audio.jingle('round'); }
+  }
+  /** Host and owner run the same rule, so nothing has to be sent for it. */
+  _heal(a, dt) {
+    const r = REGEN[this.mode];
+    if (!r || a.hp >= r.top || a.sinceHurt < r.wait || this.phase !== 'live' || (this.mode === 'waves' && !a.human)) return;
+    a.hp = Math.min(r.top, a.hp + dt * r.rate);
+  }
+  /** Fell out of the world, whatever the reason. */
+  _lost(a) {
+    if (this.phase === 'live') { a.protect = 0; this._damage(a, 999, a, 'fall', false, 'torso', 0, -1, 0); return; }
+    const s = this._farSpawn(this.map.spawns.ffa, [], []);
+    a.body.x = s.x; a.body.y = s.y; a.body.z = s.z; a.body.vy = 0;
   }
   _leader() {
     let best = null, tie = false;
@@ -392,6 +502,8 @@ export class Game {
 
   // ------------------------------------------------------------------ remote puppets
   _remote(a, dt) {
+    if (a.protect > 0) a.protect -= dt;
+    a.sinceHurt += dt;
     const m = a.track.sample(performance.now(), pose);
     if (!m || !a.alive) return;
     const b = a.body, was = b.grounded;
@@ -415,7 +527,8 @@ export class Game {
       const stride = sp / (1.35 + 0.28 * sp);
       if (a.stepMemo >= stride) { a.stepMemo -= stride; this.onStep(a, clamp01((sp - 0.6) / 5) * (1 - 0.55 * a.crouch)); }
     }
-    if (b.grounded && !was) this.onLand(a, 3.2);
+    if (!b.grounded) a.airV = Math.max(a.airV, -b.vy);
+    else { if (!was) this.onLand(a, Math.max(1.5, a.airV)); a.airV = 0; }
     // Fire-rate allowance for claims coming from this player.
     a.shotBudget = Math.min(8, a.shotBudget + dt * a.weapon.def.rpm / 60 * 1.25);
   }
@@ -478,6 +591,7 @@ export class Game {
   }
 
   onThrowRelease(a, type) {
+    a.protect = 0;
     a.eye(eye);
     dirFromAngles(a.yaw, a.pitch, _d);
     _o.set(eye.x + _d.x * 0.35, eye.y + _d.y * 0.35 + 0.05, eye.z + _d.z * 0.35);
@@ -504,7 +618,8 @@ export class Game {
       // The drawn muzzle is where the round leaves; the aim comes from the shooter's angles.
       dirFromAngles(a.yaw + a.recoilY, a.pitch + a.recoilP, _d);
       if (!Number.isFinite(_o.x) || !this.world.losClear(eye.x, eye.y, eye.z, _o.x, _o.y, _o.z)) _o.set(eye.x, eye.y, eye.z);
-      _v.set(eye.x + _d.x * 12, eye.y + _d.y * 12, eye.z + _d.z * 12);
+      const at = a.brain && a.brain.target ? clamp(a.brain.target.dist, 1.2, 40) : 12;
+      _v.set(eye.x + _d.x * at, eye.y + _d.y * at, eye.z + _d.z * at);
       _d.copy(_v).sub(_o).normalize();
     }
     a.protect = 0;
@@ -561,9 +676,13 @@ export class Game {
         if (along < -1.3 || along > bt + 1.3) continue;
         const px = mx - dx * along, py = my - dy * along, pz = mz - dz * along;
         if (px * px + py * py + pz * pz > 1.7) continue;
-        if (t.sm.raycast(x, y, z, dx, dy, dz, bt, hitA) && hitA.t < bt) { bt = hitA.t; who = t; part = hitA.part; }
+        // The local player's own figure is not posed while alive, so the body itself is tested.
+        if ((t === this.local ? t : t.sm).raycast(x, y, z, dx, dy, dz, bt, hitA) && hitA.t < bt) { bt = hitA.t; who = t; part = hitA.part; }
       }
-      if (!own && this.local && this.local.alive && leg === 0 && index === 0) this._nearMiss(x, y, z, dx, dy, dz, bt, a);
+      if (leg === 0 && index === 0) {
+        if (!own && this.local && this.local.alive) this._nearMiss(x, y, z, dx, dy, dz, bt, a);
+        if (this.auth) this._pressure(x, y, z, dx, dy, dz, bt, a);
+      }
       travelled += bt; x += dx * bt; y += dy * bt; z += dz * bt;
       ex = x; ey = y; ez = z;
       if (who) {
@@ -605,8 +724,21 @@ export class Game {
     this.player.addTrauma(0.12 * (1 - d / 2));
   }
 
+  /** Bots duck away from rounds that pass close by. */
+  _pressure(x, y, z, dx, dy, dz, max, from) {
+    for (let i = 0; i < this.actors.length; i++) {
+      const t = this.actors[i];
+      if (!t.brain || !t.alive || t.team === from.team) continue;
+      const mx = t.body.x - x, my = t.eyeY() - 0.2 - y, mz = t.body.z - z, k = mx * dx + my * dy + mz * dz;
+      if (k < 1 || k > max + 1) continue;
+      const d = Math.hypot(mx - dx * k, my - dy * k, mz - dz * k);
+      if (d < 1.1) t.brain.suppressed(0.3 * (1.1 - d), from);
+    }
+  }
+
   // ------------------------------------------------------------------ damage
   _claim(from, to, dmg, weapon, head, part, dx, dy, dz) {
+    if (this.phase !== 'live' || to.protect > 0) return;
     if (from === this.local) { this.ui.hitmark(false, head); this.audio.hitmark(false); }
     if (this.auth) this._damage(to, dmg, from, weapon, head, part, dx, dy, dz);
     else if (from === this.local) this.net.send(0, { t: 'hit', v: to.id, a: Math.round(dmg * 10) / 10, w: weapon, h: head ? 1 : 0, p: part, d: [dx, dy, dz] });
@@ -615,6 +747,8 @@ export class Game {
   _damage(t, dmg, from, weapon, head, part, dx, dy, dz) {
     if (!t.alive || (this.phase !== 'live' && weapon !== 'fall') || t.protect > 0) return;
     if (from !== t && from.team === t.team) return;
+    // One against a crowd: in waves people are tougher than the bots, a little less so with every wave.
+    if (this.mode === 'waves' && t.human && from !== t) dmg *= (this.crew > 1 ? 0.38 : 0.22) + 0.34 * clamp01((this.wave - 1) / Math.max(1, this.target - 1));
     const real = Math.min(t.hp, dmg);
     t.hp -= dmg;
     if (from !== t) from.stats.dmg += real;
@@ -632,7 +766,8 @@ export class Game {
         t.respawnT = this.rules.respawn;
         this.scores.set(from.team, from.stats.kills);
         if (from.stats.kills >= this.target) this._endMatch(from.team);
-      } else this._checkRound();
+        else if (this.overtime) { const w = this._leader(); if (w >= 0) this._endMatch(w); }
+      } else this.judge = true;
     }
   }
 
@@ -670,8 +805,10 @@ export class Game {
       this.ui.death({
         killer: self ? null : { name: from.name, color: from.color }, weapon, head: !!m.h,
         dist: self ? 0 : Math.hypot(from.body.x - t.body.x, from.body.y - t.body.y, from.body.z - t.body.z),
-        next: this.rules.respawn ? `Wracasz za ${this.rules.respawn} s` : 'Wracasz w następnej rundzie',
+        next: this.rules.respawn ? `Wracasz za ${this.rules.respawn} s` : this.mode === 'waves' ? 'Wracasz, gdy reszta odeprze falę' : 'Wracasz w następnej rundzie',
       });
+      // The first thing to watch afterwards is whoever did it.
+      if (!self && from.alive && this.mode !== 'teams' && this.mode !== 'waves') this.specId = from.id;
     }
   }
 
@@ -816,8 +953,6 @@ export class Game {
     this.hurtFx = Math.max(low * 0.45, this.hurtFx - dt * 0.7);
     if (me && me.alive) {
       this.audio.heartbeat(low); this.audio.breathing(clamp01((0.75 - me.stamina) * 1.4));
-      // Wounds close slowly after a quiet moment, never fully.
-      if (this.auth && this.mode === 'waves' && me.sinceHurt > 6 && me.hp < 60) me.hp = Math.min(60, me.hp + dt * 6);
     }
     this.ammoShow = Math.max(0, this.ammoShow - dt);
   }
@@ -825,7 +960,7 @@ export class Game {
   fillFx(fx) {
     const p = this.player, me = this.local;
     fx.time = this.time; fx.exposure = this.exposure; fx.flash = this.flash; fx.hurt = this.hurtFx;
-    fx.dead = damp(fx.dead || 0, me && !me.alive && this.specT > 0 ? 1 : 0, 3, 0.016);
+    fx.dead = damp(fx.dead || 0, me && !me.alive && this.specT > 0 ? 1 : 0, 3, this.frameDt);
     fx.suppress = this.suppress; fx.aim = me && me.alive ? me.ads : 0; fx.scope = p.scope;
     fx.camYawVel = p.camYawVel; fx.camPitchVel = p.camPitchVel;
     const inBody = me && (me.alive || this.specT > 0);
@@ -842,14 +977,16 @@ export class Game {
     h.throwable = me.throwable.type; h.throwCount = me.throwable.count;
     h.timer = this.phase === 'countdown' ? Math.ceil(this.phaseT) : this.timer > 0 ? Math.ceil(this.timer) : -1;
     h.round = this.mode === 'ffa' ? '' : this.mode === 'waves' ? (this.waveText === this.wave ? this.waveLabel : (this.waveText = this.wave, this.waveLabel = 'Fala ' + this.wave)) : this.round;
-    let up = 0;
-    for (let i = 0; i < this.actors.length; i++) if (this.actors[i].alive) up++;
-    h.alive = this.actors.length > 2 ? up : 0;
+    const waves = this.mode === 'waves';
+    let up = 0, foes = 0;
+    for (let i = 0; i < this.actors.length; i++) if (this.actors[i].alive) { up++; if (this.actors[i].team !== me.team) foes++; }
+    h.alive = this.actors.length > 2 && !waves ? up : 0;
     h.scores = this._hudScores();
-    h.spectating = !me.alive && this.specId >= 0 ? this.byId.get(this.specId)?.name || '' : '';
+    h.spectating = !me.alive && this.specT <= 0 && this.specId >= 0 ? this.byId.get(this.specId)?.name || '' : '';
     h.respawn = me.respawnT > 0 ? Math.ceil(me.respawnT) : 0;
     h.stamina = me.stamina; h.rec = true; h.reloading = w.state === 'reload'; h.ping = me.stats.ping; h.flashAlpha = this.flash;
-    h.objective = '';
+    if (waves && foes !== this.foesShown) { this.foesShown = foes; this.foesText = foes ? 'Zostało wrogów: ' + foes : ''; }
+    h.objective = waves ? this.foesText : this.overtime ? 'Dogrywka' : '';
     return h;
   }
   /** Rebuilt only when something in it changed. */
@@ -913,13 +1050,16 @@ export class Game {
         if (!t || !a.alive || !vec(m.d) || !Number.isFinite(m.a) || !PART.includes(m.p)) return true;
         const melee = m.w === MELEE.id;
         const dist = Math.hypot(t.body.x - a.body.x, t.body.z - a.body.z);
-        if (melee ? dist > 3 : !def || a.claimW !== m.w || !(a.claims-- > 0)) return true;
+        if (melee) {
+          if (dist > 3 || this.time - a.meleeAt < MELEE.time * 0.7) return true;
+          a.meleeAt = this.time;
+        } else if (!def || a.claimW !== m.w || !(a.claims-- > 0)) return true;
         const cap = melee ? MELEE.dmg * MELEE.backMul : def.dmg * def.pellets * def.headMul;
         this._damage(t, clamp(m.a, 0, cap), a, m.w, !!m.h, m.p, m.d[0], m.d[1], m.d[2]);
       } else if (m.t === 'throw') {
         if (!a.alive || !THROWABLES[m.k] || !vec(m.o) || !vec(m.v) || a.throwable.count <= 0) return true;
         if (Math.hypot(...m.v) > 24 || Math.hypot(m.o[0] - a.body.x, m.o[2] - a.body.z) > 4) return true;
-        a.throwable.count--; m.i = a.id;
+        a.throwable.count--; a.protect = 0; m.i = a.id;
         this.net.broadcast(m, link);
         this._remoteThrow(m);
       } else return false;
@@ -929,6 +1069,7 @@ export class Game {
       case 'round': this._applyRound(m); break;
       case 'spawn': this._spawnActor(m.s, m.e); break;
       case 'rend': this._applyRoundEnd(m); break;
+      case 'over': this._applyOvertime(); break;
       case 'mend': this._applyMatchEnd(m); break;
       case 'fire': { const a = this.byId.get(m.i); if (a && a !== this.local && WEAPONS[m.w]) this._remoteFire(a, m); break; }
       case 'throw': if (m.i !== this.local?.id) this._remoteThrow(m); break;
@@ -958,7 +1099,7 @@ export function makePlayers(mode, humans, botCount, skill, baseLoadout) {
   const out = [];
   humans.forEach((h, i) => out.push({ id: i, name: cleanName(h.name), kind: 'human', link: h.link ?? -1, loadout: cleanLoadout(h.loadout, baseLoadout) }));
   const prim = WEAPON_IDS.filter((w) => WEAPONS[w].slot === 1 && WEAPONS[w].cls !== 'sniper'), sec = WEAPON_IDS.filter((w) => WEAPONS[w].slot === 2);
-  const names = BOT_NAMES.slice().sort(() => rng.next() - 0.5);
+  const names = shuffle(BOT_NAMES.slice());
   for (let i = 0; i < botCount; i++) {
     const primary = rng.pick(prim);
     out.push({

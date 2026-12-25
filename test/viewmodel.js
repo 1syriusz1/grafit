@@ -83,7 +83,7 @@ function camera() {
   R.viewRoot.position.set(0, 0, 0); R.viewRoot.quaternion.identity();
   if (orbit) {
     // Looks at the hands from outside: the view model itself is turned in front of the lens.
-    const o = orbit, e = new THREE.Euler(o.pitch || 0, o.yaw || 0, 0, 'XYZ'), t = new THREE.Vector3(...(o.at || [0.05, -0.15, -0.4]));
+    const o = orbit, e = new THREE.Euler(o.pitch || 0, o.yaw || 0, 0, 'XYZ'), t = o.at === 'L' || o.at === 'R' ? vm[o.at].p.clone() : new THREE.Vector3(...(o.at || [0.05, -0.15, -0.4]));
     R.viewRoot.quaternion.setFromEuler(e);
     R.viewRoot.position.copy(t).applyQuaternion(R.viewRoot.quaternion).negate(); R.viewRoot.position.z -= o.dist || 0.6;
     c.fov = o.fov || 45;
@@ -112,7 +112,7 @@ const ACT = {
   none: (o) => o.dur || 1,
 };
 const T = window.T = {
-  R, THREE, vm, errors, log, p, F, settings, step, run, equip, WEAPONS, WEAPON_IDS,
+  R, THREE, vm, errors, draw, size, log, p, F, settings, step, run, equip, WEAPONS, WEAPON_IDS,
   set(o) { Object.assign(p, o); },
   orbit(o) { orbit = o; },
   one(o = {}) {

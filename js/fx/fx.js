@@ -446,6 +446,8 @@ vec4 ink(vec2 uv, vec4 color, vec4 data) {
 }`;
 // data: x = head of the tracer (share of its path), y = seed, z = length in metres, w = 0 tracer, 1 spark, 2 ink drop
 const STREAK_GLSL = /* glsl */`
+uniform vec3 uCamPos;
+uniform float uPixel;
 vec4 ink(vec2 uv, vec4 color, vec4 data) {
   float v = abs(uv.y * 2.0 - 1.0);
   vec4 o;
@@ -462,11 +464,13 @@ vec4 ink(vec2 uv, vec4 color, vec4 data) {
   float pencil = noiseTex(vec2(m * 0.045 + data.y * 7.0, data.y)).x;
   float dash = smoothstep(0.40, 0.47, pencil + hot * 0.45);
   float rest = back < 0.0 ? 0.0 : 0.62 * smoothstep(0.46, 0.52, noiseTex(vec2(m * 0.08 + data.y * 3.0, data.y + 0.4)).x);
-  float w = 0.55 + 0.45 * sqrt(hot);
-  float k = 1.0 - smoothstep(w - 0.3, w, v);
+  // A pencil line stays a line: where the round passes close to the eye it does not swell into a beam.
+  float slim = min(1.0, 8.0 * uPixel * distance(vW, uCamPos) / 0.028);
+  float w = (0.55 + 0.45 * sqrt(hot)) * slim;
+  float k = 1.0 - smoothstep(w - 0.3 * slim, w, v);
   float a = max(dash * hot, rest) * k * smoothstep(0.35, 1.6, m);
   vec3 c = mix(vec3(0.30, 0.29, 0.31), color.rgb, smoothstep(0.05, 0.5, hot));
-  o = vec4(mix(c, vec3(1.0, 0.97, 0.84), smoothstep(0.7, 1.0, hot) * (1.0 - smoothstep(0.0, 0.5, v))), a * color.a);
+  o = vec4(mix(c, vec3(1.0, 0.97, 0.84), smoothstep(0.7, 1.0, hot) * (1.0 - smoothstep(0.0, 0.5, v / slim))), a * color.a);
   }
   return o;
 }`;
@@ -898,22 +902,24 @@ export class FX {
 
   muzzle(pos, dir, size = 1, own = false) {
     const x = pos.x, y = pos.y, z = pos.z, dx = dir.x, dy = dir.y, dz = dir.z;
-    const quiet = size < 0.5, s = (quiet ? 0.16 : own ? 0.27 : 0.42) * Math.sqrt(size) * rr(0.85, 1.18);
+    const quiet = size < 0.5, far = own ? 0 : Math.hypot(x - this.cam[0], y - this.cam[1], z - this.cam[2]);
+    // Somebody else's flash is what gives him away: it is drawn bigger the further off it is, and one drawing longer.
+    const s = (quiet ? 0.16 : own ? 0.27 : 0.44 * clamp(far / 6, 1, 2.6)) * Math.sqrt(size) * rr(0.85, 1.18), hold = own || quiet ? 1 : 1.5;
     // Any vector across the bore, then a random angle around it.
     const l = Math.hypot(dx, dz) || 1, ux = -dz / l, uz = dx / l, wx = -uz * dy, wy = uz * dx - ux * dz, wz = ux * dy;
     let o;
     if (!quiet) {
-      o = this._spawn(M_FLASH, A.BURST + (rnd() * 4 | 0), x + dx * 0.03, y + dy * 0.03, z + dz * 0.03, 0, 0, 0, 0.031, s, s * 1.12);
+      o = this._spawn(M_FLASH, A.BURST + (rnd() * 4 | 0), x + dx * 0.03, y + dy * 0.03, z + dz * 0.03, 0, 0, 0, 0.031 * hold, s, s * 1.12);
       this._tint(o, 1, rr(0.66, 0.80), rr(0.20, 0.34));
       const n = rnd() < 0.45 ? 2 : 1, a0 = rnd() * TAU;
       for (let i = 0; i < n; i++) {
         const a = a0 + i * rr(1.9, 3.4), c = Math.cos(a), e = Math.sin(a), f = rr(0.25, 0.7), q = 1 / Math.hypot(1, f), len = s * rr(0.5, 0.9);
-        o = this._spawn(M_JET, A.TONGUE + (rnd() * 2 | 0), x, y, z, (ux * c + wx * e + dx * f) * q, (wy * e + dy * f) * q, (uz * c + wz * e + dz * f) * q, 0.026, len, len);
+        o = this._spawn(M_JET, A.TONGUE + (rnd() * 2 | 0), x, y, z, (ux * c + wx * e + dx * f) * q, (wy * e + dy * f) * q, (uz * c + wz * e + dz * f) * q, 0.026 * hold, len, len);
         this._tint(o, 1, rr(0.55, 0.7), rr(0.16, 0.28)); this.P[o + ASP] = rr(0.34, 0.5);
       }
     }
     const len = s * rr(1.0, 1.6);
-    o = this._spawn(M_JET, A.TONGUE + (rnd() * 2 | 0), x, y, z, dx, dy, dz, 0.03, len, len * 1.15);
+    o = this._spawn(M_JET, A.TONGUE + (rnd() * 2 | 0), x, y, z, dx, dy, dz, 0.03 * hold, len, len * 1.15);
     this._tint(o, 1, rr(0.62, 0.78), rr(0.2, 0.3), quiet ? 0.7 : 1); this.P[o + ASP] = rr(0.36, 0.56);
     if (this.renderer) {
       const k = quiet ? 0.45 : 1;
@@ -959,7 +965,7 @@ export class FX {
     // Dust: one slow lump that stays, one jet along the normal.
     let n = this._few(2.2 * k);
     for (let i = 0; i < n; i++) {
-      const v = i ? rr(1.6, 3.4) : rr(0.5, 1.1), s = (0.09 + 0.05 * i) * k * m.puff;
+      const v = i ? rr(1.6, 3.4) : rr(0.5, 1.1), s = (0.115 + 0.055 * i) * k * m.puff;
       this._dust(x + nx * 0.03, y + ny * 0.03, z + nz * 0.03, nx * v + rr(-0.5, 0.5), ny * v + rr(-0.1, 0.6), nz * v + rr(-0.5, 0.5),
         rr(0.38, 0.75) * (0.7 + 0.3 * m.puff), s, s * rr(2.6, 4.2), m.dust, 0.92);
     }
@@ -985,6 +991,10 @@ export class FX {
     } else if (w && (mat === 'glass' || mat === 'tile')) {
       const o = this._spawn(M_MARK, A.PING, x + nx * 0.02, y + ny * 0.02, z + nz * 0.02, 0, 0, 0, 0.08, 0.12 * k, 0.24 * k);
       this._tint(o, 0.6, 0.66, 0.7, 0.8);
+    } else if (mat !== 'carpet') {
+      // The knock itself: a few hard pencil ticks round the hole, gone after three drawings.
+      const o = this._spawn(M_MARK, A.PING, x + nx * 0.04, y + ny * 0.04, z + nz * 0.04, 0, 0, 0, 0.085, 0.13 * k, 0.36 * k);
+      this._tint(o, 0.36, 0.34, 0.34, mat === 'dirt' ? 0.55 : 0.85);
     }
   }
 
@@ -1667,6 +1677,11 @@ export class FX {
       }
       if (a < 0.02) continue;
       l.pos[q + 3] = t[o + 9];
+      if (type === T_DROP) {
+        // A drop on its way past the lens is a streak, not a curtain.
+        const near = Math.abs(t[o + 1] - c[0]) + Math.abs(t[o + 2] - c[1]) + Math.abs(t[o + 3] - c[2]);
+        if (near < 1.2) l.pos[q + 3] *= Math.max(0.3, near / 1.2);
+      }
       l.col[q] = t[o + 10]; l.col[q + 1] = t[o + 11]; l.col[q + 2] = t[o + 12]; l.col[q + 3] = a;
       l.dat[q + 1] = t[o + 14]; l.dat[q + 3] = type;
       n++;

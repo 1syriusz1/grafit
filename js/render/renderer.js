@@ -1,5 +1,6 @@
-// GRAFIT renderer: one G-buffer pass at a dynamic resolution, then one fullscreen pass that inks the outlines,
-// lays everything on paper and looks at it through the chest camera.
+// GRAFIT renderer: one G-buffer pass at a dynamic resolution, a tracing pass that finds the outlines and the contact
+// shade at the same resolution, then one fullscreen pass that inks the lines, lays everything on paper and looks at
+// it through the chest camera. On 'high' the drawing is finer than the canvas (scale up to 1.4) when the GPU allows.
 //
 // Beyond the contract (docs/ARCHITECTURE.md):
 //   setEnvironment(map, world)   sun strength, ambient, lamps and a baked light volume from MapData. Call after
@@ -8,6 +9,7 @@
 //   project(x, y, z, out)        world point -> CSS pixels through the lens; out = {x, y, visible}.
 //   tier                         the quality in force: 0 low, 1 medium, 2 high ('auto' picks and lowers it).
 //   fixedScale                   > 0 pins the internal resolution (screenshots, tests); 0 = automatic.
+//   scale / stats.scale          internal resolution relative to the canvas, 0.5 .. 1.4.
 //   lost                         true while the WebGL context is lost (render() does nothing then).
 // Layers: 0 normal; enable layer 2 on moving meshes that should drop a sun shadow on 'high'.
 // The caller owns camera.position/quaternion/fov; aspect and projection are refreshed here.
@@ -29,12 +31,156 @@ const DYN_SIZE = 1024;
 const DYN_SPAN = 26;             // metres covered by the moving shadow map
 
 // dpr: cap of the output pixel ratio; pixels: cap of the canvas size; hatch: stroke size; taps: static shadow taps.
+// ss: the drawing may be rendered this much finer than the canvas, up to 'inner' pixels; ao: samples of contact shade.
 const TIERS = [
-  { dpr: 1, hatch: 1.7, taps: 1, dyn: false, minPx: 1.35, aniso: 1, pixels: 1.05e6 },
-  { dpr: 1.25, hatch: 1.12, taps: 1, dyn: false, minPx: 1.5, aniso: 2, pixels: 2.6e6 },
-  { dpr: 1.5, hatch: 1.0, taps: 4, dyn: true, minPx: 1.5, aniso: 4, pixels: 4.2e6 },
+  { dpr: 1, hatch: 1.4, taps: 1, dyn: false, minPx: 1.35, aniso: 1, pixels: 0.9216e6, ss: 1, inner: 0.9216e6, ao: 0 },
+  { dpr: 1.25, hatch: 1.12, taps: 1, dyn: false, minPx: 1.5, aniso: 2, pixels: 2.6e6, ss: 1, inner: 2.6e6, ao: 4 },
+  { dpr: 1.5, hatch: 1.0, taps: 4, dyn: true, minPx: 1.5, aniso: 4, pixels: 4.2e6, ss: 1.4, inner: 6.4e6, ao: 8 },
 ];
+// Rough cost of the next tier up compared with this one at full resolution: what 'auto' expects before it climbs.
+const CLIMB_COST = [3.2, 1.7];
 const TIER_NAMES = { low: 0, medium: 1, high: 2 };
+
+// ------------------------------------------------------------------------------------------- pencil pass
+
+// Finds the outlines once per internal pixel and leaves a soft field that the final pass can cut anywhere between
+// thin and bold, so lines stay smooth however the hand wobbles.
+//   r  line field: 1 on a contour, falling to 0 over about a texel; weaker for creases than for silhouettes
+//   g  contact shade: how much nearby geometry closes this spot in
+//   b  share of the neighbourhood that belongs to a figure      a  share that is open sky
+const EDGE_FRAG = /* glsl */`
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+out vec4 oOut;
+uniform sampler2D tNormal;
+uniform sampler2D tDepth;
+uniform ivec2 uSize;      // used part of the targets in texels
+uniform vec2 uInvZ;
+uniform vec3 uRayX;
+uniform vec3 uRayY;
+uniform vec3 uRayZ;
+uniform vec2 uAo;         // radius in metres, texels per metre at a distance of 1 m
+
+ivec2 ip;
+vec4 surface(int x, int y) {
+  vec4 a = texelFetch(tNormal, clamp(ip + ivec2(x, y), ivec2(0), uSize - 1), 0);
+  a.xyz = a.xyz * 2.0 - 1.0;
+  return a;
+}
+float depthAt(ivec2 p) { return texelFetch(tDepth, clamp(p, ivec2(0), uSize - 1), 0).r; }
+float invZ(int x, int y) { return max(uInvZ.x - uInvZ.y * depthAt(ip + ivec2(x, y)), 1e-4); }
+
+/** 1 between two objects, about two thirds across a fold of the same one. */
+float parts(vec4 a, vec4 b) {
+  float la = dot(a.xyz, a.xyz), lb = dot(b.xyz, b.xyz);
+  float fold = smoothstep(0.13, 0.42, 1.0 - dot(a.xyz, b.xyz) * inversesqrt(la * lb + 1e-5)) * 0.68 * step(0.05, min(la, lb));
+  return max(fold, step(0.002, abs(a.w - b.w) + step(0.13, abs(la - lb))));
+}
+float isFigure(vec4 a) { float l = dot(a.xyz, a.xyz); return step(0.12, l) * step(l, 0.40); }
+float isVoid(vec4 a) { return 1.0 - step(0.05, dot(a.xyz, a.xyz)); }
+
+/** Cosine between the line of sight and the normal: 1 seen square on, 0 seen edge-on. */
+float facing(vec3 n) {
+  vec2 q = gl_FragCoord.xy * 2.0 / vec2(uSize) - 1.0;
+  vec3 r = uRayZ + uRayX * q.x + uRayY * q.y;
+  return abs(dot(n, r)) * inversesqrt(max(dot(n, n) * dot(r, r), 1e-6));
+}
+
+void main() {
+  ip = ivec2(gl_FragCoord.xy);
+#if Q == 0
+  // The four texels round a corner of the grid; the final pass shifts its lookups by half a texel to match.
+  vec4 a = surface(0, 0), b = surface(1, 0), c = surface(0, 1), d = surface(1, 1);
+  vec2 g = 0.5 * vec2(parts(a, b) + parts(c, d), parts(a, c) + parts(b, d));
+  float line = min(1.0, length(g));
+  float da = depthAt(ip), db = depthAt(ip + ivec2(1, 1));
+  float z0 = max(uInvZ.x - uInvZ.y * da, 1e-4), z1 = max(uInvZ.x - uInvZ.y * db, 1e-4);
+  float view = step(da, SPLIT);
+  float dist = view > 0.5 ? 0.5 : 1.0 / z0;
+  float far = smoothstep(16.0, 70.0, dist);
+  float figure = 0.25 * (isFigure(a) + isFigure(b) + isFigure(c) + isFigure(d));
+  // A ledge of a few millimetres is a big jump in depth when the floor is seen edge-on; its real height is what counts.
+  float side = facing(a.xyz), dd = abs(z0 - z1) / max(z0, z1);
+  float gapZ = smoothstep(0.04, 0.16, dd) * smoothstep(0.012, 0.05, dd * side * dist);
+  line *= mix((0.80 - 0.38 * far) * mix(0.45, 1.0, smoothstep(0.03, 0.34, side)), 1.0, max(max(gapZ, view), min(1.0, figure * 4.0)));
+  oOut = vec4(line, 0.0, figure, 0.25 * (isVoid(a) + isVoid(b) + isVoid(c) + isVoid(d)));
+#else
+  vec4 s00 = surface(-1, -1), s10 = surface(0, -1), s20 = surface(1, -1);
+  vec4 s01 = surface(-1, 0), s11 = surface(0, 0), s21 = surface(1, 0);
+  vec4 s02 = surface(-1, 1), s12 = surface(0, 1), s22 = surface(1, 1);
+  float d0 = depthAt(ip);
+  float view = step(d0, SPLIT);
+  float iz = max(uInvZ.x - uInvZ.y * d0, 1e-4);
+  float zl = invZ(-1, 0), zr = invZ(1, 0), zb = invZ(0, -1), zt = invZ(0, 1);
+  float dist = view > 0.5 ? 0.5 : 1.0 / iz;
+  float figure = isFigure(s11);
+  float far = smoothstep(16.0, 70.0, dist) * (1.0 - figure);
+
+  float line = 0.0;
+  // Most of the page is the inside of some surface: nothing to trace there.
+  vec4 odd = abs(s00 - s11) + abs(s10 - s11) + abs(s20 - s11) + abs(s01 - s11) + abs(s21 - s11) + abs(s02 - s11) + abs(s12 - s11) + abs(s22 - s11);
+  if (dot(odd, vec4(0.2, 0.2, 0.2, 1.0)) > 0.0015) {
+  // Steps across the columns (h) and across the rows (v) of the 3x3 block.
+  vec3 hl = vec3(parts(s00, s10), parts(s01, s11), parts(s02, s12));
+  vec3 hr = vec3(parts(s10, s20), parts(s11, s21), parts(s12, s22));
+  vec3 vb = vec3(parts(s00, s01), parts(s10, s11), parts(s20, s21));
+  vec3 vt = vec3(parts(s01, s02), parts(s11, s12), parts(s21, s22));
+
+  // A lone texel that lies no nearer than what surrounds it is a crack between abutting faces or a ledge thinner
+  // than the pencil: left in, such texels become rows of dots.
+  float lone = hl.y * hr.y * vb.y * vt.y * step(iz, max(max(zl, zr), max(zb, zt)) * 1.015) * (1.0 - figure);
+  hl.y *= 1.0 - lone; hr.y *= 1.0 - lone; vb.y *= 1.0 - lone; vt.y *= 1.0 - lone;
+  float k = hl.y * vb.x * vt.x * step(zl, iz * 1.015); hl.y *= 1.0 - k; vb.x *= 1.0 - k; vt.x *= 1.0 - k;
+  k = hr.y * vb.z * vt.z * step(zr, iz * 1.015); hr.y *= 1.0 - k; vb.z *= 1.0 - k; vt.z *= 1.0 - k;
+  k = vb.y * hl.x * hr.x * step(zb, iz * 1.015); vb.y *= 1.0 - k; hl.x *= 1.0 - k; hr.x *= 1.0 - k;
+  k = vt.y * hl.z * hr.z * step(zt, iz * 1.015); vt.y *= 1.0 - k; hl.z *= 1.0 - k; hr.z *= 1.0 - k;
+
+  const vec3 w = vec3(0.25, 0.5, 0.25);
+  vec2 g = vec2(max(dot(hl, w), dot(hr, w)), max(dot(vb, w), dot(vt, w)));
+  line = min(1.0, length(g));
+  }
+
+  // 1/z is linear across a plane, so its second difference is silent on floors at any angle.
+  float dd = max(abs(zl + zr - 2.0 * iz), abs(zb + zt - 2.0 * iz)) / iz * (1.0 - view);
+  // A ledge of a few millimetres is a big jump in depth when the floor is seen edge-on; its real height is what counts.
+  float side = facing(s11.xyz), rise = smoothstep(0.012, 0.05, dd * side * dist);
+  float gapZ = smoothstep(0.03, 0.14, dd) * rise;
+  line = max(line, 0.8 * smoothstep(0.05, 0.14, dd) * rise * (1.0 - isVoid(s11)));
+  // Silhouettes are pressed hard, marks on a surface are light and give up first in the distance.
+  line *= mix((0.72 - 0.36 * far) * mix(0.45, 1.0, smoothstep(0.03, 0.34, side)), 1.0, max(gapZ, max(view, figure)));
+
+  const float W0 = 0.25, W1 = 0.125, W2 = 0.0625;
+  float fig = W0 * figure + W1 * (isFigure(s10) + isFigure(s01) + isFigure(s21) + isFigure(s12)) + W2 * (isFigure(s00) + isFigure(s20) + isFigure(s02) + isFigure(s22));
+  float sky = W0 * isVoid(s11) + W1 * (isVoid(s10) + isVoid(s01) + isVoid(s21) + isVoid(s12)) + W2 * (isVoid(s00) + isVoid(s20) + isVoid(s02) + isVoid(s22));
+
+  // ---- contact shade
+  float ao = 0.0;
+  if (view < 0.5 && figure < 0.5 && dist < 45.0 && isVoid(s11) < 0.5) {
+    vec2 toNdc = 2.0 / vec2(uSize);
+    vec2 q = gl_FragCoord.xy * toNdc - 1.0;
+    vec3 n = normalize(s11.xyz);
+    vec3 P = (uRayZ + uRayX * q.x + uRayY * q.y) / iz;
+    float reach = clamp(uAo.x * uAo.y * iz, 2.5, 90.0);
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ang = ign * 6.2832, R2 = uAo.x * uAo.x;
+    for (int i = 0; i < AO; i++) {
+      float t = (float(i) + 0.3 + 0.7 * ign) / float(AO);
+      ivec2 o = ivec2(gl_FragCoord.xy + vec2(cos(ang), sin(ang)) * (1.5 + reach * t));
+      ang += 2.39996;
+      float e = depthAt(o);
+      if (e < SPLIT || e >= 1.0) continue;
+      vec2 qo = (vec2(o) + 0.5) * toNdc - 1.0;
+      vec3 v = (uRayZ + uRayX * qo.x + uRayY * qo.y) / max(uInvZ.x - uInvZ.y * e, 1e-4) - P;
+      float l2 = dot(v, v);
+      ao += max(0.0, dot(n, v) * inversesqrt(l2 + 1e-6) - 0.10) * max(0.0, 1.0 - l2 / R2);
+    }
+    ao = min(1.0, ao * 3.4 / float(AO)) * (1.0 - smoothstep(20.0, 45.0, dist));
+  }
+  oOut = vec4(line, ao, fig, sky);
+#endif
+}
+`;
 
 // ------------------------------------------------------------------------------------------ final pass
 
@@ -52,8 +198,8 @@ precision highp sampler2D;
 out vec4 oOut;
 in vec2 vUv;
 uniform sampler2D tColor;
-uniform sampler2D tNormal;
 uniform sampler2D tDepth;
+uniform sampler2D tEdge;
 uniform sampler2D tAfter;
 uniform sampler2D uPaper;
 uniform sampler2D uNoise;
@@ -84,23 +230,31 @@ float hash(vec2 p) {
   return fract((a.x + a.y) * a.z);
 }
 
-/** x: 1 where the surface at p is not the surface at the centre; y: the part of it that is only a crease. */
-vec2 differs(vec2 p, vec4 c, vec3 cn, float cl) {
-  vec4 a = textureLod(tNormal, inside(p), 0.0);
-  vec3 n = a.xyz * 2.0 - 1.0;
-  float l = dot(n, n);
-  float crease = smoothstep(0.13, 0.42, 1.0 - dot(n, cn) * inversesqrt(l + 1e-5)) * 0.85;
-  float other = step(0.002, abs(a.w - c.w) + step(0.13, abs(l - cl)));
-  return vec2(max(crease, other), crease * (1.0 - other));
+/** Outline field, contact shade, figures and sky round p. See EDGE_FRAG. */
+vec4 field(vec2 p) {
+#if Q == 0
+  p -= uTexel * 0.5;
+#endif
+  return textureLod(tEdge, inside(p), 0.0);
 }
 
-/** Counts neighbours further out that belong to another object (gap) or to a figure (halo). */
-void ring(vec2 p, float id, float cl, inout float gap, inout float halo) {
-  vec4 a = textureLod(tNormal, inside(p), 0.0);
-  a.xyz = a.xyz * 2.0 - 1.0;
-  float l = dot(a.xyz, a.xyz);
-  halo += step(0.12, l) * step(l, 0.40);
-  gap += step(0.002, abs(a.w - id) + step(0.13, abs(l - cl)));
+/** Cuts a line of the given width (1080p pixels) with a one-pixel soft rim out of the field at p. */
+float pencil(vec2 p, float e, float wide) {
+  float hw = 0.5 * wide * uScale.x * uScale.y;     // half width in texels
+#if Q == 0
+  // Two more looks across the diagonal round off the steps of the coarse grid.
+  vec2 h = uTexel * vec2(0.62, 0.62);
+  e = 0.4 * e + 0.3 * (field(p + h).r + field(p - h).r);
+  float lo = clamp(0.80 - 0.52 * hw, 0.14, 0.46), slope = 0.55;
+#elif Q == 1
+  float lo = clamp(1.5 - hw, 0.14, 0.62), slope = 1.0;
+#else
+  // Four more looks round the corner smooth the steps of the grid and leave room for a bold line.
+  vec2 h = uTexel * 0.85;
+  e = 0.36 * e + 0.16 * (field(p + h).r + field(p - h).r + field(p + vec2(h.x, -h.y)).r + field(p + vec2(-h.x, h.y)).r);
+  float lo = clamp(0.96 - 0.46 * hw, 0.11, 0.60), slope = 0.46;
+#endif
+  return clamp((e - lo) / min(slope * max(uScale.y, 0.55), lo * 1.9) + 0.5, 0.0, 1.0);
 }
 
 void main() {
@@ -112,9 +266,11 @@ void main() {
 
   // ---- the hand: a slow wobble that rides on the world, and a redraw 8 times per second that is not in step
   // across the page. The weapon keeps its own steady wobble, and nothing trembles around the sights.
-  float near = step(textureLod(tDepth, inside(src * uSub), 0.0).r, ${SPLIT.toFixed(3)});
+  float d0 = textureLod(tDepth, inside(src * uSub), 0.0).r;
+  float near = step(d0, SPLIT);
   vec2 pagePx = src * uOut / px;
-  vec4 nz = textureLod(uNoise, pagePx / 760.0 + uScroll * (1.0 - near), 0.0);
+  vec2 pageUv = pagePx / 760.0 + uScroll * (1.0 - near);
+  vec4 nz = textureLod(uNoise, pageUv, 0.0);
   float beat = floor(uBeat + nz.z * 1.6) * 2.399;
   vec2 bn = nz.yx - 0.5;
   float calm = 1.0 - uFx2.y * (1.0 - smoothstep(0.02, 0.22, r2)) * (0.45 + 0.55 * near);
@@ -123,113 +279,60 @@ void main() {
   vec2 redraw = mat2(cos(beat), sin(beat), -sin(beat), cos(beat)) * bn * 2.4 * uGrain.w;
   vec2 unit = px * uSub / uOut;           // one 1080p pixel in target uv
   vec2 uvFill = src * uSub + warp * calm * unit;                 // fills and hatching never redraw
-  vec2 uv = inside(uvFill + redraw * calm * unit);
+  vec2 uv = uvFill + redraw * calm * unit;
 
-  // ---- outlines
-  vec4 c = textureLod(tNormal, uv, 0.0);
-  vec3 cn = c.xyz * 2.0 - 1.0;
-  float cl = dot(cn, cn);
-  cn *= inversesqrt(cl + 1e-5);
-  float figure = step(0.12, cl) * step(cl, 0.40);
-  ivec2 ip = ivec2(uv / uTexel);
-  float d0 = texelFetch(tDepth, ip, 0).r;
-  float isView = step(d0, ${SPLIT.toFixed(3)});
-  float isSky = step(1.0, d0);
-  float iz = max(uInvZ.x - uInvZ.y * d0, 1e-4);
-  float dist = mix(1.0 / iz, 0.5, isView);
-
-  float press = nz.z;                     // how hard the pencil is pushed here
-  // Line radius in target texels: never under one texel, or the taps would miss the edge.
-  float rad = max(uScale.y * px * 1.18, 0.95);
-  vec2 e = uTexel * rad;
-  vec2 f = vec2(0.0);
-  vec2 fr = vec2(0.0);                    // ink leaning towards / away from the centre of the lens: colour fringes
-#if Q == 0
-  f += differs(uv + e * vec2(0.9, 0.9), c, cn, cl);
-  f += differs(uv + e * vec2(-0.9, 0.9), c, cn, cl);
-  f += differs(uv + e * vec2(-0.9, -0.9), c, cn, cl);
-  f += differs(uv + e * vec2(0.9, -0.9), c, cn, cl);
-  f *= 0.25;
-#else
-  vec2 out2 = normalize(q + 1e-5);
-  vec2 k;
-  k = differs(uv + e * vec2(1.0, 0.0), c, cn, cl); f += k; fr += k.x * vec2(1.0, 0.0);
-  k = differs(uv + e * vec2(-1.0, 0.0), c, cn, cl); f += k; fr -= k.x * vec2(1.0, 0.0);
-  k = differs(uv + e * vec2(0.0, 1.0), c, cn, cl); f += k; fr += k.x * vec2(0.0, 1.0);
-  k = differs(uv + e * vec2(0.0, -1.0), c, cn, cl); f += k; fr -= k.x * vec2(0.0, 1.0);
-  k = differs(uv + e * vec2(0.71, 0.71), c, cn, cl); f += k; fr += k.x * vec2(0.71, 0.71);
-  k = differs(uv + e * vec2(-0.71, 0.71), c, cn, cl); f += k; fr += k.x * vec2(-0.71, 0.71);
-  k = differs(uv + e * vec2(-0.71, -0.71), c, cn, cl); f += k; fr -= k.x * vec2(0.71, 0.71);
-  k = differs(uv + e * vec2(0.71, -0.71), c, cn, cl); f += k; fr += k.x * vec2(0.71, -0.71);
-  #if Q == 2
-  f += 0.8 * (differs(uv + e * vec2(1.75, 0.6), c, cn, cl) + differs(uv + e * vec2(-0.6, 1.75), c, cn, cl)
-            + differs(uv + e * vec2(-1.75, -0.6), c, cn, cl) + differs(uv + e * vec2(0.6, -1.75), c, cn, cl));
-  f *= 0.0893;
-  #else
-  f *= 0.125;
-  #endif
-#endif
-#if Q > 0
-  // Same id, same normal, different depth. 1/z is linear across a plane, so floors at a grazing angle stay clean.
-  ivec2 hi = ivec2(uSub / uTexel) - 1;
-#define IZ(o) (uInvZ.x - uInvZ.y * texelFetch(tDepth, clamp(ip + o, ivec2(0), hi), 0).r)
-  float dd = max(abs(IZ(ivec2(1, 1)) + IZ(ivec2(-1, -1)) - 2.0 * iz), abs(IZ(ivec2(-1, 1)) + IZ(ivec2(1, -1)) - 2.0 * iz));
-  float deep = smoothstep(0.035, 0.10, dd / iz) * (1.0 - isView) * (1.0 - isSky);
-#else
-  float deep = 0.0;
-#endif
-
-  float far = smoothstep(18.0, 90.0, dist) * (1.0 - figure);
-  // One odd neighbour is never a line: it would turn every sub-pixel ledge into a row of dots.
-#if Q == 0
-  float lo = 0.19 + 0.04 * far;
-#elif Q == 1
-  float lo = mix(0.20, 0.126, press) + 0.10 * far;
-#else
-  float lo = mix(0.20, 0.092, press) + 0.10 * far;
-#endif
-  float ink = smoothstep(lo, lo + 0.26, f.x);
-  // For the same reason a pixel that differs from everything round it is a crack between abutting walls, and a
-  // crease with the same surface on both sides is a sliver too thin to draw.
-  ink *= 1.0 - max(step(0.9, f.x), smoothstep(0.50, 0.62, f.y)) * (1.0 - figure) * (1.0 - isView);
-  ink = max(ink, deep * 0.7);
-  ink *= mix(0.70, 1.0, smoothstep(0.25, 0.65, press)) * (1.0 - 0.45 * far);
-
-
-  // ---- fills: slightly out of register, and shy of the lines
-  vec2 fillUv = inside(uvFill + ((nz.zx - 0.5) * 4.0 + vec2(0.6, -0.5)) * unit);
+  // ---- fills: slightly out of register
+  vec2 fillUv = inside(uvFill + ((nz.zx - 0.5) * 3.2 + vec2(0.6, -0.5)) * unit * (1.0 - 0.6 * near));
   vec4 col = textureLod(tColor, fillUv, 0.0);
 #if Q > 0
-  float gap = 0.0, halo = 0.0;
-  vec2 g = unit * mix(3.6, 5.0, press);
-  ring(uv + vec2(1.0, 0.25) * g, c.w, cl, gap, halo);
-  ring(uv + vec2(-0.25, 1.0) * g, c.w, cl, gap, halo);
-  ring(uv + vec2(-1.0, -0.25) * g, c.w, cl, gap, halo);
-  ring(uv + vec2(0.25, -1.0) * g, c.w, cl, gap, halo);
-  halo *= 1.0 - figure;
+  d0 = textureLod(tDepth, fillUv, 0.0).r;
+#endif
+  float isView = step(d0, SPLIT);
+  float dist = isView > 0.5 ? 0.5 : 1.0 / max(uInvZ.x - uInvZ.y * d0, 1e-4);
+
+  // ---- outlines
+  float press = smoothstep(0.22, 0.78, nz.z);                    // how hard the pencil is pushed here
+  vec4 E = field(uv);
+  float figure = smoothstep(0.30, 0.70, E.b);
+  float sky = smoothstep(0.30, 0.70, E.a);
+  float away = smoothstep(3.0, 45.0, dist) * (1.0 - figure);
+  // Four looks around: open paper beside a contour, the light rim of a figure, and how crowded the drawing is.
+  vec2 g = unit * mix(3.4, 4.8, press);
+#if Q == 0
+  vec4 ring = 4.0 * field(uv + vec2(0.6, -0.8) * g);          // one look has to do: figures get their light rim on one side
+#else
+  vec4 ring = field(uv + vec2(1.0, 0.25) * g) + field(uv + vec2(-0.25, 1.0) * g) + field(uv + vec2(-1.0, -0.25) * g) + field(uv + vec2(0.25, -1.0) * g);
+#endif
+  float crowd = smoothstep(1.5, 3.4, ring.r) * smoothstep(2.0, 12.0, dist) * (1.0 - figure);
+  float shade = max(0.0, 0.34 * E.g + 0.165 * ring.g);
+
+  // Width in 1080p pixels: heavy and light passages, thinner far away and where lines huddle together.
+  float wide = mix(1.35, 2.75, press) * (1.0 - 0.34 * away) * (1.0 - 0.38 * crowd) * mix(1.0, 0.86, isView);
+  float ink = E.r + ring.r > 0.02 ? pencil(uv, E.r, wide) : 0.0;
+  // Light passages are paler as well as thinner; the tip never quite leaves the paper.
+  float hard = mix(0.74, 1.0, press) * (1.0 - 0.38 * away) * (1.0 - 0.25 * crowd);
+  ink *= max(hard, figure * 0.95);
+  vec3 inkRgb = vec3(ink);
+  float halo = min(1.0, ring.b * 0.42) * (1.0 - figure);
 #if Q == 2
   // A second, lighter pass of the hand that wanders off the first one: outlines cross and part again.
-  vec2 uv2 = inside(src * uSub + (vec2(0.5 - nz.y, nz.x - 0.5) * mix(9.0, 3.0, near) + vec2(0.7, 0.5)) * calm * unit);
-  vec4 c2 = textureLod(tNormal, uv2, 0.0);
-  vec3 cn2 = c2.xyz * 2.0 - 1.0;
-  float cl2 = dot(cn2, cn2);
-  cn2 *= inversesqrt(cl2 + 1e-5);
-  vec2 f2 = 0.25 * (differs(uv2 + e * vec2(0.7, 0.7), c2, cn2, cl2) + differs(uv2 + e * vec2(-0.7, 0.7), c2, cn2, cl2)
-                   + differs(uv2 + e * vec2(-0.7, -0.7), c2, cn2, cl2) + differs(uv2 + e * vec2(0.7, -0.7), c2, cn2, cl2));
-  ink = max(ink, smoothstep(0.26, 0.75, f2.x) * (1.0 - step(0.9, f2.x)) * mix(0.75, 0.25, press) * (1.0 - 0.8 * far) * (1.0 - figure) * (1.0 - min(1.0, halo * 2.0)) * calm);
-#endif  // Lens fringes: red and blue see the drawing at a slightly different size.
+  vec2 uv2 = src * uSub + (vec2(0.5 - nz.y, nz.x - 0.5) * mix(9.5, 3.0, near) + vec2(0.7, 0.5)) * calm * unit;
+  float again = smoothstep(0.35, 0.80, field(uv2).r) * mix(0.62, 0.20, press) * (1.0 - 0.75 * away) * (1.0 - crowd) * (1.0 - figure) * (1.0 - halo) * calm;
+  inkRgb = max(inkRgb, vec3(again));
+  // Lens fringes: red and blue see the drawing at a slightly different size.
   float fringe = uLens.w * r2;
-  vec2 fo = q * fringe * 0.0011 * uSub;
-  if (fringe > 0.02) {
+  if (fringe > 0.03) {
+    vec2 fo = q * fringe * 0.0011 * uSub;
     col.r = mix(col.r, textureLod(tColor, inside(fillUv - fo), 0.0).r, 0.8);
     col.b = mix(col.b, textureLod(tColor, inside(fillUv + fo), 0.0).b, 0.8);
+    float red = smoothstep(0.25, 0.65, field(uv - fo * 1.6).r), blue = smoothstep(0.25, 0.65, field(uv + fo * 1.6).r), mid = smoothstep(0.25, 0.65, E.r);
+    inkRgb.r = clamp(inkRgb.r + (red - mid) * 0.35, 0.0, 1.0);
+    inkRgb.b = clamp(inkRgb.b + (blue - mid) * 0.35, 0.0, 1.0);
   }
-  float bare = clamp(max(gap * 0.13, halo * 0.30), 0.0, 0.85) * (1.0 - figure) * (1.0 - 0.5 * isView);
-  col.rgb = mix(col.rgb, vec3(1.0), bare);
-  vec3 inkRgb = clamp(ink + vec3(-1.0, 0.0, 1.0) * dot(fr, out2) * 0.16 * fringe * ink, 0.0, 1.0);
-#else
-  vec3 inkRgb = vec3(ink);
 #endif
+  // Colour stops a little short of the lines.
+  float bare = clamp(max(ring.r * 0.10 * (1.0 - crowd), halo * 0.62), 0.0, 0.7) * (1.0 - figure) * (1.0 - 0.6 * isView);
+  col.rgb = mix(col.rgb, vec3(1.0), bare);
 
   // Suppression: the rim of the picture smears outwards, the centre stays usable.
   if (uFx2.x > 0.01) {
@@ -241,33 +344,52 @@ void main() {
     inkRgb *= 1.0 - 0.65 * s;
   }
 
-  // ---- sky: bare paper, a few loose strokes for the clouds
+  // ---- paper: fixed to the screen, its tooth breaks up both fills and lines
+  vec2 pp = gl_FragCoord.xy * uScale.z / 512.0;
+  vec2 paper = textureLod(uPaper, pp, 0.0).rg;
+  float tooth = paper.r - 0.5;
+
+  // ---- sky: bare paper, a few loose strokes for the clouds. Smoke in front of it hides the strokes (col.a).
   vec3 T = col.rgb;
-  if (isSky > 0.5) {
+  if (sky > 0.0) {
     vec3 ray = normalize(uRayZ + uRayX * (src.x * 2.0 - 1.0) + uRayY * (src.y * 2.0 - 1.0));
     float up = max(ray.y, 0.0);
     vec2 sp = ray.xz / (up + 0.32);
     float cl1 = textureLod(uNoise, sp * 0.075 + 0.2, 0.0).x * 0.7 + textureLod(uNoise, sp * 0.21, 0.0).y * 0.3;
-    float cloud = smoothstep(0.50, 0.54, cl1);
-    float rim = 1.0 - smoothstep(0.0, 0.018, abs(cl1 - 0.525));
+    // A drawn contour: about two pixels wide at any height, pressed and lifted like the other lines.
+    float off = abs(cl1 - 0.52), w = length(uRayY) * 0.0021 / (up + 0.32);
+    float cloud = smoothstep(0.52 - w, 0.52 + w, cl1);
+    float rim = (1.0 - smoothstep(w * (0.35 + 0.8 * press), w * (1.1 + 0.9 * press), off)) * (0.45 + 0.55 * press) + 0.30 * (1.0 - smoothstep(0.0, 0.014, off));
     float belly = smoothstep(0.53, 0.58, cl1) * (1.0 - smoothstep(0.60, 0.70, cl1));
     vec4 hs = textureLod(uHatch, sp * 1.15, 0.0);
     float fade = smoothstep(0.02, 0.30, ray.y);
     vec3 blue = mix(vec3(1.0), vec3(0.66, 0.80, 0.92), fade * (1.0 - cloud) * (0.25 + 0.65 * hs.a));
-    T *= blue * (1.0 - fade * (0.42 * rim * (0.35 + 0.65 * hs.g) + 0.20 * belly * hs.r));
-  } else {
-    // Air between the eye and far walls: drawn with less pressure, so figures stand out in front of them.
-    T = mix(T, vec3(1.0), smoothstep(14.0, 85.0, dist) * 0.42 * (1.0 - figure));
+    blue *= 1.0 - fade * (0.62 * rim * (0.55 + 0.45 * hs.g) + 0.20 * belly * hs.r);
+    T *= mix(vec3(1.0), blue, sky * col.a);
   }
+  // Air between the eye and far walls: drawn with less pressure, so figures stand out in front of them.
+  T = mix(T, vec3(1.0), smoothstep(9.0, 65.0, dist) * 0.46 * (1.0 - figure) * (1.0 - sky) * col.a);
 
-  // ---- paper: fixed to the screen, its tooth breaks up both fills and lines
-  vec2 paper = textureLod(uPaper, gl_FragCoord.xy * uScale.z / 512.0, 0.0).rg;
-  float tooth = paper.r - 0.5;
+#if Q > 0
+  // Contact shade: the strokes that are there get heavier, and a soft pencil scribbles over them.
+  shade *= (1.0 - figure) * (1.0 - sky) * (1.0 - isView) * col.a;
+  if (shade > 0.01) {
+    vec4 sh = textureLod(uHatch, pageUv * 1.48, 0.0);
+    T = pow(max(T, vec3(0.01)), vec3(1.0 + 0.9 * shade));
+    float rub = shade * (0.42 + 0.35 * tooth) + 0.62 * sh.g * smoothstep(0.10, 0.45, shade) * shade + 0.55 * sh.r * smoothstep(0.35, 0.8, shade) * shade;
+    T *= mix(vec3(1.0), vec3(0.30, 0.30, 0.36), clamp(rub, 0.0, 0.85));
+  }
+#endif
+
   float density = uTone.x;
   T = pow(max(T, vec3(0.004)), vec3(density * (1.0 + 0.95 * tooth)));
   vec3 bite = clamp(inkRgb * col.a * (1.0 - 0.9 * tooth * (1.35 - inkRgb)) * min(1.0, 0.45 + 0.55 * density), 0.0, 1.0);
   T *= mix(vec3(1.0), LEAD, bite);
   vec3 page = vec3(0.970, 0.950, 0.908) * (1.0 + 0.085 * (paper.g - 0.5) + 0.03 * tooth);
+#if Q == 2
+  // Light falls on the sheet from the top left: the tooth has a lit and a shaded side.
+  page *= 1.0 + 0.055 * (paper.r - textureLod(uPaper, pp + vec2(1.0, -1.0) / 512.0, 0.0).r);
+#endif
   vec3 o = page * T * uTone.y;
   o = min(o, 1.0 - 0.06 * exp(-max(o - 0.94, 0.0) * 12.0) * step(0.94, o));
 
@@ -427,7 +549,8 @@ export class SketchRenderer {
     this.quality = 'auto';
     this.targetFps = 120;
 
-    this._w = 0; this._h = 0; this._iw = 0; this._ih = 0;
+    this._w = 0; this._h = 0; this._iw = 0; this._ih = 0;     // canvas and used part of the targets
+    this._tw = 0; this._th = 0; this._top = 0;                // allocated targets, largest allowed scale
     this._dirty = true;
     this._fov = 0; this._aspect = 0;
     this._yaw = 0; this._pitch = 0; this._sx = 0; this._sy = 0; this._hasYaw = false;
@@ -456,8 +579,10 @@ export class SketchRenderer {
     this._buildPost();
     this._acquire();
 
-    const auto = this._guessTier();
-    this._autoStart = auto;
+    this._autoStart = this._guessTier();
+    this._strong = this._autoStart === 2;
+    this._climbWait = 12;      // seconds of clear headroom before 'auto' tries the next tier up
+    this._climbed = 0;
 
     this._onLost = (e) => { e.preventDefault(); this.lost = true; };
     this._onRestored = () => { this.lost = false; this._restore(); };
@@ -486,6 +611,12 @@ export class SketchRenderer {
     rt.depthTexture = d;
     rt.scissorTest = true;
 
+    this.edge = new THREE.WebGLRenderTarget(4, 4, {
+      format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false,
+      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
+    });
+    this.edge.scissorTest = true;
+
     this.after = new THREE.WebGLRenderTarget(480, 270, {
       format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false,
       minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
@@ -504,12 +635,28 @@ export class SketchRenderer {
       side: THREE.DoubleSide, colorWrite: false, polygonOffset: true, polygonOffsetFactor: 1.5, polygonOffsetUnits: 2,
     });
     this.shadowMaterial.defaultAttributeValues = { aCap: [0, 0], normal: [0, 1, 0] };
-    sketch.uShadowMap.value = this.shadow.depthTexture;
+    sketch.uShadowMap.value = sketch.uDynMap.value = this.shadow.depthTexture;
+    this._clearDepth(this.shadow);
+  }
+
+  /** A shadow map must exist on the GPU before anything samples it, even while shadows are off. */
+  _clearDepth(target) {
+    this.gl.setRenderTarget(target);
+    this.gl.state.buffers.depth.setMask(true);
+    this.gl.getContext().clearBufferfv(this.gl.getContext().DEPTH, 0, FAR_DEPTH);
+    this.gl.setRenderTarget(null);
+  }
+  _needDyn() {
+    if (this.dyn) return;
+    this.dyn = depthTarget(DYN_SIZE);
+    sketch.uDynMap.value = this.dyn.depthTexture;
+    this._clearDepth(this.dyn);
   }
 
   _buildPost() {
     const u = this.u = {
-      tColor: { value: this.rt.textures[0] }, tNormal: { value: this.rt.textures[1] }, tDepth: { value: this.rt.depthTexture },
+      tColor: { value: this.rt.textures[0] }, tNormal: { value: this.rt.textures[1] }, tDepth: { value: this.rt.depthTexture }, tEdge: { value: this.edge.texture },
+      uSize: { value: new THREE.Vector2(1, 1) }, uAo: { value: new THREE.Vector2(0.55, 1000) },
       tAfter: { value: this.after.texture }, uPaper: { value: paperTexture }, uNoise: { value: noiseTexture }, uHatch: { value: hatchTexture },
       uSub: { value: new THREE.Vector2(1, 1) }, uTexel: { value: new THREE.Vector2(1, 1) }, uOut: { value: new THREE.Vector2(1, 1) },
       uScale: { value: new THREE.Vector4(1, 1, 1, 1.78) }, uLens: { value: new THREE.Vector4(0, 0, 1, 0) },
@@ -522,7 +669,9 @@ export class SketchRenderer {
       name, glslVersion: THREE.GLSL3, vertexShader: POST_VERT, fragmentShader: frag, uniforms, defines,
       depthTest: false, depthWrite: false, blending: THREE.NoBlending,
     });
-    this.post = [0, 1, 2].map((q) => make('page-' + q, POST_FRAG, u, { Q: q }));
+    const split = SPLIT.toFixed(3);
+    this.post = [0, 1, 2].map((q) => make('page-' + q, POST_FRAG, u, { Q: q, SPLIT: split }));
+    this.trace = [0, 1, 2].map((q) => make('trace-' + q, EDGE_FRAG, u, { Q: q, SPLIT: split, AO: TIERS[q].ao }));
     this.copy = make('copy', COPY_FRAG, { tColor: u.tColor, uSub: u.uSub }, {});
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
@@ -547,6 +696,8 @@ export class SketchRenderer {
     this._acquire();
     this._hasYaw = false;
     this._gov.ema = 0; this._gov.skip = 20;
+    this._clearDepth(this.shadow);
+    if (this.dyn) this._clearDepth(this.dyn);
     if (this._bake) this.bakeShadows(this._bake.bounds, this._bake.dir);
   }
 
@@ -576,7 +727,7 @@ export class SketchRenderer {
     this.stats.tier = t === 0 ? 'low' : t === 1 ? 'medium' : 'high';
     const T = TIERS[t];
     sketch.uShadowCfg.value.w = T.taps;
-    if (T.dyn && !this.dyn) { this.dyn = depthTarget(DYN_SIZE); sketch.uDynMap.value = this.dyn.depthTexture; }
+    if (T.dyn) this._needDyn();
     sketch.uDynCfg.value.x = 0;
     if (hatchTexture.anisotropy !== T.aniso) { hatchTexture.anisotropy = T.aniso; hatchTexture.needsUpdate = true; }
     if (changed) { this._dirty = true; this._resetGovernor(); }
@@ -601,28 +752,36 @@ export class SketchRenderer {
     dpr = Math.min(dpr, Math.sqrt(TIERS[this.tier].pixels / (w * h)));
     const pw = Math.max(2, Math.round(w * dpr)), ph = Math.max(2, Math.round(h * dpr));
     this._cssW = w; this._cssH = h;
-    if (pw === this._w && ph === this._h) return;
-    this._w = pw; this._h = ph;
-    this.gl.setPixelRatio(1);
-    this.gl.setSize(pw, ph, false);
-    this.rt.setSize(pw, ph);
+    const T = TIERS[this.tier];
+    const top = Math.max(1, Math.floor(Math.min(T.ss, Math.sqrt(T.inner / (pw * ph))) * 20) / 20);
+    if (pw === this._w && ph === this._h && top === this._top) return;
+    if (pw !== this._w || ph !== this._h) { this.gl.setPixelRatio(1); this.gl.setSize(pw, ph, false); }
+    // Only an accelerated GPU starts at the finest drawing; the others have to earn it.
+    const finest = this.scale >= (this._top || 1);
+    this._w = pw; this._h = ph; this._top = top;
+    this._tw = Math.ceil(pw * top); this._th = Math.ceil(ph * top);
+    this.rt.setSize(this._tw, this._th);
+    this.edge.setSize(this._tw, this._th);
     this._iw = 0;
-    this._applyScale(this.scale);
+    this._applyScale(this.fixedScale > 0 ? this.fixedScale : finest && this._strong && this.timer ? top : Math.min(this.scale, top));
     this._resetGovernor();
   }
 
   _applyScale(s) {
     this.scale = this.stats.scale = s;
     // Even sizes keep the texel grid from shimmering between steps.
-    const iw = Math.max(2, Math.min(this._w, Math.round(this._w * s / 2) * 2));
-    const ih = Math.max(2, Math.min(this._h, Math.round(this._h * s / 2) * 2));
+    const iw = Math.max(2, Math.min(this._tw, Math.round(this._w * s / 2) * 2));
+    const ih = Math.max(2, Math.min(this._th, Math.round(this._h * s / 2) * 2));
     if (iw === this._iw && ih === this._ih) return;
     this._iw = iw; this._ih = ih;
     this.rt.viewport.set(0, 0, iw, ih);
     this.rt.scissor.set(0, 0, iw, ih);
+    this.edge.viewport.set(0, 0, iw, ih);
+    this.edge.scissor.set(0, 0, iw, ih);
     const u = this.u;
-    u.uSub.value.set(iw / this._w, ih / this._h);
-    u.uTexel.value.set(1 / this._w, 1 / this._h);
+    u.uSize.value.set(iw, ih);
+    u.uSub.value.set(iw / this._tw, ih / this._th);
+    u.uTexel.value.set(1 / this._tw, 1 / this._th);
     u.uOut.value.set(this._w, this._h);
     u.uScale.value.set(this._h / 1080, ih / this._h, 1 / Math.max(1, Math.round(this._h / 1080 * 2) / 2), this._w / this._h);
   }
@@ -950,6 +1109,8 @@ export class SketchRenderer {
     // Fast turns calm the redraw: jittering lines on top of motion would be noise, not character.
     u.uGrain.value.z = clamp01((spin - 2.6) / 5) * clamp01(num(fx.grain, 0.6));
     u.uGrain.value.w = 1 - 0.7 * clamp01((spin - 0.6) / 3);
+    u.uAo.value.y = this._ih / (2 * th);
+    this._quad(this.trace[this.tier], this.edge);
     this._quad(this.post[this.tier], null);
 
     this._end(query);
@@ -1066,7 +1227,7 @@ export class SketchRenderer {
   _step(s) {
     const g = this._gov;
     // Below about 560 lines the outlines fall apart, so small canvases keep a higher share.
-    s = clamp(Math.round(s * 20) / 20, clamp(Math.ceil(560 / this._h * 20) / 20, 0.5, 1), 1);
+    s = clamp(Math.round(s * 20) / 20, clamp(Math.ceil(560 / this._h * 20) / 20, 0.5, 1), this._top);
     if (s === this.scale) return false;
     const k = s / this.scale;
     this._applyScale(s);
@@ -1106,8 +1267,15 @@ export class SketchRenderer {
       } else {
         g.over = 0;
         g.okFor += span;
-        const next = Math.min(1, this.scale + 0.05), k = next / this.scale;
-        if (this.scale < 1 && g.okFor >= 1500 && miss < 0.05 && ms * k * k < want * 0.92) { g.okFor = 0; this._step(next); }
+        const next = Math.min(this._top, this.scale + 0.05), k = next / this.scale;
+        if (this.scale < this._top) {
+          if (g.okFor >= 1500 && miss < 0.05 && ms * k * k < want * 0.92) { g.okFor = 0; this._step(next); }
+        } else if (this.autoTier && this.tier < 2 && miss < 0.02 && g.okFor >= this._climbWait * 1000 && ms * CLIMB_COST[this.tier] < want * 0.7) {
+          // Clear headroom for a long while: try the better drawing. A failed try doubles the wait.
+          this._climbed = now;
+          this._autoStart = this.tier + 1;
+          this._setTier(this.tier + 1);
+        }
       }
       return;
     }
@@ -1118,23 +1286,24 @@ export class SketchRenderer {
       g.over += span;
       g.okFor = 0;
       if (g.probing) { g.wait = Math.min(60, g.wait * 2); g.probing = false; }
-      if (this.scale >= 0.999) g.top = mean;
+      if (!(g.top > 0)) g.top = mean;
       if (!this._step(this.scale - 0.1)) {
-        if (g.top > 0 && mean > g.top * 0.9) { g.refresh = mean; g.top = 0; this._step(1); }   // the pixels were not the problem
+        if (g.top > 0 && mean > g.top * 0.9) { g.refresh = mean; g.top = 0; this._step(this._top); }   // the pixels were not the problem
         else this._maybeLowerTier();
       }
     } else {
       g.over = 0;
       g.okFor += span;
+      if (g.okFor > 3000) g.top = 0;
       if (g.probing && g.okFor > 2000) { g.probing = false; g.wait = 4; }
-      if (this.scale < 1 && g.okFor > g.wait * 1000) { g.okFor = 0; g.probing = true; this._step(this.scale + 0.05); }
+      if (this.scale < this._top && g.okFor > g.wait * 1000) { g.okFor = 0; g.probing = true; this._step(this.scale + 0.05); }
     }
   }
   _maybeLowerTier() {
     if (!this.autoTier || this.tier === 0 || this._gov.over < 1500) return;
+    if (this._climbed && this._lastNow - this._climbed < 60000) this._climbWait = Math.min(600, this._climbWait * 2);
     this._autoStart = this.tier - 1;
     this._setTier(this.tier - 1);
-    this._dirty = true;
   }
 
   // ---------------------------------------------------------------- warm-up
@@ -1170,7 +1339,7 @@ export class SketchRenderer {
     const waits = [gl.compileAsync(this.scene, this.camera), gl.compileAsync(this.viewScene, this.viewCamera)];
     const over = this.scene.overrideMaterial;
     this.scene.overrideMaterial = null;
-    for (const m of [...this.post, this.copy]) { this.quad.material = m; waits.push(gl.compileAsync(this.quadScene, this.quadCam)); }
+    for (const m of [...this.post, ...this.trace, this.copy]) { this.quad.material = m; waits.push(gl.compileAsync(this.quadScene, this.quadCam)); }
     gl.setRenderTarget(null);
     try { await Promise.all(waits); } catch { /* the real draws below report any problem */ }
     this.scene.overrideMaterial = over;
@@ -1190,7 +1359,7 @@ export class SketchRenderer {
     const fx = { ...NO_FX, flash: 0.5, hurt: 0.5, dead: 0.5, suppress: 0.5, scope: 0.5, aim: 0.5 };
     for (let t = 2; t >= 0; t--) {
       this.tier = t;
-      if (t === 2 && !this.dyn) { this.dyn = depthTarget(DYN_SIZE); sketch.uDynMap.value = this.dyn.depthTexture; }
+      if (t === 2) this._needDyn();
       this._flash = 0;
       this.render(1 / 60, fx);
       this.ctx.flush();
@@ -1216,7 +1385,7 @@ export class SketchRenderer {
     this.canvas.removeEventListener('webglcontextlost', this._onLost);
     this.canvas.removeEventListener('webglcontextrestored', this._onRestored);
     window.removeEventListener('resize', this._onResize);
-    this.rt.dispose(); this.after.dispose(); this.shadow.dispose();
+    this.rt.dispose(); this.edge.dispose(); this.after.dispose(); this.shadow.dispose();
     if (this.dyn) this.dyn.dispose();
     this.gl.dispose();
   }

@@ -166,8 +166,19 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .keycap.wait { color: var(--red); }
 
 /* ---------------------------------------------------------------- main menu */
-.s-main { display: grid; grid-template-columns: 35rem 1fr; padding: 2.4rem 1.5rem 1.4rem 2.4rem; height: 100%; }
-.main-l { display: flex; flex-direction: column; min-width: 0; }
+/* The menu is a torn-off page lying on the picture: beside it a match between bots goes on. */
+.page-main .mat { display: none; }
+.page-main .sheet { right: auto; width: 37.4rem; overflow: visible; }
+.page-main .tear .hole { fill: #23282b; }
+.rip { display: none; position: absolute; top: 0; bottom: 0; width: 2.4rem; }
+.rip .fr { z-index: 0; }
+.rip .fibre { fill: var(--fibre); }
+.page-main .rip { display: block; left: 41.4rem; }
+.page-pause .rip { display: block; left: 29rem; }
+.page-settings.in-game .rip { display: block; left: 39.9rem; }
+.s-main { padding: 2.4rem 1rem 1.4rem 2.4rem; height: 100%; animation-name: show; }
+@keyframes show { from { opacity: 0; } }
+.main-l { display: flex; flex-direction: column; height: 100%; }
 .logo { line-height: 0; }
 .logo-art { width: 34rem; height: 7.6rem; }
 .lg-guide { stroke: var(--guide); stroke-width: .9; }
@@ -189,32 +200,31 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .nav-small { display: flex; gap: 1.9rem; margin-top: 1.1rem; }
 .main-foot { margin: auto 0 0 1.4rem; min-height: 2rem; }
 #ui .main-foot .btn { font-size: 1rem; }
-.main-r { position: relative; min-width: 0; }
-.scene { position: absolute; left: 0; top: 0; width: 100%; height: calc(100% - 5rem); }
+
 .sc-guide { stroke: var(--guide); stroke-width: 1.3; }
 .sc-paper { fill: var(--paper) !important; }
 .sc-line { stroke: var(--px-g); stroke-width: 3; }
+.gunpic { display: block; }
+.gunpic img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.gunpic.long { width: 8.7rem; height: 2.9rem; }
+.gunpic.hand { width: 3.9rem; height: 2.6rem; }
+.gunpic .gun { width: 100% !important; height: 100% !important; }
 .sc-thin { stroke: var(--ink); stroke-width: 1.6; }
 .sc-tone { stroke: var(--ink); stroke-width: 1.3; opacity: .62; }
 .sc-tone.lt { opacity: .4; }
-.sc-dash { stroke: var(--ink); stroke-width: 2.2; stroke-dasharray: 16 11; }
-.sc-blue, .sc-red { stroke-width: 9; }
-.sc-blue { stroke: var(--px-b); }
-.sc-red { stroke: var(--px-r); }
+
 .sc-gun { --wfill: var(--paper); color: var(--ink); }
 .sc-gun .wl { stroke-width: .8; }
-.boil { opacity: 0; animation: boil .48s steps(1) infinite; }
-.b1 { animation-delay: .16s; }
-.b2 { animation-delay: .32s; }
-@keyframes boil { 0% { opacity: 1; } 33.4% { opacity: 0; } }
-#ui .note { position: absolute; right: 2rem; bottom: .6rem; padding: 1.3rem 1.5rem 1.1rem; min-width: 19rem; transition: transform .14s ease-out; }
+#ui .note { position: fixed; right: 2.4rem; bottom: 2rem; padding: 1.3rem 1.5rem 1.1rem; min-width: 19rem; transition: transform .14s ease-out; }
 #ui .note:hover { transform: translateY(-.25rem); }
 .note .bg { fill: var(--fibre); }
 .who { display: block; font-size: 1.5rem; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; max-width: 22rem; white-space: nowrap; }
 .who-guns { display: flex; align-items: flex-end; gap: 1.6rem; margin-top: .7rem; }
-.who-guns span { display: block; }
+.who-guns > span { display: block; }
 .who-guns b { display: block; font-size: .95rem; font-weight: 600; margin-top: .3rem; }
 .who-guns .gun { --wfill: var(--fibre); }
+.who-guns .gunpic.long { width: 10.8rem; height: 3.6rem; }
+.who-guns .gunpic.hand { width: 5.4rem; height: 3.6rem; }
 .gun.long { width: 8.6rem; height: 2.9rem; }
 .gun.hand { width: 3.9rem; height: 2.55rem; }
 
@@ -238,13 +248,17 @@ button.keycap:hover .bg { fill: var(--fibre); }
 #ui .other { min-height: 5.4rem; }
 .other strong { font-size: 1.15rem; margin-bottom: .2rem; }
 .maps { display: grid; grid-template-columns: 1fr 1fr; gap: 1.1rem 1.3rem; margin-top: .8rem; }
-#ui .map { padding: .5rem .75rem .55rem; }
+#ui .map { padding: .6rem .75rem .55rem; }
 .map strong { line-height: 1.2; }
-.mapart { width: 100%; height: 6.8rem; }
-.mp-floor, .mp-line { stroke: var(--ink); stroke-width: 1.1; }
-.mp-guide { stroke: var(--guide); stroke-width: .8; }
-.mp-paper { fill: var(--paper) !important; }
-.mp-tone { stroke: var(--ink); stroke-width: .75; opacity: .7; }
+.mapart { width: 100%; height: 9.4rem; margin-bottom: .35rem; }
+.mp-line { stroke: var(--ink); stroke-width: 1; }
+.mp-line.lt { stroke-width: .6; }
+.mp-stair { stroke: var(--ink); stroke-width: .5; }
+.mp-guide { stroke: var(--guide); stroke-width: .7; }
+.mp-room { stroke: var(--guide); stroke-width: .5; opacity: .75; }
+.mp-paper { fill: var(--fibre) !important; }
+.mp-wall { fill: var(--px-g) !important; }
+.mp-tone { stroke: #9a6a18; stroke-width: .5; opacity: .75; }
 #ui .mapdesc { margin-top: .9rem; color: var(--ink-2); min-height: 2.7em; }
 .rules { display: grid; gap: 1.1rem; }
 .solo-rules { margin-top: 2.4rem; }
@@ -288,6 +302,9 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .folk b { font-size: 1.15rem; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folk small { grid-column: 2; min-height: 1.2em; }
 .folk .rdy { grid-column: 3; grid-row: 1 / 3; width: 1.7rem; height: 1.7rem; }
+.folk li { position: relative; }
+#ui .kick { position: absolute; right: 2.5rem; bottom: .45rem; font-size: .87rem; font-weight: 600; color: var(--red); opacity: 0; }
+.folk li:hover .kick, .kick:focus-visible { opacity: 1 !important; }
 .folk .empty b { font-weight: 450; font-size: 1rem; color: var(--ink-2); grid-row: 1 / 3; }
 .folk .empty .head { opacity: .45; }
 .folk .empty .hd-fill { opacity: 0; }
@@ -306,7 +323,8 @@ button.keycap:hover .bg { fill: var(--fibre); }
 #ui .compact .other strong { font-size: .98rem; margin: 0; }
 .s-lobby .mapbox { margin-top: 1.4rem; }
 .s-lobby .maps { gap: .9rem; margin-top: .5rem; }
-.s-lobby .mapart { height: 2.9rem; }
+.s-lobby .mapart { height: 5.2rem; margin-bottom: .2rem; }
+.s-lobby .mp-line { stroke-width: 1.2; }
 .s-lobby .maps { grid-template-columns: repeat(4, 1fr); }
 #ui .s-lobby .map { padding: .35rem .5rem .45rem; }
 #ui .s-lobby .map strong { font-size: .92rem; }
@@ -322,15 +340,17 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .guns { height: calc(100vh - 10.6rem); overflow: hidden auto; padding: .4rem 1.1rem 1rem .7rem; margin-left: -.7rem; scrollbar-width: thin; scrollbar-color: var(--ink-3) transparent; }
 #ui .guns h2 { font-size: 1rem; margin: 1.15rem 0 .5rem; color: var(--ink-2); }
 #ui .guns h2:first-child { margin-top: 0; }
-#ui .gunrow { display: grid; grid-template-columns: 6.6rem 1fr; align-items: center; column-gap: .8rem; width: 100%; padding: .32rem .5rem; margin-bottom: .55rem; }
+#ui .gunrow { display: grid; grid-template-columns: 8.1rem 1fr; align-items: center; column-gap: .8rem; width: 100%; padding: .35rem .6rem; margin-bottom: .55rem; }
 #ui .gunrow .ln { opacity: 0; }
 #ui .gunrow:hover .ln, #ui .gunrow.seen .ln { opacity: .55; }
-.gunrow .gun { grid-row: 1 / 3; width: 6.4rem; height: 2.15rem; }
-.gunrow .gun.hand { width: 3.3rem; justify-self: center; }
-.gunrow span { font-weight: 650; align-self: end; line-height: 1.15; }
+.gunrow .gunpic { grid-row: 1 / 3; width: 8.1rem; height: 2.7rem; }
+.gunrow .gunpic.hand { width: 4rem; justify-self: center; }
+.gunrow .gun-t { font-weight: 650; align-self: end; line-height: 1.15; }
 #ui .gunrow small { visibility: hidden; font-size: .78rem; color: var(--red); font-weight: 650; }
 #ui .gunrow[aria-pressed=true] small { visibility: visible; }
-.stage { height: 19rem; }
+.stage { height: 20.5rem; }
+#ui .spin { position: absolute; right: .9rem; bottom: .45rem; z-index: 2; pointer-events: none; opacity: .8; }
+#weapon-preview:empty ~ .spin { display: none; }
 #weapon-preview { position: absolute; inset: .3rem; z-index: 1; }
 #weapon-preview canvas { width: 100%; height: 100%; display: block; }
 #weapon-preview:not(:empty) + .still { display: none; }
@@ -350,8 +370,8 @@ button.keycap:hover .bg { fill: var(--fibre); }
 #ui .slot { display: grid; grid-template-columns: 1fr auto; align-items: center; width: 100%; padding: .55rem .9rem .6rem; margin-bottom: 1rem; }
 .slot small, .slot strong { grid-column: 1; }
 .slot-a { grid-column: 2; grid-row: 1 / 3; }
-.slot .gun.long { width: 7.6rem; height: 2.55rem; }
-.slot .gun.hand { width: 3.7rem; height: 2.4rem; }
+.slot .gunpic.long { width: 8.1rem; height: 2.7rem; }
+.slot .gunpic.hand { width: 4.05rem; height: 2.7rem; }
 #ui .slot:hover .bg { fill: var(--fibre); }
 .ars-r .field, .ars-r .chk { margin-bottom: .8rem; }
 #ui .ars-r h2 { font-size: 1.1rem; margin: 1.4rem 0 .6rem; }
@@ -390,12 +410,23 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .tips .bg { fill: var(--fibre); }
 .tips li { padding: .35rem 0; }
 .ctl-more { margin-top: 1.3rem; }
+#ui .hints-on { margin-top: 1.7rem; font-size: 1rem; }
 .ctl-more .ctl { grid-template-columns: 4.5rem 1fr; }
+
+/* In a match the settings take half a page, so that every change is seen in the picture at once. */
+.page-settings.in-game::before { display: none; }
+.page-settings.in-game { right: auto; width: 40rem; }
+.in-game .s-settings { padding: 1.7rem 1.6rem 1.6rem 1.9rem; }
+.in-game .s-settings .hdr { flex-wrap: wrap; row-gap: .7rem; }
+.in-game .s-settings .tabs { margin: 0; flex-basis: 100%; gap: 1.6rem; }
+.in-game .s-settings .panel { grid-template-columns: 1fr; gap: 1.8rem; }
+.in-game .s-settings .set-a, .in-game .s-settings .set-b { gap: 1.55rem; }
+.in-game .s-settings .set-foot { margin-top: 1.8rem; }
+.in-game .bind-cols { grid-template-columns: 1fr; gap: 1.5rem; }
 
 /* ---------------------------------------------------------------- pause */
 .page-pause { right: auto; width: 29rem; }
 .page-pause.in-game::before { right: -100vw; }
-.page-pause .sheet { box-shadow: .5rem 0 1.2rem rgba(20, 22, 24, .35); }
 .s-pause { padding: 4.4rem 2.6rem 2rem; }
 #ui .s-pause h1 { font-size: 3.4rem; font-weight: 800; line-height: 1; }
 #ui .pause-n { margin: .7rem 0 2.2rem; }
@@ -417,8 +448,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .dead-w .head { width: 3.4rem; height: 3.5rem; }
 .dead-w strong { font-size: 2.2rem; font-weight: 800; line-height: 1.1; max-width: 26rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dead-k { display: flex; align-items: center; justify-content: center; gap: 1rem; font-weight: 600; }
-.dead-gun .gun.long { width: 6.6rem; height: 2.2rem; }
-.dead-gun .gun.hand { width: 3.2rem; height: 2.1rem; }
+.dead-gun .gunpic.hand { width: 4.4rem; height: 2.9rem; }
 #ui .dead-next { margin-top: .5rem; color: var(--ink-2); }
 @keyframes slip { from { opacity: 0; transform: translateY(1.6rem); } }
 
@@ -439,7 +469,9 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .board { position: absolute; inset: 0; display: grid; place-items: center; z-index: 7; }
 .board-c { width: min(50rem, 88vw); padding: 1.6rem 2.4rem 1.8rem; }
 #ui .board-c h2 { font-size: 1.7rem; font-weight: 800; margin-bottom: .5rem; }
-.tr { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr) repeat(3, 5.4rem) 5rem; align-items: center; gap: .4rem; padding: .28rem .2rem; border-bottom: .07rem solid var(--guide); }
+.no-rounds .tr { grid-template-columns: 2.6rem minmax(0, 1fr) repeat(3, 5.8rem) 4.6rem !important; }
+.no-rounds .tr > :nth-child(3) { display: none; }
+.tr { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr) repeat(4, 5.8rem) 4.6rem; align-items: center; gap: .4rem; padding: .28rem .2rem; border-bottom: .07rem solid var(--guide); }
 .tr .head { width: 2rem; height: 2.05rem; }
 .tr b { font-size: 1.15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tr span { text-align: right; font-weight: 600; }
@@ -457,7 +489,8 @@ button.keycap:hover .bg { fill: var(--fibre); }
 /* ---------------------------------------------------------------- HUD: drawn straight over the picture */
 .hud {
   position: absolute; inset: 0; visibility: hidden; font-weight: 650;
-  --halo: 0 0 .1rem var(--paper), 0 0 .1rem var(--paper), 0 0 .2rem var(--paper), 0 0 .2rem var(--paper), 0 0 .42rem var(--paper), 0 0 .7rem rgba(241, 237, 227, .7);
+  /* A cut-out edge of paper round every letter: eight hard copies, then a soft one. */
+  --halo: .1rem 0 var(--paper), -.1rem 0 var(--paper), 0 .1rem var(--paper), 0 -.1rem var(--paper), .075rem .075rem var(--paper), -.075rem .075rem var(--paper), .075rem -.075rem var(--paper), -.075rem -.075rem var(--paper), 0 0 .3rem var(--paper), 0 0 .5rem rgba(241, 237, 227, .8);
   text-shadow: var(--halo);
 }
 .hud.on { visibility: visible; }
@@ -474,7 +507,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .st-batt path { stroke: var(--ink); stroke-width: 1.5; }
 .st-batt .cell { stroke-width: 3; }
 .st-batt.weak path { stroke: var(--red); }
-.st-fps { display: block; font-size: .82rem; font-weight: 550; white-space: pre; margin-top: .1rem; color: #45423d; }
+.st-fps { display: block; font-size: .87rem; font-weight: 650; white-space: pre; margin-top: .1rem; color: #45423d; }
 #ui .st-obj { font-size: 1rem; margin-top: .6rem; max-width: 22rem; }
 
 .score { position: absolute; left: 0; right: 0; top: 1.1rem; display: flex; flex-direction: column; align-items: center; }
@@ -489,7 +522,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 #ui .hud .rn-g .ho { stroke-width: 4.2; opacity: .6; }
 #ui .hud .mark .ho { stroke-width: 7; opacity: .6; }
 .who-s div { min-width: 4.7rem; }
-#ui .who-s small { display: block; font-size: .82rem; font-weight: 600; color: var(--ink); line-height: 1.1; max-width: 7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ui .who-s small { display: block; font-size: .98rem; font-weight: 700; color: var(--ink); line-height: 1.1; max-width: 8.6rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .who-s.me small { text-decoration: underline; text-decoration-color: var(--red); text-decoration-thickness: .13rem; text-underline-offset: .14rem; }
 .tally { display: block; width: 4.5rem; height: 1.2rem; margin-top: .15rem; }
 .tally path { stroke: var(--ink); stroke-width: 1.8; }
@@ -552,6 +585,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .fd.mine { font-size: 1.12rem; }
 
 .arcs { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
+.arc-r { position: absolute; left: 0; top: 0; }
 .arc { position: absolute; left: -13rem; top: -13rem; width: 26rem; height: 26rem; opacity: 0; will-change: transform, opacity; }
 .arc path { stroke: var(--px-r); stroke-width: 9; }
 .arc .s2 { stroke-width: 5; opacity: .75; }
@@ -567,7 +601,33 @@ button.keycap:hover .bg { fill: var(--fibre); }
 .low.on { opacity: .95; }
 .low.bad { color: var(--red); }
 .low kbd { border: .12rem solid currentColor; border-radius: .3rem .42rem .34rem .46rem; padding: 0 .5rem .08rem; font-weight: 800 !important; background: rgba(241, 237, 227, .75); }
-.spec { position: absolute; left: 50%; bottom: 2.2rem; transform: translateX(-50%); font-size: 1.2rem; }
+.spec { position: absolute; left: 0; right: 0; bottom: 2rem; text-align: center; font-size: 1.4rem; }
+#ui .spec small { display: block; font-size: 1rem; font-weight: 650; color: var(--ink); }
+.count { position: absolute; left: 50%; top: 47%; font-size: 6rem; font-weight: 800; line-height: 1; opacity: 0; transform: translate(-50%, -50%); }
+.hud:has(~ .end:not([hidden])) > * { visibility: hidden; }
+.hud.down .hp, .hud.down .kit, .hud.down .low { visibility: hidden; }
+
+/* First match: a scrap of paper with a drawing of what to do. */
+.howto { position: absolute; left: 1.9rem; top: 6.2rem; width: 19.5rem; text-shadow: none; }
+.howto-c { padding: 1rem 1.3rem 1rem; }
+.howto .bg { fill: var(--paper); }
+.howto-a { height: 6.6rem; margin-bottom: .5rem; }
+.hint-art { display: block; width: 100%; height: 100%; }
+.hint-art .ln { stroke: var(--ink); stroke-width: 2.5; }
+.hint-art .lt { stroke: var(--ink); stroke-width: 1.2; opacity: .7; }
+.hint-art .rd { stroke: var(--red); stroke-width: 2.2; }
+.hint-art .pp { fill: var(--paper) !important; }
+.hint-art .dot { fill: var(--ink) !important; stroke: var(--ink); }
+.hint-art .sc-gun .wl { stroke-width: 1.3; }
+.hf { animation: flip 1.7s steps(1) infinite; }
+.f2 { animation-name: flop; }
+@keyframes flip { 0% { opacity: 1; } 50% { opacity: 0; } }
+@keyframes flop { 0% { opacity: 0; } 50% { opacity: 1; } }
+.howto .caps { justify-content: flex-start; flex-wrap: wrap; }
+#ui .howto .keycap { padding: .16rem .6rem .5rem; font-size: 1.05rem; }
+#ui .howto p { margin: .55rem 0 .5rem; font-size: 1.08rem; font-weight: 600; line-height: 1.32; }
+.howto-ok { position: absolute; right: .6rem; top: .5rem; width: 4rem; height: 3.4rem; }
+#ui .howto-ok .tick { stroke-width: 6; transition-duration: .3s; }
 .flash { position: absolute; inset: 0; background: #fbfaf6; opacity: 0; }
 
 /* Names are cut with an ellipsis; the padding keeps accents and descenders inside the clip. */
@@ -585,8 +645,7 @@ button.keycap:hover .bg { fill: var(--fibre); }
 
 /* ---------------------------------------------------------------- short or narrow windows */
 @media (max-width: 1100px) {
-  .s-main { grid-template-columns: 31rem 1fr; }
-  .logo-art { width: 30rem; height: 6.7rem; }
+
   .ars { grid-template-columns: 17.5rem minmax(0, 1fr) 18.5rem; gap: 1.6rem; }
   .cols { gap: 2.2rem; }
   .panel { gap: 3rem; }
@@ -594,13 +653,15 @@ button.keycap:hover .bg { fill: var(--fibre); }
   .ctl { grid-template-columns: 9.6rem 1fr; gap: .7rem; }
   .tabs { gap: 1.4rem; }
   .duel .faces2 .head { width: 5.3rem; height: 5.43rem; }
-  .duel .faces3 .head { width: 3.3rem; height: 3.4rem; }
+  .duel .faces3 .head { width: 3rem; height: 3.1rem; }
+  .s-solo .mapart { height: 7.8rem; }
+  .s-solo .go { margin-top: .8rem; }
   .compact .duel .faces .head { width: 1.75rem; height: 1.8rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   #ui *, #ui *::before { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; transition-delay: 0s !important; }
-  .boil { animation: none !important; }
-  .b0 { opacity: 1; }
+  .hf { animation: none !important; }
+  .hf:not(.f2) { opacity: 0; }
   .st-rec { animation: none !important; opacity: 1; }
 }

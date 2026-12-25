@@ -2,8 +2,11 @@
 //
 // - Fixed 60 Hz step with interpolation, so the result does not depend on the frame rate.
 // - Every joint of the animated skeleton is a particle: the body starts from the exact drawn pose and speed.
-// - Muscle tone (distances of the last living pose) fades over a quarter of a second, so people crumple
-//   instead of turning into string at once.
+// - Muscle tone (distances of the last living pose) fades within half a second, legs and trunk at their own pace, so
+//   people buckle, topple or drop instead of turning into string at once.
+// - The solver may never add energy: whatever the constraints do, a body only moves with the speed it had plus
+//   what gravity gave it. That is what keeps folded, wedged or wall-bound poses from kicking.
+// - Every fall has its own resting posture (a bent knee, spread arms), pulled in weakly on the way down.
 // - Knees and elbows bend one way, the spine and the neck are stiff, feet cannot fold through the shins.
 // - Nothing is allocated after construction.
 
@@ -32,7 +35,12 @@ const BONES = [
   HIL, HIR, SP1, HIL, SP1, HIR, SHL, SHR, SP2, SHL, SP2, SHR,
 ];
 // Pairs that keep their distance while the muscles still work.
-const TONE = [HIL, ANL, HIR, ANR, SHL, HAL, SHR, HAR, KNL, KNR, HED, PEL, HAL, SP1, HAR, SP1, NEK, KNL, NEK, KNR];
+const TONE = [HIL, ANL, HIR, ANR, KNL, KNR, NEK, KNL, NEK, KNR, HED, PEL, SHL, HAL, SHR, HAR, HAL, SP1, HAR, SP1];
+const TONE_LEGS = 5;                // the first so many belong to the legs
+// Resting posture: i, j; the wanted range is drawn anew for each fall.
+const REST = [HIL, ANL, HIR, ANR, ANL, ANR, KNL, KNR, HAL, PEL, HAR, PEL, ELL, SP1, ELR, SP1, HAL, SHL, HAR, SHR];
+// Limbs that also touch the world with their middle.
+const MIDS = [HIL, KNL, HIR, KNR, KNL, ANL, KNR, ANR, SHL, ELL, SHR, ELR, ELL, HAL, ELR, HAR, PEL, SP2];
 // Ranges in metres: i, j, min, max.
 const LIMITS = [
   PEL, SP2, 0.325, 9, SP1, NEK, 0.325, 9, PEL, NEK, 0.44, 9, SP2, HED, 0.325, 9, SP1, HED, 0.44, 9,
@@ -46,7 +54,7 @@ const LIMITS = [
   HAL, HED, 0.17, 9, HAR, HED, 0.17, 9,
 ];
 
-const NB = BONES.length / 2, NT = TONE.length / 2, NL = LIMITS.length / 4;
+const NB = BONES.length / 2, NT = TONE.length / 2, NL = LIMITS.length / 4, NR = REST.length / 2;
 
 /** Boxes near a point, copied out of the World so that the solver touches one small flat array. */
 class NearBoxes {
@@ -163,6 +171,48 @@ class Verlet {
     }
   }
 
+  /** The middle of a limb against boxes: both ends move, so an edge cannot cut through a thigh. */
+  collideMid(i, j, r) {
+    const p = this.p, b = this.near.b, nb = this.near.n * 6, a = i * 3, c = j * 3, cn = this.cn;
+    for (let k = 0; k < nb; k += 6) {
+      const x = (p[a] + p[c]) * 0.5, y = (p[a + 1] + p[c + 1]) * 0.5, z = (p[a + 2] + p[c + 2]) * 0.5;
+      if (x + r <= b[k] || x - r >= b[k + 3] || y + r <= b[k + 1] || y - r >= b[k + 4] || z + r <= b[k + 2] || z - r >= b[k + 5]) continue;
+      let nx = x - (x < b[k] ? b[k] : x > b[k + 3] ? b[k + 3] : x), ny = y - (y < b[k + 1] ? b[k + 1] : y > b[k + 4] ? b[k + 4] : y), nz = z - (z < b[k + 2] ? b[k + 2] : z > b[k + 5] ? b[k + 5] : z);
+      const d2 = nx * nx + ny * ny + nz * nz;
+      let push;
+      if (d2 >= r * r) continue;
+      if (d2 > 1e-12) { const d = Math.sqrt(d2); nx /= d; ny /= d; nz /= d; push = r - d; } else {
+        // Inside: out through the nearest face, the top being the favourite.
+        nx = 0; ny = 1; nz = 0; push = (b[k + 4] + r - y) * 0.7;
+        let g = x - b[k] + r; if (g < push) { push = g; nx = -1; ny = 0; nz = 0; }
+        g = b[k + 3] + r - x; if (g < push) { push = g; nx = 1; ny = 0; nz = 0; }
+        g = z - b[k + 2] + r; if (g < push) { push = g; nx = 0; ny = 0; nz = -1; }
+        g = b[k + 5] + r - z; if (g < push) { push = g; nx = 0; ny = 0; nz = 1; }
+        push = Math.min(push, 0.05);
+      }
+      p[a] += nx * push; p[a + 1] += ny * push; p[a + 2] += nz * push; p[c] += nx * push; p[c + 1] += ny * push; p[c + 2] += nz * push;
+      if (!this.hit[i]) { this.hit[i] = 1; cn[a] = nx; cn[a + 1] = ny; cn[a + 2] = nz; }
+      if (!this.hit[j]) { this.hit[j] = 1; cn[c] = nx; cn[c + 1] = ny; cn[c + 2] = nz; }
+    }
+  }
+
+  /** Kinetic energy (mass, metres per step). */
+  motion() {
+    const p = this.p, q = this.q;
+    let e = 0;
+    for (let i = 0, o = 0; i < this.n; i++, o += 3) { const x = p[o] - q[o], y = p[o + 1] - q[o + 1], z = p[o + 2] - q[o + 2]; e += (x * x + y * y + z * z) / this.w[i]; }
+    return e * 0.5;
+  }
+  /** Height of all the mass together, mass times metres. */
+  lift() { let h = 0; for (let i = 0; i < this.n; i++) h += this.p[i * 3 + 1] / this.w[i]; return h; }
+  /** Takes away whatever the solver invented: no more motion than before plus the work of gravity. */
+  tame(before, height) {
+    const e = this.motion(), most = Math.max(0, before + GRAVITY * (height - this.lift())) + 1e-9;
+    if (e <= most) return;
+    const k = 1 - Math.sqrt(most / e), p = this.p, q = this.q;
+    for (let i = 0, n = this.n * 3; i < n; i++) q[i] += (p[i] - q[i]) * k;
+  }
+
   /** Once per step: contacts lose their normal speed and part of the sliding. */
   friction(mu) {
     const p = this.p, q = this.q, cn = this.cn;
@@ -219,13 +269,27 @@ export class Ragdoll extends Verlet {
     this.bone = new Float64Array(NB);
     this.tone = new Float64Array(NT);
     this.elbow = new Float64Array(6);          // remembered hinge axes, left and right
+    this.lo = new Float64Array(NL); this.hi = new Float64Array(NL);     // ranges the living pose already broke
+    this.rest0 = new Float64Array(NR); this.rest1 = new Float64Array(NR);
+    this.legs = 0.26; this.trunk = 0.26;       // seconds until the muscles have let go
+  }
+
+  /** Draws the resting posture; u: function returning 0..1. */
+  posture(u) {
+    const a = this.rest0, b = this.rest1, k = u() < 0.5 ? 0 : 1;
+    a.fill(0); b.fill(9);
+    // One knee drawn up, the other leg nearly straight.
+    b[k] = 0.5 + 0.22 * u(); b[1 - k] = 0.74 + 0.11 * u();
+    a[2] = 0.24 + 0.36 * u(); a[3] = 0.16 + 0.24 * u();
+    a[4] = 0.3 + 0.34 * u(); a[5] = 0.3 + 0.34 * u(); a[6] = 0.26 + 0.14 * u(); a[7] = 0.26 + 0.14 * u();
+    b[8] = 0.36 + 0.2 * u(); b[9] = 0.36 + 0.2 * u();
   }
 
   /**
    * pose, vel: JOINTS*3 numbers (metres, metres per second). The blow (dx,dy,dz) arrives at joint `at` with
-   * `speed` m/s; the body takes its share of it.
+   * `speed` m/s; the body takes its share of it. `spin` (rad/s) turns the trunk about the vertical.
    */
-  start(pose, vel, dx, dy, dz, speed, at) {
+  start(pose, vel, dx, dy, dz, speed, at, spin = 0) {
     const p = this.p, q = this.q;
     p.set(pose);
     const hx = p[at * 3], hy = p[at * 3 + 1], hz = p[at * 3 + 2];
@@ -234,10 +298,13 @@ export class Ragdoll extends Verlet {
       // The struck spot takes the full blow, the rest follows with the distance.
       const k = 0.24 + 0.76 * Math.exp(-(ex * ex + ey * ey + ez * ez) * 11);
       const f = speed * k;
-      q[o] = p[o] - clamp(vel[o] + dx * f, -8, 8) * H;
+      const sx = spin * (p[o + 2] - p[2]), sz = -spin * (p[o] - p[0]);
+      q[o] = p[o] - clamp(vel[o] + dx * f + sx, -8, 8) * H;
       q[o + 1] = p[o + 1] - clamp(vel[o + 1] + dy * f, -8, 8) * H;
-      q[o + 2] = p[o + 2] - clamp(vel[o + 2] + dz * f, -8, 8) * H;
+      q[o + 2] = p[o + 2] - clamp(vel[o + 2] + dz * f + sz, -8, 8) * H;
     }
+    // A folded or twisted body may break the ranges at first; it is eased into them instead of being thrown.
+    for (let i = 0, k = 0; i < NL; i++, k += 4) { const d = this._dist(LIMITS[k], LIMITS[k + 1]); this.lo[i] = Math.min(LIMITS[k + 2], d); this.hi[i] = Math.max(LIMITS[k + 3], d); }
     for (let i = 0; i < NB; i++) this.bone[i] = this._dist(BONES[i * 2], BONES[i * 2 + 1]);
     for (let i = 0; i < NT; i++) this.tone[i] = this._dist(TONE[i * 2], TONE[i * 2 + 1]);
     this.elbow.fill(0);
@@ -266,7 +333,8 @@ export class Ragdoll extends Verlet {
     let sx = p[c] - p[b], sy = p[c + 1] - p[b + 1], sz = p[c + 2] - p[b + 2];
     const sl = Math.hypot(sx, sy, sz) + 1e-9;
     // Forward component of the shin must stay below a slight natural flexion.
-    const over = (sx * fx + sy * fy + sz * fz) + sl * 0.05;
+    // A joint caught on the wrong side is walked back over several steps, not thrown there in one.
+    const over = Math.min((sx * fx + sy * fy + sz * fz) + sl * 0.05, 0.02);
     if (over > 0) {
       const wk = this.w[kn], wa = this.w[an], wh = this.w[hi], f = over * 0.5 / (wk + (wa + wh) * 0.5);
       p[b] += fx * f * wk; p[b + 1] += fy * f * wk; p[b + 2] += fz * f * wk;
@@ -279,7 +347,7 @@ export class Ragdoll extends Verlet {
     const gx = uy * rz - uz * ry, gy = uz * rx - ux * rz, gz = ux * ry - uy * rx;   // up x right = front
     const back = -(tx * gx + ty * gy + tz * gz) - 0.45;
     if (back > 0) {
-      const m = back * tl * 0.3;
+      const m = Math.min(back * tl * 0.3, 0.008);
       p[b] += gx * m; p[b + 1] += gy * m; p[b + 2] += gz * m;
       const h = m * 0.4;
       p[SP1 * 3] += gx * h; p[SP1 * 3 + 1] += gy * h; p[SP1 * 3 + 2] += gz * h;
@@ -310,7 +378,7 @@ export class Ragdoll extends Verlet {
     const sl = Math.hypot(sx, sy, sz);
     if (sl < 0.2) return;
     sx /= sl; sy /= sl; sz /= sl;
-    const d = ux * sx + uy * sy + uz * sz, want = 0.012 - d;
+    const d = ux * sx + uy * sy + uz * sz, want = Math.min(0.012 - d, 0.02);
     if (want <= 0) return;
     const m = want * 0.5;
     p[b] += sx * m; p[b + 1] += sy * m; p[b + 2] += sz * m;
@@ -324,17 +392,25 @@ export class Ragdoll extends Verlet {
     this.near.refresh(world, p[0], p[1], p[2]);
     // Air costs little; a body that has mostly settled is calmed down so the final rest is invisible.
     const calm = clamp01((this.age - 1.6) / 1.6);
+    const before = this.motion(), height = this.lift();
     this.integrate(0.9915 - 0.10 * calm);
-    const tone = 0.22 * clamp01(1 - this.age / 0.26);
+    const tl = 0.22 * clamp01(1 - this.age / this.legs), tu = 0.22 * clamp01(1 - this.age / this.trunk);
+    const ease = clamp01(this.age / 0.5), rest = 0.035 * clamp01((this.age - 0.15) / 0.4) * (1 - calm);
     for (let it = 0; it < ITER; it++) {
-      if (tone > 0.001) for (let i = 0; i < NT; i++) this.range(TONE[i * 2], TONE[i * 2 + 1], this.tone[i], this.tone[i], tone);
-      for (let i = 0, k = 0; i < NL; i++, k += 4) this.range(LIMITS[k], LIMITS[k + 1], LIMITS[k + 2], LIMITS[k + 3], 0.5);
+      if (tl > 0.001) for (let i = 0; i < TONE_LEGS; i++) this.range(TONE[i * 2], TONE[i * 2 + 1], this.tone[i], this.tone[i], tl);
+      if (tu > 0.001) for (let i = TONE_LEGS; i < NT; i++) this.range(TONE[i * 2], TONE[i * 2 + 1], this.tone[i], this.tone[i], tu);
+      if (rest > 0.001) for (let i = 0; i < NR; i++) this.range(REST[i * 2], REST[i * 2 + 1], this.rest0[i], this.rest1[i], rest);
+      for (let i = 0, k = 0; i < NL; i++, k += 4) this.range(LIMITS[k], LIMITS[k + 1], this.lo[i] + (LIMITS[k + 2] - this.lo[i]) * ease, this.hi[i] + (LIMITS[k + 3] - this.hi[i]) * ease, 0.5);
       this._knee(HIL, KNL, ANL); this._knee(HIR, KNR, ANR);
       this._elbow(SHL, ELL, HAL, 0, true); this._elbow(SHR, ELR, HAR, 3, true);
       for (let i = 0; i < NB; i++) this.range(BONES[i * 2], BONES[i * 2 + 1], this.bone[i], this.bone[i], 1);
-      if (it & 1 || it === ITER - 1) this.collide();
+      if (it & 1 || it === ITER - 1) {
+        this.collide();
+        if (it > 4) for (let i = 0; i < MIDS.length; i += 2) this.collideMid(MIDS[i], MIDS[i + 1], 0.036);
+      }
     }
     this.friction(0.34);
+    this.tame(before, height);
     this.rest(0.085, 3.8);
   }
 
@@ -391,6 +467,7 @@ export class DropBody extends Verlet {
       this.acc -= H; this.age += H;
       this.a.set(this.p);
       this.near.refresh(world, this.p[0], this.p[1], this.p[2]);
+      const before = this.motion(), height = this.lift();
       this.integrate(0.994 - 0.08 * clamp01((this.age - 1.4) / 1.4));
       for (let it = 0; it < 7; it++) {
         const n = this.len;
@@ -398,6 +475,7 @@ export class DropBody extends Verlet {
         this.collide();
       }
       this.friction(0.28);
+      this.tame(before, height);
       this.rest(0.07, 3.6);
     }
     if (this.asleep) this.acc = 0;

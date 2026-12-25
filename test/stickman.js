@@ -11,6 +11,7 @@ import { Actor, newCmd } from '../js/game/actor.js';
 import { WEAPONS, WEAPON_IDS } from '../js/weapons/defs.js';
 import { StickmanSystem, preloadStickmen } from '../js/chars/stickman.js';
 import * as J from '../js/chars/ragdoll.js';
+import { Track } from '../js/net/net.js';
 
 const errors = [];
 addEventListener('error', (e) => errors.push(String(e.message)));
@@ -73,14 +74,30 @@ function actor(x, y, z, yaw, weapon = 'sokol', sight = 'iron') {
   a.sm.respawn();
   return a;
 }
+/** With `net` on, the figure is a puppet: 30 states a second, 25-45 ms late, played back through the real Track. */
+const net = { on: false, track: new Track(), next: 0, wire: [], out: new Float64Array(12) };
+function puppet(a) {
+  const b = a.body, w = a.weapon, s = a.sm.state, ms = time * 1000;
+  if (ms >= net.next) {
+    net.next = ms + 33.3;
+    net.wire.push({ at: ms + 25 + Math.random() * 20, ms, r: { x: b.x, y: b.y, z: b.z, yaw: a.yaw, pitch: a.pitch, vx: b.vx, vy: b.vy, vz: b.vz, crouch: a.crouch, lean: a.lean, ads: a.ads, sprint: a.sprint, alive: true, grounded: b.grounded, light: false, laser: false, action: a.action(), actionT: Math.round(a.actionT() * 255) / 255, weapon: w.id, sight: w.sight, suppressor: false, hp: 100 } });
+  }
+  while (net.wire.length && net.wire[0].at <= ms) { const m = net.wire.shift(); net.track.push(m.r, m.ms, ms); }
+  const m = net.track.sample(ms, net.out), o = net.out;
+  if (!m) return false;
+  s.x = o[0]; s.y = o[1]; s.z = o[2]; s.yaw = o[3]; s.pitch = o[4]; s.vx = o[5]; s.vy = o[6]; s.vz = o[7]; s.crouch = o[8]; s.lean = o[9]; s.ads = o[10]; s.sprint = o[11];
+  s.grounded = m.grounded; s.weapon = m.weapon; s.sight = m.sight; s.action = m.action; s.actionT = m.actionT;
+  return true;
+}
 function pose(a) {
+  if (net.on && puppet(a)) return;
   const s = a.sm.state, b = a.body, w = a.weapon;
   s.x = b.x; s.y = b.y; s.z = b.z; s.yaw = a.yaw; s.pitch = a.pitch; s.vx = b.vx; s.vy = b.vy; s.vz = b.vz;
   s.crouch = a.crouch; s.lean = a.lean; s.grounded = b.grounded; s.ads = a.ads; s.sprint = a.sprint;
   s.weapon = w.id; s.sight = w.sight; s.suppressor = w.suppressor; s.light = w.light; s.action = a.action(); s.actionT = a.actionT();
 }
 let cast = [], time = 0;
-const clear = () => { while (sys.list.length) sys.remove(sys.list[0]); cast = []; nid = 0; time = 0; };
+const clear = () => { net.track.clear(); net.wire.length = 0; net.next = 0; while (sys.list.length) sys.remove(sys.list[0]); cast = []; nid = 0; time = 0; };
 function step(dt, script) {
   time += dt;
   for (const a of cast) {
@@ -115,8 +132,13 @@ const S = {
   stairsup: { x: 9.2, z: 0.5, dur: 4, run: go({ mz: 1, walk: true }) },
   stairsjog: { x: 9.2, z: 2, dur: 3, run: go({ mz: 1 }) },
   stairsdown: { x: 9.2, y: RISE * 9, z: -7, yaw: Math.PI, dur: 5, run: go({ mz: 1, walk: true }) },
+  stairsdownjog: { x: 9.2, y: RISE * 9, z: -8, yaw: Math.PI, dur: 4, run: go({ mz: 1 }) },
+  standup: { x: 9.2, y: RISE * 4, z: -3, dur: 3, run: (a, t) => { a.cmd.crouch = t > 1; a.cmd.mz = t > 0.1 && t < 0.45 ? 0.6 : 0; } },
+  standdown: { x: 9.2, y: RISE * 4, z: -3, yaw: Math.PI, dur: 3, run: (a, t) => { a.cmd.crouch = t > 1; a.cmd.mz = t > 0.1 && t < 0.45 ? 0.6 : 0; } },
+  standside: { x: 9.2, y: RISE * 4, z: -3, yaw: Math.PI / 2, dur: 3, run: (a, t) => { a.cmd.crouch = t > 1; a.cmd.mz = t > 0.1 && t < 0.45 ? 0.6 : 0; } },
   jump: { dur: 2, run: (a, t) => { a.cmd.jump = t > 0.5 && t < 0.6; } },
   runjump: { z: 10, dur: 2.6, run: (a, t) => { a.cmd.mz = 1; a.cmd.jump = t > 1.2 && t < 1.3; } },
+  mantle: { x: -13, z: 0.6, dur: 2.6, run: (a, t) => { a.cmd.mz = t < 1.3 ? 1 : 0; a.cmd.jump = t > 0.45 && t < 0.5; } },
   leanR: { dur: 2.4, run: (a, t) => { a.cmd.lean = t > 0.4 && t < 1.7 ? 1 : 0; a.cmd.ads = true; } },
   leanL: { dur: 2.4, run: (a, t) => { a.cmd.lean = t > 0.4 && t < 1.7 ? -1 : 0; a.cmd.ads = true; } },
   aim: { dur: 2.5, run: (a, t) => { a.cmd.ads = t > 0.3 && t < 1.9; } },
@@ -163,7 +185,7 @@ const draw = () => { fx.time += 1 / 60; R.render(1 / 60, fx); };
 function size(w, h) { const d = Math.min(devicePixelRatio, [1, 1.25, 1.5][R.tier]); canvas.style.width = w / d + 'px'; canvas.style.height = h / d + 'px'; R.resize(); }
 
 const T = window.T = {
-  R, sys, world, errors, S, J, THREE, preload, actor, step, clear, kill, pose, begin, look, draw, size, fx,
+  R, sys, world, errors, S, J, THREE, net, preload, actor, step, clear, kill, pose, begin, look, draw, size, fx,
   get cast() { return cast; }, set cast(v) { cast = v; },
   /** Contact sheet of one scenario. `view` may be a name or angle; the camera follows the body. */
   film(name, o = {}) {
@@ -293,6 +315,84 @@ const T = window.T = {
     }
     const w = each.slice(60).sort((p, q) => p - q);
     return { mean: +(w.reduce((p, q) => p + q, 0) / w.length).toFixed(4), median: w[w.length >> 1], p99: w[Math.floor(w.length * 0.99)], max: w[w.length - 1] };
+  },
+  /** Every frame in which a joint changes its speed by more than `th` m/s: time, joint, jump, state of the feet. */
+  pops(name, th = 6, o = {}) {
+    const s = S[name], fps = o.fps || 120, a = begin(name, o), sm = a.sm, p = sm.P, ev = [];
+    let prev = null, pv = null;
+    for (let f = 0; f < s.dur * fps; f++) {
+      step(1 / fps, s.run);
+      if (!sm.alive) break;
+      if (prev) {
+        const c = new Float64Array(63);
+        for (let i = 0; i < 63; i++) c[i] = (p[i] - prev[i]) * fps;
+        if (pv && f > 3) {
+          let b = 0, j = 0;
+          for (let i = 0; i < 21; i++) { const d = Math.hypot(c[i * 3] - pv[i * 3], c[i * 3 + 1] - pv[i * 3 + 1], c[i * 3 + 2] - pv[i * 3 + 2]); if (d > b) { b = d; j = i; } }
+          if (b > th) ev.push([(f / fps).toFixed(3), j, b.toFixed(1), sm.feet.map((F) => F.mode + ':' + F.s.toFixed(2) + ':' + F.pitch.toFixed(2)).join('/'), 'd' + sm.drop0.toFixed(3), 'yo' + sm.yOff.toFixed(3), 'y' + a.body.y.toFixed(2)].join(' '));
+        }
+        pv = c;
+      }
+      prev = p.slice();
+    }
+    return ev;
+  },
+  /** Several filmstrips under each other: [[name, options], ...], ten moments each. */
+  multi(list, h = 225) {
+    const keep = document.createElement('canvas'), k = keep.getContext('2d');
+    keep.width = innerWidth; keep.height = h * list.length;
+    list.forEach(([n, o], i) => { T.film(n, { h, n: 10, cols: 10, ...o }); k.drawImage(out, 0, i * h); k.fillStyle = '#b00'; k.font = 'bold 13px sans-serif'; k.fillText(n + ' ' + ((o && o.view) || 'side') + ' ' + ((o && o.weapon) || ''), 50, i * h + 13); });
+    out.width = keep.width; out.height = keep.height; cx.drawImage(keep, 0, 0);
+    return errors.slice(0, 3);
+  },
+  /** Ten falls: how they look `at` seconds after the hit. dirs in degrees relative to the facing (0 = shot from behind). */
+  gallery(at = 2.5, o = {}) {
+    const W = Math.floor(innerWidth / 10), Hh = o.h || 220, rows = o.rows || 1, bad = [];
+    const keep = document.createElement('canvas'), k = keep.getContext('2d');
+    keep.width = W * 10; keep.height = Hh * rows;
+    size(W, Hh);
+    const names = o.names || ['idle', 'jog', 'sprint', 'crouch', 'strafeL', 'back', 'walk', 'adswalk', 'crouchwalk', 'idle'], parts = ['torso', 'head', 'torso', 'arm', 'leg'];
+    for (let n = 0; n < rows * 10; n++) {
+      const name = names[n % names.length], s = S[name], a = begin(name, { weapon: WEAPON_IDS[(n * 5) % WEAPON_IDS.length], ...o }), p = a.sm.P, dir = o.dir ?? n * 0.7;
+      for (let f = 0; f < 130; f++) step(1 / 120, name === 'crouch' ? S.crouchads.run : s.run);
+      kill(a, Math.sin(dir), 0, Math.cos(dir), o.force || 2 + (n % 3), o.part || parts[n % 5]);
+      let mx = 0, last = p.slice();
+      for (let f = 0; f < at * 120; f++) { step(1 / 120, null); for (let i = 0; i < 63; i++) { mx = Math.max(mx, Math.abs(p[i] - last[i]) * 120); last[i] = p[i]; } }
+      let low = 9; for (let i = 0; i < 21; i++) low = Math.min(low, p[i * 3 + 1] - a.sm.ragdoll.r[i]);
+      bad.push(`${name} ${o.part || parts[n % 5]} vmax ${mx.toFixed(1)} stretch ${a.sm.ragdoll.stretch().toFixed(3)} low ${low.toFixed(3)} asleep ${a.sm.ragdoll.asleep}`);
+      look((p[0] + p[9]) / 2, 0.2, (p[2] + p[11]) / 2, o.angle ?? 0.5, 4.2, 30, o.pitch ?? -0.6); R.fixedScale = 1; draw(); draw();
+      const x = (n % 10) * W, y = Math.floor(n / 10) * Hh;
+      k.drawImage(canvas, 0, 0, canvas.width, canvas.height, x, y, W, Hh); k.fillStyle = '#b00'; k.font = '11px sans-serif'; k.fillText(name + ' ' + (o.part || parts[n % 5]), x + 4, y + 12); k.strokeRect(x + 0.5, y + 0.5, W, Hh);
+    }
+    out.width = keep.width; out.height = keep.height; cx.drawImage(keep, 0, 0);
+    return bad;
+  },
+  /** Joints that move faster than `th` m/s in N falls: counts per joint and the first examples. */
+  snaps(N = 60, th = 9) {
+    const ev = {}, list = [], names = ['idle', 'jog', 'sprint', 'crouch', 'strafeL', 'back', 'walk'];
+    let awake = 0, total = 0, stretch = 0;
+    for (let n = 0; n < N; n++) {
+      const nm = names[n % 7], a = begin(nm), p = a.sm.P;
+      for (let f = 0; f < 100; f++) step(1 / 120, nm === 'crouch' ? S.crouchads.run : S[nm].run);
+      kill(a, Math.sin(n * 0.7), 0, Math.cos(n * 0.7), 2 + (n % 3), ['torso', 'head', 'torso', 'arm', 'leg'][n % 5]);
+      let last = p.slice(), sleep = 0;
+      for (let f = 0; f < 500; f++) {
+        step(1 / 120, null);
+        stretch = Math.max(stretch, a.sm.ragdoll.stretch());
+        if (!sleep && a.sm.ragdoll.asleep) sleep = f / 120;
+        for (let j = 0; j < 21; j++) {
+          const d = Math.hypot(p[j * 3] - last[j * 3], p[j * 3 + 1] - last[j * 3 + 1], p[j * 3 + 2] - last[j * 3 + 2]) * 120;
+          if (d > th) { ev[j] = (ev[j] || 0) + 1; if (list.length < 30) list.push(`${n}:${j}@${(f / 120).toFixed(2)}=${d.toFixed(0)}`); }
+        }
+        last = p.slice();
+      }
+      total += sleep; if (!sleep) awake++;
+    }
+    return JSON.stringify({ ev, list, meanSleep: +(total / N).toFixed(2), awake, stretch });
+  },
+  /** One line per movement scenario. */
+  sweep(names = ['walk', 'jog', 'sprint', 'adswalk', 'strafeL', 'strafeR', 'strafeAds', 'back', 'backwalk', 'diag', 'startstop', 'zigzag', 'turn', 'turnfast', 'crouch', 'crouchwalk', 'stairsup', 'stairsjog', 'stairsdown', 'stairsdownjog', 'jump', 'runjump', 'leanR', 'aimup', 'aimdown'], o = {}) {
+    return names.map((n) => { const m = T.measure(n, o); return `${n}: slide ${m.slide} pop ${m.popJ} (${m.popJn}) pelvis ${m.popP}@${m.popAt} knee ${m.hyper} under ${m.under} hands ${m.handL}/${m.handR} drop ${m.dropMax} nan ${m.nan} steps ${m.steps}`; }).join('\n');
   },
   joint(i) { const p = cast[0].sm.P; return [p[i * 3], p[i * 3 + 1], p[i * 3 + 2]].map((v) => +v.toFixed(3)); },
 };

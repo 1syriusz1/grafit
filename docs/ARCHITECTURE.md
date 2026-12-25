@@ -115,8 +115,13 @@ Transparent materials write `oNormal = vec4(0.0)` so blending leaves the normals
 Shadows: static sun map baked once; a small dynamic map for objects with `layers` bit 2 on 'high' only.
 Geometry fed to sketch materials: `position`, `normal`, `color` (vec3, display-space 0..1), `aId`.
 InstancedMesh may use `instanceColor`; per-instance id comes from an InstancedBufferAttribute `aInstId`.
-Steady lamps are baked into one light volume. Lamps with flicker > 0 go into a second one: four strengths per cell plus whose they are;
+Light is baked in setEnvironment() on a grid of about 42 cm (0.5 s): walls between cells come from the solids of `world`, so nothing leaks.
+`low` reads direct + bounced light from one volume. `medium` and `high` read only the bounced light there and add up to four key lamps
+per pixel: true position, falloff, highlight and soft shadows from a depth atlas (six views per lamp, drawn once). The one to three lamps
+nearest the camera also throw the shadows of figures (layer 2). Lamps with flicker > 0: four strengths per cell plus whose they are;
 `uFlick[row]` holds the light of each right now, so nothing is rebaked and any number (up to 32) costs two fetches.
+Floors mirror the previous picture (`uPrev`, a quarter of the size), which also feeds the glow round lamps.
+Each quality level has its own surface shaders (define TIER); a material derived from sketchMaterial() must keep its `defines`.
 The fourth byte of the static vertex colour is a code written by setEnvironment(): material, or GLOW + row for the glass of a lamp.
 Map code leaves it at 255. inkMaterial takes `glow` and `wet`; a shape may set the GLSL global `gGlow`.
 A door leaf is a Mesh with `sketchMaterial('object')`, `mesh.userData.staticShadow = true`, in the scene (or map.group) before `bakeShadows()`, NOT on layer 2.

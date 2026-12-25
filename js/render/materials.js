@@ -319,6 +319,9 @@ export const MAX_POINTS = 6;          // the last one is kept for the glow of th
 export const MAX_SPOTS = 4;
 export const MAX_FLICKER = 32;        // lamps of a map whose brightness may change
 export const GLOW = 200;              // vertex colour code: glowing part of dying lamp code - GLOW, or of a steady one (+ MAX_FLICKER)
+export const MAX_KEYS = 64;           // lamps with shadow maps of their own
+export const KEY_DYN = 3;             // of these, how many also show the shadows of moving figures at a time
+const KEY_POWER = '7.0';
 export const POINT_SHADOWS = 2;       // flashes that may cast shadows at the same time
 
 /** Shared uniforms: every material holds references to these very objects. SketchRenderer writes them. */
@@ -357,7 +360,6 @@ export const sketch = {
   uSpotCol: { value: new Float32Array(MAX_SPOTS * 4) },                // rgb, 1 = has a shadow map
   uSpotMat: { value: new Float32Array(MAX_SPOTS * 16) },               // world -> its tile of the shadow atlas
   uSpotRect: { value: new Float32Array(MAX_SPOTS * 4) },               // that tile in uv: min xy, max xy
-  uSpotSoft: { value: 0 },                           // 1 = four shadow taps for the player's own torch
   uTorchMap: { value: null },                        // depth atlas of torches and flashes
   uTorchTexel: { value: new THREE.Vector2(1, 1) },   // one texel of it in uv
   uPointRow: { value: new Float32Array(POINT_SHADOWS * 4) },           // first tile xy, size of a tile xy (six in a row)
@@ -366,6 +368,16 @@ export const sketch = {
   uFloor: { value: 0.02 },                           // what an eye used to the dark still makes out
   uDetail: { value: 2 },                             // 0 low, 1 medium, 2 high
   uGrain: { value: grainTexture },
+  // ---- surfaces only: indirect light and key lamps, see SketchRenderer._bakeLight()
+  uBase: { value: voidVolume }, uBaseF: { value: voidVolume }, uAux: { value: voidVolume },
+  uFlickS: { value: new Float32Array(MAX_FLICKER * 4) },
+  uSunColor: { value: new THREE.Vector3(1.06, 1.0, 0.86) },
+  uSunRaw: { value: null }, uSunN: { value: new THREE.Matrix3() }, uSunCfg: { value: new THREE.Vector2(0, 1 / 2048) },
+  uGridN: { value: new THREE.Vector3(1, 1, 1) },
+  uKeyTex: { value: null }, uKeyMap: { value: null }, uKeyCfg: { value: new THREE.Vector2(1, 1) },
+  uKeyDyn: { value: new Float32Array(KEY_DYN * 4).fill(-1) }, uKeyDynMat: { value: new Float32Array(KEY_DYN * 16) },
+  uSpotLens: { value: new THREE.Vector3(1, 1, 24) },
+  uPrev: { value: null }, uPrevMat: { value: new THREE.Matrix4() }, uPrevCfg: { value: new THREE.Vector3() },
   uHatch: { value: hatchTexture },
   uNoise: { value: noiseTexture },
 };
@@ -421,7 +433,7 @@ uniform vec3 uCamPos;
 uniform float uPixel;
 uniform float uMinPx;
 #ifdef K_STATIC
-uniform vec4 uFlick[${MAX_FLICKER}];
+uniform vec4 uFlickS[${MAX_FLICKER}];
 #endif
 out vec3 vW;
 out vec3 vN;
@@ -432,7 +444,7 @@ out vec3 vPN;
 #endif
 flat out vec3 vI;
 flat out vec4 vS;            // layer of the material texture, 1 = its u axis stands upright, strength, how much is dirt
-#ifdef K_STATIC
+#if defined(K_STATIC) || defined(K_OBJECT)
 invariant gl_Position;
 #endif
 vec3 scaledNormal(mat3 m, vec3 n) {
@@ -449,7 +461,7 @@ void main() {
   if (code == 240.0) vS = vec4(0.0);
   else if (code >= ${GLOW}.0 && code <= ${GLOW + MAX_FLICKER}.0) {
     int lamp = int(code) - ${GLOW};
-    vS = vec4(4.0, 0.0, 0.0, -(lamp < ${MAX_FLICKER} ? uFlick[min(lamp, ${MAX_FLICKER - 1})].w : 1.0) - 0.001);
+    vS = vec4(4.0, 0.0, 0.0, -(lamp < ${MAX_FLICKER} ? uFlickS[min(lamp, ${MAX_FLICKER - 1})].w : 1.0) - 0.001);
   }
   // A tired estate in November: the colours have washed out, only the strongest pencils still speak.
   float keep = mix(0.74, 0.94, smoothstep(0.30, 0.48, sat));
@@ -506,7 +518,6 @@ uniform vec4 uSpotDir[${MAX_SPOTS}];
 uniform vec4 uSpotCol[${MAX_SPOTS}];
 uniform mat4 uSpotMat[${MAX_SPOTS}];
 uniform vec4 uSpotRect[${MAX_SPOTS}];
-uniform float uSpotSoft;
 uniform vec2 uTorchTexel;
 #ifndef NO_SHADOW
 uniform sampler2D uTorchMap;
@@ -556,58 +567,212 @@ float pointOpen(int i, vec3 d) {
 
 const LIGHT_GLSL = /* glsl */`${LAMP_GLSL}
 uniform float uFlickOn;
-uniform sampler3D uFlickVol;
 uniform sampler3D uFlickId;
-uniform vec4 uFlick[${MAX_FLICKER}];
 uniform float uDark;
 uniform float uFloor;
 uniform vec3 uSunDir;
 uniform float uSunStrength;
+uniform vec3 uSunColor;
 uniform float uAmbient;
-uniform sampler3D uVol;
 uniform vec3 uVolMin;
 uniform vec3 uVolInv;
-#ifndef SIMPLE
-uniform sampler2DShadow uShadowMap;
-uniform mat4 uShadowMat;
-uniform vec4 uShadowCfg;
+#ifdef SIMPLE
+uniform sampler3D uVol;
+uniform sampler3D uFlickVol;
+uniform vec4 uFlick[${MAX_FLICKER}];
+#define VOL uVol
+#define FVOL uFlickVol
+#define FTAB uFlick
+#else
+// Surfaces: on 'low' the same volumes, above that volumes without the light that lamps throw directly.
+uniform sampler3D uBase;
+uniform sampler3D uBaseF;
+uniform sampler3D uAux;      // low: where the light comes from; otherwise which key lamps reach a cell
+uniform vec4 uFlickS[${MAX_FLICKER}];
+#define VOL uBase
+#define FVOL uBaseF
+#define FTAB uFlickS
 uniform sampler2DShadow uDynMap;
 uniform mat4 uDynMat;
 uniform vec2 uDynCfg;
+uniform mat4 uShadowMat;
+uniform vec4 uShadowCfg;
+#endif
+float gBeam = 0.0;             // how much of the own torch, and of the sun, arrives here: for highlights
+float gSun = 0.0;
+vec3 gView = vec3(0.0, 1.0, 0.0);
+vec3 gFlat = vec3(0.0, 1.0, 0.0);      // the true plane of the surface, whatever its grain does to the light
+vec2 gGloss = vec2(0.0, 20.0);
+float gPolish = 0.0;           // the part of the gloss that a floor only has under a roof
+vec3 gSpec = vec3(0.0);        // highlights of the key lamps
+#ifdef NO_SHADOW
+vec3 gTorch = vec3(0.0);     // light of the own torch, left for the fragment shader to shadow
+#endif
 
-float sunlight(vec3 w, vec3 n, vec2 jitter) {
+#ifndef SIMPLE
+#if TIER == 0
+uniform sampler2DShadow uShadowMap;
+#else
+uniform sampler2D uSunRaw;     // the same map as plain depth, finer
+uniform mat3 uSunN;            // normals into its space
+uniform vec2 uSunCfg;          // width of the penumbra per unit of depth (uv), texel
+uniform vec3 uGridN;
+uniform highp sampler2D uKeyTex;
+uniform sampler2D uKeyMap;
+uniform vec2 uKeyCfg;          // size of one tile in uv
+uniform vec4 uKeyDyn[${KEY_DYN}];        // lamp, weight, first tile x, near plane
+uniform mat4 uKeyDynMat[${KEY_DYN}];
+float gNoise = 0.0;
+#if defined(K_INSTANCED) || defined(K_VIEW)
+const int LOOK = 3, TAPS = 4;
+#elif TIER == 1
+const int LOOK = 3, TAPS = 5;
+#else
+const int LOOK = 5, TAPS = 9;
+#endif
+vec2 disc(int i, int n, float turn) {
+  float a = (float(i) + 0.5) / float(n), t = float(i) * 2.39996 + turn;
+  return sqrt(a) * vec2(cos(t), sin(t));
+}
+/**
+ * How much of a lamp of some size is seen, from a map of plain depth: sharp where things touch, softer the further the
+ * thing that stands in the way. t: place in the view of the lamp in tangents, uv = at + t * per; m: depth of the surface;
+ * nf: its normal in that view. The plane of the surface itself is followed exactly, so it never shades itself.
+ */
+float soft(sampler2D map, vec2 at, vec2 per, vec4 rect, vec2 t, float m, vec3 nf, float near, float far, float size) {
+  float nv = dot(nf, vec3(t, 1.0)) * m, turn = gNoise * 6.2832, bias = 0.008 + 0.004 * m;
+  float r = min(size / m, 0.16) * 0.75, sum = 0.0, cnt = 0.0;
+  for (int i = 0; i < LOOK; i++) {
+    vec2 q = t + disc(i, LOOK, turn) * r;
+    float d = textureLod(map, clamp(at + q * per, rect.xy, rect.zw), 0.0).r, z = near * far / (far - d * (far - near));
+    float p = nv / min(dot(nf, vec3(q, 1.0)), -1e-3);
+    if (z < min(p, m * 1.5) - bias) { sum += z; cnt += 1.0; }
+  }
+  if (cnt < 0.5) return 1.0;
+  float zb = sum / cnt, wide = clamp(size * (m - zb) / (zb * m), 0.0035, 0.20), lit = 0.0;
+  for (int i = 0; i < TAPS; i++) {
+    vec2 q = t + disc(i, TAPS, turn) * wide;
+    float d = textureLod(map, clamp(at + q * per, rect.xy, rect.zw), 0.0).r, z = near * far / (far - d * (far - near));
+    float p = nv / min(dot(nf, vec3(q, 1.0)), -1e-3);
+    lit += step(min(p, m * 1.5) - bias, z);
+  }
+  return lit / float(TAPS);
+}
+#endif
+
+float sunlight(vec3 w, vec3 n) {
   float ndl = dot(n, uSunDir);
   if (ndl <= 0.0 || uSunStrength <= 0.0) return 0.0;
   float lit = 1.0;
   if (uShadowCfg.x > 0.5) {
+#if TIER == 0
     vec3 s = (uShadowMat * vec4(w + n * uShadowCfg.z * (1.0 + 1.6 * (1.0 - ndl)), 1.0)).xyz;
+#else
+    vec3 s = (uShadowMat * vec4(w + gFlat * uSunCfg.y * 60.0, 1.0)).xyz;
+#endif
     if (all(greaterThan(s, vec3(0.001))) && all(lessThan(s, vec3(0.999)))) {
-      float e = uShadowCfg.y;
+#if TIER == 0
       s.z += 0.00055;                                                    // or light creeps in under the foot of every wall
-      s.xy += jitter * e;
-      if (uShadowCfg.w > 1.5) {
-        lit = 0.25 * (textureLod(uShadowMap, vec3(s.xy + vec2(0.9, 0.35) * e, s.z), 0.0)
-                    + textureLod(uShadowMap, vec3(s.xy + vec2(-0.35, 0.9) * e, s.z), 0.0)
-                    + textureLod(uShadowMap, vec3(s.xy + vec2(-0.9, -0.35) * e, s.z), 0.0)
-                    + textureLod(uShadowMap, vec3(s.xy + vec2(0.35, -0.9) * e, s.z), 0.0));
-      } else {
-        lit = textureLod(uShadowMap, s, 0.0);
+      lit = textureLod(uShadowMap, s, 0.0);
+#else
+      vec3 nl = uSunN * gFlat;
+      vec2 slope = clamp(-nl.xy / min(nl.z, -1e-4), vec2(-4.0), vec2(4.0));
+      float turn = gNoise * 6.2832, sum = 0.0, cnt = 0.0, r = uSunCfg.y * 6.0;
+      for (int i = 0; i < LOOK; i++) {
+        vec2 o = disc(i, LOOK, turn) * r;
+        float d = textureLod(uSunRaw, s.xy + o, 0.0).r;
+        if (d < s.z + dot(o, slope) - 0.00005) { sum += d; cnt += 1.0; }
       }
+      if (cnt > 0.5) {
+        float wide = clamp((s.z - sum / cnt) * uSunCfg.x, uSunCfg.y * 0.8, uSunCfg.y * 7.0);
+        lit = 0.0;
+        for (int i = 0; i < TAPS; i++) {
+          vec2 o = disc(i, TAPS, turn) * wide;
+          lit += step(s.z + dot(o, slope) - 0.00005, textureLod(uSunRaw, s.xy + o, 0.0).r);
+        }
+        lit /= float(TAPS);
+      }
+#endif
     }
   }
-#ifdef K_STATIC
+#if defined(K_STATIC) && TIER == 2
   if (uDynCfg.x > 0.5) {
     vec3 s = (uDynMat * vec4(w + n * uDynCfg.y, 1.0)).xyz;
-    if (all(greaterThan(s, vec3(0.002))) && all(lessThan(s, vec3(0.998)))) lit *= textureLod(uDynMap, s, 0.0);
+    if (all(greaterThan(s, vec3(0.004))) && all(lessThan(s, vec3(0.996)))) {
+      float o = 0.0;
+      for (int i = 0; i < 4; i++) o += textureLod(uDynMap, vec3(s.xy + disc(i, 4, gNoise * 6.2832) * 0.0019, s.z), 0.0);
+      lit *= o * 0.25;
+    }
   }
 #endif
   return lit * smoothstep(0.0, 0.35, ndl) * (0.55 + 0.45 * ndl) * uSunStrength;
 }
+
+#if TIER > 0
+/** The lamps that light this place directly, each with its true position, falloff, size and shadows. */
+vec3 keyLight(vec3 w, vec3 n) {
+  vec4 ids = texelFetch(uAux, ivec3(clamp((w + n * 0.06 - uVolMin) * uVolInv, 0.0, 0.9999) * uGridN), 0) * 255.0;
+  vec3 sum = vec3(0.0);
+  for (int k = 0; k < 4; k++) {
+    int id = int(ids[k] + 0.5);
+    if (id >= ${MAX_KEYS}) break;
+    vec4 a = texelFetch(uKeyTex, ivec2(id, 0), 0), b = texelFetch(uKeyTex, ivec2(id, 1), 0), c = texelFetch(uKeyTex, ivec2(id, 2), 0);
+    float level = b.w < 0.0 ? 1.0 : uFlickS[int(b.w)].w;
+    vec3 v = w - a.xyz, ax = vec3(c.x, 0.0, c.y);                        // half the tube
+    float al = dot(ax, ax);
+    vec3 d = (al > 0.0 ? ax * clamp(dot(v, ax) / al, -0.8, 0.8) : vec3(0.0)) - v;
+    float q = dot(d, d), win = 1.0 - q / (a.w * a.w);
+    if (win <= 0.0 || level < 0.02) continue;
+    float inv = inversesqrt(q + 1e-4), ndl = dot(n, d) * inv;
+#ifdef K_INSTANCED
+    ndl = (ndl + 0.42) / 1.42;                                           // fur and cloth let some light round the edge
+#else
+    ndl = (ndl + 0.05) / 1.05;
 #endif
-float gBeam = 0.0;             // how much of the own torch, and of the sun, arrives here: for highlights
-float gSun = 0.0;
-#ifdef NO_SHADOW
-vec3 gTorch = vec3(0.0);     // light of the own torch, left for the fragment shader to shadow
+    if (ndl <= 0.0) continue;
+    float e = win * win * level / (q + 1.6);
+    if (e * ndl * ${KEY_POWER} < 0.006) continue;
+    // ---- which of the six views of the lamp shows this place
+    float open = 1.0;
+#ifndef K_VIEW
+    vec3 at = v + gFlat * (0.012 + 0.008 / inv), h = abs(at), n = gFlat;
+    float m = max(h.x, max(h.y, h.z)), g;
+    vec3 s, nf;
+    if (h.x >= m) { g = sign(at.x); s = vec3(g > 0.0 ? 0.0 : 1.0, at.z * g, at.y); nf = vec3(n.z * g, n.y, n.x * g); }
+    else if (h.y >= m) { g = sign(at.y); s = vec3(g > 0.0 ? 2.0 : 3.0, at.x * g, at.z); nf = vec3(n.x * g, n.z, n.y * g); }
+    else { g = sign(at.z); s = vec3(g > 0.0 ? 4.0 : 5.0, -at.x * g, at.y); nf = vec3(-n.x * g, n.y, n.z * g); }
+    float near = s.x == 2.0 ? c.w : c.z;
+    if (m > near) {
+      vec2 o = vec2(float((id & 1) * 6) + s.x, float(id >> 1)), rim = uKeyCfg * 0.006;
+      open = soft(uKeyMap, (o + 0.5) * uKeyCfg, 0.5 * uKeyCfg, vec4(o * uKeyCfg + rim, (o + 1.0) * uKeyCfg - rim), s.yz / m, m, nf, near, a.w, al > 0.0 ? 0.16 : 0.09);
+    }
+  #ifndef K_INSTANCED
+    for (int j = 0; j < ${KEY_DYN}; j++) if (int(uKeyDyn[j].x) == id && open > 0.0 && uKeyDyn[j].y > 0.0) {
+      // Figures under the lamp: one wide view straight down.
+      float down = -at.y;
+      if (down > 0.3) {
+        vec2 tn = vec2(at.x, -at.z) / down, tile = vec2(${(2 / 6).toFixed(5)}, ${(2 / 6).toFixed(5)}), mid = vec2((uKeyDyn[j].z + 0.5) * tile.x, ${(5 / 6).toFixed(5)});
+        if (max(abs(tn.x), abs(tn.y)) < 2.6) {
+          float o = soft(uTorchMap, mid, 0.5 * tile / 2.7475, vec4(mid - tile * 0.497, mid + tile * 0.497), tn, down, vec3(n.x, -n.z, -n.y), uKeyDyn[j].w, a.w + 1.0, 0.06);
+          open *= mix(1.0, o, uKeyDyn[j].y);
+        }
+      }
+    }
+  #endif
+#endif
+    sum += b.rgb * (e * ndl * open);
+    if (gGloss.x > 0.02 && open > 0.0) {
+      // The highlight sees the whole length of the tube.
+      vec3 r = reflect(-gView, n);
+      float tl = al > 0.0 ? clamp(dot(ax, r * dot(-v, r) + v) / al, -1.0, 1.0) : 0.0;
+      vec3 l = normalize(ax * tl - v);
+      gSpec += b.rgb * (win * level * open * pow(max(dot(n, normalize(l + gView)), 0.0), gGloss.y));
+    }
+  }
+  sum *= ${KEY_POWER};
+  return sum / (1.0 + 0.45 * max(sum.r, sum.g));
+}
+#endif
 #endif
 
 /** Light 0..1 -> brightness of a white surface on the page: soft shoulder, and the deepest shadow really closes. */
@@ -630,25 +795,40 @@ float torchOn(int i, vec3 w, vec3 n, float shake, float wrap, out vec3 at) {
 
 /** rgb light arriving at a surface, about 0..1 in ordinary scenes. wrap 1 = lit from every side, like smoke. */
 vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
-  vec3 seat = (w + n * 0.28 - uVolMin) * uVolInv;
-  vec4 vol = textureLod(uVol, seat, 0.0);
+  vec3 seat = (w + n * 0.42 - uVolMin) * uVolInv;                        // a whole cell: what lies behind the wall stays there
+  vec4 vol = textureLod(VOL, seat, 0.0);
+  vol.rgb *= vol.rgb;                                                    // stored as square roots, or the dark would show steps
   if (uFlickOn > 0.5) {
     // Dying lamps: the volume knows how far each one reaches, the table how bright it is at this moment.
-    vec4 f = textureLod(uFlickVol, seat, 0.0);
-    if (max(max(f.x, f.y), max(f.z, f.w)) > 0.003) {
+    vec4 f = textureLod(FVOL, seat, 0.0);
+    if (max(max(f.x, f.y), max(f.z, f.w)) > 0.012) {
+      f *= f;
       ivec4 q = ivec4(textureLod(uFlickId, seat, 0.0) * 255.0 + 0.5) & ${MAX_FLICKER - 1};
-      vol.rgb += uFlick[q.x].rgb * f.x + uFlick[q.y].rgb * f.y + uFlick[q.z].rgb * f.z + uFlick[q.w].rgb * f.w;
+      vol.rgb += FTAB[q.x].rgb * f.x + FTAB[q.y].rgb * f.y + FTAB[q.z].rgb * f.z + FTAB[q.w].rgb * f.w;
     }
   }
+#if !defined(SIMPLE) && TIER > 0
+  gGloss.x -= gPolish * smoothstep(0.25, 0.60, vol.a);
+#endif
   // Flat faces of a box must never share a tone, or the drawing loses its volume.
   float face = 0.80 + 0.20 * n.y + 0.10 * n.x + 0.05 * n.z;
-  float sky = mix(0.36 + 0.68 * vol.a, uFloor + 0.42 * vol.a * vol.a, uDark);
+  float sky = mix(0.15 + 0.85 * vol.a, uFloor + 0.62 * vol.a * vol.a, uDark);
+  // What comes from the sky is a little colder than what comes from lamps.
+  vec3 L = uAmbient * face * sky * mix(vec3(0.97, 1.0, 1.04), vec3(0.88, 1.0, 1.13), uDark);
 #ifdef SIMPLE
   // No shadow map here: under the open sky a mark takes the sun for granted, or paint would be darker than its wall.
-  vec3 L = vec3(uAmbient * face * sky + (1.0 - uDark) * 0.5 * uSunStrength * smoothstep(0.55, 1.0, vol.a) * max(dot(n, uSunDir), 0.0)) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+  L += (1.0 - uDark) * 0.5 * uSunStrength * smoothstep(0.55, 1.0, vol.a) * max(dot(n, uSunDir), 0.0) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
 #else
-  gSun = sunlight(w, n, jitter);
-  vec3 L = vec3(uAmbient * face * sky) + gSun * vec3(1.06, 1.0, 0.86) + vol.rgb * 2.0 * (0.72 + 0.28 * face);
+  gSun = sunlight(w, n);
+  L += gSun * uSunColor;
+  #if TIER == 0
+    if (vol.g > 0.003) {
+      vec3 from = textureLod(uAux, seat, 0.0).xyz * 2.0 - 1.0;
+      L += vol.rgb * 2.0 * max(0.16, 1.06 - 0.55 * length(from) + 0.80 * dot(n, from));
+    }
+  #else
+    L += vol.rgb * 2.0 * (0.62 + 0.38 * face) + keyLight(w, n);
+  #endif
 #endif
   vec3 hot = vec3(0.0);
   for (int i = 0; i < ${MAX_POINTS}; i++) {
@@ -671,13 +851,15 @@ vec3 lightAt(vec3 w, vec3 n, vec2 jitter, float wrap) {
     if (k > 0.0) {
       float open = 1.0;
       if (at.z > 0.0) {
-  #if !defined(SIMPLE)
-        if (uSpotSoft > 0.5) {
-          vec2 a = uTorchTexel * vec2(1.4, 0.55), b = vec2(-a.y, a.x);
-          open = 0.2 * (seen(at) + seen(vec3(at.xy + a, at.z)) + seen(vec3(at.xy - a, at.z)) + seen(vec3(at.xy + b, at.z)) + seen(vec3(at.xy - b, at.z)));
-        } else
-  #endif
+  #if !defined(SIMPLE) && TIER > 0
+        vec3 n = gFlat, D = uSpotDir[0].xyz, side = normalize(cross(D, abs(D.y) > 0.97 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0))), up = cross(side, D);
+        vec3 p = w + n * 0.012 - uSpotPos[0].xyz;
+        float m = dot(p, D);
+        vec4 r = uSpotRect[0];
+        open = soft(uTorchMap, 0.5 * (r.xy + r.zw), uSpotLens.xy, r, vec2(dot(p, side), dot(p, up)) / m, m, vec3(dot(n, side), dot(n, up), dot(n, D)), 0.06, uSpotLens.z, 0.035);
+  #else
           open = seen(at);
+  #endif
       }
       gBeam = k * open;
       hot += uSpotCol[0].rgb * gBeam;
@@ -716,13 +898,40 @@ uniform sampler2D uHatch;
 uniform sampler2D uNoise;
 uniform highp sampler2DArray uGrain;
 uniform float uHatchK;
-uniform float uDetail;
 uniform vec3 uCamPos;
+uniform vec3 uSpotLens;       // own torch: half a tile per tangent (uv), far plane
+#if TIER > 0 && defined(K_STATIC)
+uniform sampler2D uPrev;      // the last picture, a quarter of the size: rgb, distance along the view
+uniform mat4 uPrevMat;
+uniform vec3 uPrevCfg;        // on, -, -
+#endif
 const vec2 SPAN[8] = vec2[8](${SURFACE_SPAN.map((v) => `vec2(${(1 / v[0]).toFixed(4)}, ${(1 / v[1]).toFixed(4)})`).join(', ')});
 // How dark each material's own marks are, how pale its scratches, how much it shines, how tight the highlight is.
-const vec4 PRESS[8] = vec4[8](vec4(0.42, 0.25, 0.05, 12.0), vec4(0.55, 0.30, 0.05, 12.0), vec4(0.40, 0.18, 0.16, 26.0), vec4(0.46, 0.0, 0.22, 34.0),
-  vec4(0.42, 0.40, 0.50, 60.0), vec4(0.50, 0.25, 0.04, 10.0), vec4(0.40, 0.0, 0.02, 8.0), vec4(0.55, 0.0, 0.60, 90.0));
+const vec4 PRESS[8] = vec4[8](vec4(0.42, 0.25, 0.10, 16.0), vec4(0.55, 0.30, 0.05, 12.0), vec4(0.40, 0.18, 0.14, 26.0), vec4(0.46, 0.0, 0.26, 40.0),
+  vec4(0.42, 0.40, 0.55, 60.0), vec4(0.50, 0.25, 0.04, 10.0), vec4(0.40, 0.0, 0.02, 8.0), vec4(0.55, 0.0, 0.60, 110.0));
 ${LIGHT_GLSL}
+#if TIER > 0 && defined(K_STATIC)
+/** What a polished floor shows of the room: a few steps through the last picture. a = how sure. */
+vec4 mirror(vec3 w, vec3 r, float rough) {
+  float t = 0.10 + 0.10 * gNoise, was = 0.0;
+  for (int i = 0; i < MIRROR; i++) {
+    vec3 p = w + r * t;
+    vec4 c = uPrevMat * vec4(p, 1.0);
+    if (c.w < 0.05) break;
+    vec2 uv = c.xy / c.w * 0.5 + 0.5, e = min(uv, 1.0 - uv);
+    float rim = min(e.x, e.y);
+    if (rim <= 0.0) break;
+    float z = textureLod(uPrev, uv, 0.0).a, gap = c.w - z;
+    if (z > 0.6 && gap > 0.0 && gap < 0.25 + (t - was) * 1.3) {
+      vec2 o = disc(i & 3, 4, gNoise * 6.2832) * rough * t / max(c.w, 0.3);
+      vec3 s = textureLod(uPrev, uv + o, 0.0).rgb + textureLod(uPrev, uv - o, 0.0).rgb;
+      return vec4(s * 0.5, smoothstep(0.0, 0.10, rim) * (1.0 - smoothstep(5.0, 14.0, t)));
+    }
+    was = t; t *= STRIDE;
+  }
+  return vec4(0.0);
+}
+#endif
 void main() {
   vec3 n = normalize(vN);
 #ifdef K_DOUBLE
@@ -737,21 +946,6 @@ void main() {
   float dist = length(V);
   V /= max(dist, 1e-4);
   float ndv = clamp(abs(dot(n, V)), 0.0, 1.0);
-
-  // ---- light: smooth, from real sources; everything else on the page only breaks it up
-  vec3 L = lightAt(vW, n, vec2(0.0), 0.0);
-  // Eyes used to the dark still make out what is within a few steps, by its shape and not by a haze.
-  float side = 0.55 + 0.30 * n.y + 0.20 * n.x - 0.12 * n.z;
-  L += uDark * uFloor * 2.1 * side * (0.22 + 0.78 * exp(-0.16 * dist)) * vec3(1.0, 0.98, 0.94);
-#ifdef K_VIEW
-  // The weapon and the hands always catch a little light from behind the shoulder.
-  L += (0.050 + 0.10 * max(0.0, dot(n, normalize(vec3(0.0, 0.8, 0.0) + V * 0.55)))) * vec3(1.0, 0.97, 0.90);
-#endif
-  // Daylight is that of a heavy sky: only what is really lit comes near to white.
-  L *= mix(0.74, 1.0, uDark);
-  float t = dot(L, vec3(0.35, 0.45, 0.2));
-  vec3 warm = mix(vec3(1.0), clamp(L / max(t, 0.02), 0.5, 1.5), 0.62);
-  t = clamp(t, 0.0, 1.0);
 
   // ---- what the thing is made of, in true size: courses of brick, grain, joints
   // Everything lies in the plane the surface faces most.
@@ -770,17 +964,74 @@ void main() {
   vec4 press = PRESS[kind];
   vec3 pig = vC * (1.0 - mark.r * press.x);
   pig = mix(pig, vec3(0.92), mark.g * press.y);
+  float gloss = press.z * vS.z * (1.0 - 0.8 * mark.r), wet = 0.0;
 #ifdef K_STATIC
-  if (uDetail > 0.5) {
+  // Oil paint on walls has a sheen that bare plaster lacks.
+  float chroma = max(vC.r, max(vC.g, vC.b)) - min(vC.r, min(vC.g, vC.b));
+  if (kind == 2 || kind == 0) gloss += (flat_ ? 0.10 : 0.22) * smoothstep(0.05, 0.13, chroma) * vS.z;
+  // Terrazzo, lino and screed under a roof have been polished by a thousand feet.
+  if (TIER > 0 && (kind == 0 || kind == 2) && flat_ && n.y > 0.0) { gPolish = 0.42 * vS.z * (1.0 - 0.8 * mark.r); gloss += gPolish; }
+  #if TIER > 0
+  {
     // Years of damp: broad soft blotches, and on walls the runs below sills and gutters.
     vec4 b = texture(uNoise, lay * 0.043 + vI.x * 0.7);
     vec4 r = flat_ ? texture(uNoise, lay.yx * 0.19) : texture(uNoise, vec2(lay.x * 0.62, lay.y * 0.028) + 0.31);
     float soil = (smoothstep(0.40, 0.80, b.x) * 0.55 + smoothstep(0.55, 0.82, r.y) * smoothstep(0.48, 0.74, b.z) * 0.48) * clamp(vS.w, 0.0, 1.0) * vS.z;
     if (kind == 7 || kind == 3) soil *= 0.5;
     pig *= 1.0 - soil * vec3(0.36, 0.41, 0.48);
-    press.z *= 1.0 - 0.6 * soil;
+    gloss *= 1.0 - 0.6 * soil;
+    // Floors are worn where people walked: the polish lives on in patches.
+    if (flat_ && n.y > 0.0) { float worn = 0.55 + 0.75 * smoothstep(0.35, 0.65, r.x * 0.6 + b.y * 0.4); gloss *= worn; gPolish *= worn * (1.0 - 0.6 * soil); }
+  }
+  #endif
+#endif
+#if TIER > 0
+  gNoise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+#endif
+  vec3 N = n;
+  gFlat = n;
+#if TIER == 2 && !defined(K_INSTANCED)
+  {
+    // Joints and grain catch the light on their edges.
+    float k = 0.0042 * (1.0 - smoothstep(2.0, 9.0, dist)) * vS.z;
+    if (k > 0.0) {
+      vec3 px = dFdx(vW), py = dFdy(vW), r1 = cross(py, n), r2 = cross(n, px);
+      float det = dot(px, r1);
+      vec3 g = sign(det) * (dFdx(mark.r) * r1 + dFdy(mark.r) * r2);
+      vec3 tilt = k * g / max(abs(det), 1e-9);
+      N = normalize(n + tilt * (0.45 / max(0.45, length(tilt))));
+    }
   }
 #endif
+#ifdef K_VIEW
+  gGloss = vec2(0.45, 40.0);
+#elif defined(K_INSTANCED)
+  gGloss = vec2(0.0);
+#else
+  gGloss = vec2(gloss, press.w);
+#endif
+  gView = V;
+
+  // ---- light: smooth, from real sources; everything else on the page only breaks it up
+  vec3 L = lightAt(vW, N, vec2(0.0), 0.0);
+#ifdef K_STATIC
+  gloss = gGloss.x;
+#endif
+  // Eyes used to the dark still make out what is within a few steps, by its shape and not by a haze.
+  float side = 0.55 + 0.30 * n.y + 0.20 * n.x - 0.12 * n.z;
+  L += uDark * uFloor * 2.5 * side * (0.22 + 0.78 * exp(-0.16 * dist)) * vec3(0.90, 0.99, 1.08);
+#ifdef K_VIEW
+  // The weapon and the hands always catch a little light from behind the shoulder.
+  L += (0.050 + 0.10 * max(0.0, dot(n, normalize(vec3(0.0, 0.8, 0.0) + V * 0.55)))) * vec3(1.0, 0.97, 0.90);
+#endif
+  // Daylight is that of a heavy sky: only what is really lit comes near to white.
+  L *= mix(0.84, 1.0, uDark);
+#ifdef K_INSTANCED
+  L *= 0.88;                                                             // white fur right under a lamp keeps its folds
+#endif
+  float t = dot(L, vec3(0.35, 0.45, 0.2));
+  vec3 warm = mix(vec3(1.0), clamp(L / max(t, 0.015), 0.35, 1.75), mix(0.52, 0.72, uDark));
+  t = clamp(t, 0.0, 1.0);
   float shine = tone(t);
   vec3 c = pig * shine * warm;
 
@@ -790,13 +1041,14 @@ void main() {
   float l = 0.5 * log2(max(area, 1e-14)) + 0.2 * log2(clamp(major / max(area, 1e-14), 1.0, 16.0)) + log2(512.0 * uHatchK);
   l *= 2.0;                                                              // sizes half an octave apart: dots hardly differ
   float oe = 2.0 * floor(l * 0.5 + 0.5), oo = 2.0 * floor(l * 0.5) + 1.0, k = smoothstep(0.25, 0.75, 1.0 - abs(l - oe));
-  float s = mix(textureLod(uHatch, p * exp2(-0.5 * oo) + 0.37, 0.0).r, textureLod(uHatch, p * exp2(-0.5 * oe), 0.0).r, k);
+  float s = k < 0.999 ? textureLod(uHatch, p * exp2(-0.5 * oo) + 0.37, 0.0).r : 0.0;
+  if (k > 0.001) s = mix(s, textureLod(uHatch, p * exp2(-0.5 * oe), 0.0).r, k);
   s = 0.5 + (s - 0.5) * inversesqrt(k * k + (1.0 - k) * (1.0 - k));
   // The darker it gets the smaller the specks of light. Full light and full black stay clean, and so does what is seen
   // so flatly that the dots would run into lines.
   float body = dot(c, vec3(0.30, 0.55, 0.15));
   float cut = mix(0.66, 0.24, smoothstep(0.02, 0.55, body));
-  float on = smoothstep(cut - 0.26, cut + 0.26, s), low = 0.79;
+  float on = smoothstep(cut - 0.26, cut + 0.26, s), low = 0.83;
   float grain = smoothstep(0.012, 0.07, body) * (1.0 - 0.94 * smoothstep(0.24, 0.62, body)) * (1.0 - smoothstep(2.5, 6.5, major / max(area, 1e-14)));
 #ifdef K_INSTANCED
   grain *= 0.45;
@@ -807,24 +1059,37 @@ void main() {
   c *= mix(1.0, mix(low, (1.0 - low * cut) / (1.0 - cut), on), grain);
 
   // ---- highlights
-  float edge = 1.0 - ndv, gloss = press.z * vS.z * (1.0 - 0.8 * mark.r);
+  float edge = 1.0 - ndv;
 #if defined(K_VIEW)
   gloss = 0.40;
   edge *= edge * edge;
   c += vec3(1.0, 0.95, 0.85) * (0.10 + 0.5 * shine) * edge * 0.55;
 #elif defined(K_INSTANCED)
-  // A thin rim keeps figures apart from what is behind them.
-  c += vec3(1.0, 0.95, 0.86) * edge * edge * edge * (0.03 + 0.34 * shine);
+  // A thin rim keeps figures apart from what is behind them; stronger from above, where the light is.
+  c += mix(vec3(0.86, 0.95, 1.06), warm, 0.5) * edge * edge * edge * (0.03 + 0.05 * uDark + 0.42 * shine) * (0.75 + 0.45 * n.y);
 #else
   edge *= edge; edge *= edge;
-  c += L * edge * gloss * 0.55;
+  c += L * edge * gloss * 0.45;
+#endif
+#if TIER > 0 && defined(K_STATIC)
+  if (uPrevCfg.x > 0.5 && n.y > 0.96 && gloss > 0.05 && dist < 26.0) {
+    // The joints and the unevenness of the floor pull the reflection apart, more so along the line of sight.
+    float f = gloss * (0.17 + 1.20 * edge) * (1.0 - smoothstep(16.0, 26.0, dist));
+    if (f > 0.012) {
+      vec4 m = mirror(vW + n * 0.02, reflect(-V, normalize(n + vec3(mark.r - 0.1, 0.0, mark.g) * 0.012)), 0.055);
+      c += m.rgb * m.a * f * (1.0 - 0.6 * mark.r);
+    }
+  }
 #endif
 #ifndef SIMPLE
   if (gBeam > 0.002) {
     vec3 h = normalize(normalize(uSpotPos[0].xyz - vW) + V);
     c += uSpotCol[0].rgb * (min(gBeam, 1.5) * gloss * 0.55 * pow(max(dot(n, h), 0.0), press.w));
   }
-  if (gSun > 0.002) c += vec3(1.0, 0.95, 0.82) * (gSun * gloss * 1.4 * pow(max(dot(n, normalize(uSunDir + V)), 0.0), press.w));
+  if (gSun > 0.002) c += uSunColor * (gSun * gloss * 1.4 * pow(max(dot(n, normalize(uSunDir + V)), 0.0), press.w));
+  #if TIER > 0
+  c += gSpec * gGloss.x * (0.35 + 0.65 * edge);
+  #endif
 #endif
 
 #ifdef K_STATIC
@@ -845,13 +1110,21 @@ void main() {
 const pick = (names) => { const o = {}; for (const n of names) o[n] = sketch[n]; return o; };
 /** Uniforms read by LAMP_GLSL. */
 export const LAMP_UNIFORMS = ['uPointCount', 'uPointPos', 'uPointCol', 'uPointRow', 'uPointZ', 'uSpotCount', 'uSpotPos', 'uSpotDir', 'uSpotCol',
-  'uSpotMat', 'uSpotRect', 'uSpotSoft', 'uTorchMap', 'uTorchTexel'];
-const LIGHT_UNIFORMS = ['uSunDir', 'uSunStrength', 'uAmbient', 'uShadowMap', 'uShadowMat', 'uShadowCfg', 'uDynMap', 'uDynMat',
-  'uDynCfg', 'uVol', 'uFlickOn', 'uFlickVol', 'uFlickId', 'uFlick', 'uVolMin', 'uVolInv', 'uDark', 'uFloor', ...LAMP_UNIFORMS];
-const SURFACE_UNIFORMS = [...LIGHT_UNIFORMS, 'uHatch', 'uNoise', 'uGrain', 'uDetail', 'uHatchK', 'uPixel', 'uMinPx', 'uCamPos', 'uViewToWorld'];
+  'uSpotMat', 'uSpotRect', 'uTorchMap', 'uTorchTexel'];
+const LIGHT_UNIFORMS = ['uSunDir', 'uSunStrength', 'uSunColor', 'uAmbient', 'uVol', 'uFlickOn', 'uFlickVol', 'uFlickId', 'uFlick', 'uVolMin', 'uVolInv', 'uDark', 'uFloor', ...LAMP_UNIFORMS];
+const SURFACE_UNIFORMS = ['uShadowMap', 'uShadowMat', 'uShadowCfg', 'uDynMap', 'uDynMat', 'uDynCfg', 'uBase', 'uBaseF', 'uAux', 'uFlickS', 'uSunRaw', 'uSunN', 'uSunCfg',
+  'uGridN', 'uKeyTex', 'uKeyMap', 'uKeyCfg', 'uKeyDyn', 'uKeyDynMat', 'uSpotLens', 'uPrev', 'uPrevMat', 'uPrevCfg', ...LIGHT_UNIFORMS, 'uHatch', 'uNoise', 'uGrain', 'uDetail', 'uHatchK', 'uPixel', 'uMinPx', 'uCamPos', 'uViewToWorld'];
 
 const KINDS = { static: 'K_STATIC', instanced: 'K_INSTANCED', object: 'K_OBJECT', view: 'K_VIEW' };
 const cache = new Map();
+let tier = 2;
+
+/** Chooses the shaders of a quality level (0 low, 1 medium, 2 high) for every surface. Free once each has been compiled. */
+export function sketchTier(t) {
+  if (t === tier) return;
+  tier = t;
+  for (const m of cache.values()) { m.defines.TIER = t; m.defines.MIRROR = t === 1 ? 7 : 11; m.defines.STRIDE = t === 1 ? '1.9' : '1.55'; m.needsUpdate = true; }
+}
 
 export function sketchMaterial(kind = 'static', side = 'front') {
   const key = kind + '/' + side;
@@ -859,7 +1132,7 @@ export function sketchMaterial(kind = 'static', side = 'front') {
   if (m) return m;
   const define = KINDS[kind];
   if (!define) throw new Error('sketchMaterial: unknown kind ' + kind);
-  const defines = { [define]: 1 };
+  const defines = { [define]: 1, TIER: tier, MIRROR: 11, STRIDE: '1.55' };
   if (side === 'double') defines.K_DOUBLE = 1;
   m = new THREE.RawShaderMaterial({
     name: 'sketch-' + key, glslVersion: THREE.GLSL3, defines,

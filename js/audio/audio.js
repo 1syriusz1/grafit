@@ -709,7 +709,11 @@ const SNEAK = 0, CROUCH = 1, WALK = 2, RUN = 3;
 function contact(out, r, t, m, g, weight, hard, f) {
   thump(out, t, g * m.thud[2] * weight * 0.62, f * 1.8, f * 0.82, 0.007, 0.0008 + (1 - hard) * 0.004, m.thud[1] * (0.8 + 0.5 * weight));
   burst(out, r, t, g * m.sole[3] * hard * 1.5, 0.0003 + (1 - hard) * 0.0035, m.sole[2] * (1.7 - 0.7 * hard), BP, m.sole[0] * r.r(0.9, 1.1) * (0.72 + 0.28 * hard), m.sole[1]);
-  if (hard > 0.5) burst(out, r, t + 0.0004, g * m.sole[3] * 0.5 * hard, 0.0002, 0.0035, HP, m.sole[0] * 1.9, 0.6);
+  if (hard > 0.5) {
+    burst(out, r, t + 0.0004, g * m.sole[3] * 0.5 * hard, 0.0002, 0.0035, HP, m.sole[0] * 1.9, 0.6);
+    // The click of the heel, 2 to 4 kHz whatever the floor: this is what tells the ears where somebody is.
+    burst(out, r, t, g * (0.3 + 0.35 * m.sole[3]) * hard, 0.0001, 0.0032, BP, r.r(2500, 3300), 0.9);
+  }
   burst(out, r, t, g * m.thud[2] * 0.32, 0.0006, m.thud[1] * 0.75, BP, f * 2.7, 0.5);
   for (let i = 0; i < m.modes.length; i += 3) modal(out, t, g * m.modes[i + 2] * (0.35 + 0.65 * hard), m.modes[i] * r.r(0.97, 1.03), m.modes[i + 1]);
 }
@@ -747,6 +751,8 @@ function footfall(out, r, t, mat, gait, g) {
 function stepSound(mat, gait, r) {
   const out = buf(mat === 'metal' ? 0.46 : 0.34);
   footfall(out, r, 0.001, mat, gait === 'run' ? RUN : gait === 'soft' ? SNEAK : WALK, 1);
+  // A foot is heavier than its first millisecond: rounding the peak off leaves more of the body at the same level.
+  saturate(out, gait === 'soft' ? 1.2 : 1.8);
   return finish(out, 1, 0.06, 38);
 }
 
@@ -784,12 +790,13 @@ const EXTRA = {
     const gap = r.r(0.05, 0.09), f = r.r(54, 66);
     thump(o, 0.002, 1, f * 2.1, f, 0.012, 0.003, 0.055);
     burst(o, r, 0.002, 0.8, 0.002, 0.026, BP, 190, 0.8);
-    burst(o, r, 0.003, 0.34, 0.002, 0.016, BP, 460, 0.8);
+    burst(o, r, 0.003, 0.6, 0.002, 0.018, BP, 460, 0.8);
     thump(o, 0.002 + gap, 0.55, f * 2, f, 0.012, 0.003, 0.045);
     burst(o, r, 0.002 + gap, 0.42, 0.002, 0.02, BP, 230, 0.8);
     modal(o, 0.003, 0.24, 131 * r.r(0.95, 1.05), 0.07); modal(o, 0.003, 0.13, 208 * r.r(0.95, 1.05), 0.045);
     crackle(o, r, 0.015, 0.16, 34, 0.03, 1400, 3400, 0.0012, 0.004, 1.2); // lamp, loose plaster
     filt(o, LP, 1500, 0.6);
+    saturate(o, 1.6);
   }],
 };
 
@@ -1913,8 +1920,8 @@ export class Propagation {
     o.len = Math.hypot(o.x - this.lx, o.y - this.ly, o.z - this.lz) + (dist[src] - dist[i]) * 0.95 + Math.hypot(x - px[src], z - pz[src]);
     o.bends = turn;
     // Sound bends well around a corner in the lows and badly in the highs.
-    o.gain = Math.pow(10, -(1.6 * Math.min(turn, 1) + 2.3 * turn) / 20);
-    o.muffle = 1 - Math.exp(-0.34 * turn - o.len * 0.006);
+    o.gain = Math.pow(10, -(5 * Math.min(turn * 2.5, 1) + 2.3 * turn) / 20);
+    o.muffle = 1 - Math.exp(-0.2 * Math.min(turn * 4, 1) - 0.42 * turn - o.len * 0.006);
     return o;
   }
   /** Writes the nodes from `to` out to `from` into _seq (index 0 = to); returns the last index. */
@@ -2001,9 +2008,14 @@ const GATE_RATE = [16, 9, 34, 14, 7, 14, 24, 40, 6, 7];
 const GATE_BURST = [4, 4, 10, 4, 3, 5, 5, 10, 2, 3];
 
 // Distance law. A sound has a reach: the distance at which it sinks into the room tone of a quiet moment.
-const HUSH = 0.0155, FALL = 1.15, FAINT = 0.0014;
+// Level there and steepness on the way: a jog at 8 m has to stand beside the reload in one's own hands.
+const HUSH = 0.029, FALL = 1.9, FAINT = 0.0014;
 // How loud each kind of space answers, and how much of it a footstep excites.
-const SPACE_LEVEL = [0.95, 0.85, 0.95, 0.75, 0.62, 0.55];
+const SPACE_LEVEL = [1.05, 0.95, 1.05, 0.85, 0.7, 0.62];
+// Loudest a step gets right beside the ear, by gait.
+const STEP_CAP = [0.07, 0.17, 0.42, 0.56];
+// The bed under everything: the profiles above give its colour, this its presence.
+const AMB_GAIN = 1.8;
 const SPACE_STEP = [0.8, 1.05, 1.15, 0.7, 0.5, 0.22];
 const SPACE_SHOT = [2, 1.45, 1.75, 1.5, 0.95, 0.9];
 
@@ -2032,10 +2044,10 @@ function loudReach(l) {
 
 // Handling noises: [reach in metres, level at arm's length]
 const FOLEY_REACH = {
-  cloth: [4.5, 0.14], raise: [7, 0.2], draw: [9, 0.24], safety: [7, 0.2], light: [6.5, 0.2], pin: [9, 0.26], throw: [9, 0.24], knife: [9, 0.24],
-  magSlide: [9, 0.24], magOut: [14, 0.32], magIn: [16, 0.36], magTap: [14, 0.32], shellIn: [13, 0.3], belt: [15, 0.32],
+  cloth: [5, 0.18], raise: [8, 0.26], draw: [10, 0.32], safety: [8.5, 0.28], light: [8, 0.28], pin: [11, 0.36], throw: [10, 0.32], knife: [10, 0.32],
+  magSlide: [11, 0.32], magOut: [17, 0.44], magIn: [20, 0.5], magTap: [17, 0.44], shellIn: [16, 0.42], belt: [18, 0.44],
 };
-const FOLEY_LOUD = [18, 0.4]; // bolts, slides, pumps, covers
+const FOLEY_LOUD = [22, 0.54]; // bolts, slides, pumps, covers
 const SOFT = { cloth: 0.55, raise: 0.6, throw: 0.6, knife: 0.6 };
 
 function ambientProfile(id) {
@@ -2082,7 +2094,7 @@ export class AudioEngine {
     this._d = 0; this._loss = 0; this._slab = 0; this._via = false;
     this._ix = 0; this._iy = 0; this._iz = 0; this._iLen = 0; this._iGain = 0; this._iMuf = 0;
     this._slots = [];
-    for (let i = 0; i < 32; i++) this._slots.push({ t: -10, st: -10, x: 0, y: 0, z: 0, sy: 0, loss: 0, slab: 0, via: false, ix: 0, iy: 0, iz: 0, len: 0, gain: 0, muf: 0 });
+    for (let i = 0; i < 32; i++) this._slots.push({ t: -10, st: -10, x: 0, y: 0, z: 0, sy: 0, id: -1, loss: 0, slab: 0, via: false, ix: 0, iy: 0, iz: 0, len: 0, gain: 0, muf: 0 });
     this._slot = this._slots[0];
     this._tokens = new Float64Array(GATE_BURST);
     this._tokenT = 0;
@@ -2262,7 +2274,7 @@ export class AudioEngine {
   }
 
   /** Level of somebody else's shot over open distance. */
-  _report(d) { return 0.95 * (5 / (5 + Math.max(0, d - 2) * 0.72)); }
+  _report(d) { return 0.95 * (8 / (8 + Math.max(0, d - 2) * 0.72)); }
   _viaCut() { return clamp(OPEN * Math.exp(-this._iLen / 60) * Math.pow(0.05, this._iMuf), 420, OPEN); }
 
   /** Own shot coming back from the end of the corridor or the block of flats across the grass, from where it stands. */
@@ -2294,9 +2306,9 @@ export class AudioEngine {
     this._shockT = t;
     const k = this._shock;
     if (k < 0.04) return;
-    const f = this.dull.gain, hold = 0.09 + 0.16 * k, tau = 0.25 + 0.75 * k;
+    const f = this.dull.gain, hold = 0.08 + 0.12 * k, tau = 0.16 + 0.2 * k;
     f.cancelScheduledValues(t);
-    f.setTargetAtTime(-22 * k, t, 0.008);
+    f.setTargetAtTime(-17 * k, t, 0.008);
     f.setTargetAtTime(0, t + hold, tau);
     if (!(ringing > 0.3) || k < 0.22) return;
     const g = this.tinGain.gain;
@@ -2333,7 +2345,7 @@ export class AudioEngine {
   // ------------------------------------------------------------------------------------------- movement
   /**
    * One foot meets the floor at x,y,z. loudness 0.25 (sneaking) .. 1 (sprinting). info, when given, is exact and may
-   * be one reused object: { reach: metres from stepReach(), gait: 0 sneak | 1 crouch | 2 walk | 3 run }.
+   * be one reused object: { reach: metres from stepReach(), gait: 0 sneak | 1 crouch | 2 walk | 3 run, id: who }.
    * Climbing stairs is recognised by itself; puddles and broken glass come from map.wet and map.shards.
    */
   footstep(mat, x, y, z, loudness = 0.6, own = false, info = null) {
@@ -2353,9 +2365,9 @@ export class AudioEngine {
       this._foot = -this._foot;
       const dy = now - this._ownT < 1.2 ? Math.abs(y - this._ownY) : 0;
       this._ownY = y; this._ownT = now;
-      const g = gait === RUN ? 0.036 + 0.022 * clamp01((reach - 17) / 11) : gait === WALK ? 0.032 : gait === CROUCH ? 0.02 : 0.011;
+      const g = gait === RUN ? 0.047 + 0.03 * clamp01((reach - 19) / 11) : gait === WALK ? 0.03 + 0.016 * clamp01((reach - 8) / 12) : gait === CROUCH ? 0.022 : 0.012;
       this._play(st.pick(bank), FLAT, BUS_FX, g, rate * 0.93, 0, 3, gait === RUN ? 2800 : 2300, 0.5 * SPACE_STEP[this._here], this._foot * 0.1, 0, 0);
-      if (gait >= WALK) this._play(st.pick(gait === RUN ? st.gear : st.foley.cloth), FLAT, BUS_FX, gait === RUN ? 0.026 : 0.015, 0.9 + Math.random() * 0.2, 0.01, 0.6, 4200, 0, -this._foot * 0.12, 0, 0);
+      if (gait >= WALK) this._play(st.pick(gait === RUN ? st.gear : st.foley.cloth), FLAT, BUS_FX, gait === RUN ? 0.036 : 0.018, 0.9 + Math.random() * 0.2, 0.01, 0.6, 4200, 0, -this._foot * 0.12, 0, 0);
       if (wet) this._play(st.pick(st.wet), FLAT, BUS_FX, g * 0.8, rate, 0, 2, 5200, 0.2, this._foot * 0.1, 0, 0);
       if (shards) this._play(st.pick(st.shards), FLAT, BUS_FX, g * 1.2 + 0.02, rate, 0, 2, 9000, 0.25, this._foot * 0.1, 0, 0);
       if (dy > 0.09 && dy < 0.8) this._play(st.pick(st.stair), FLAT, BUS_FX, g * 0.6, rate * 0.95, 0, 1, 2400, 0.4, this._foot * 0.1, 0, 0);
@@ -2365,17 +2377,17 @@ export class AudioEngine {
     const dx = x - this._lx, dz = z - this._lz, d = Math.hypot(dx, y - this._ly, dz);
     if (shards) reach = Math.max(reach * 1.25, 9); else if (wet) reach = Math.max(reach * 1.12, 5);
     if (!(d < reach * 1.35)) return; // the way round is never shorter than the straight line
-    this._path(x, y, z, 0.7);
-    const s = this._slot, climb = now - s.st < 1.2 ? Math.abs(y - s.sy) : 0;
+    this._path(x, y, z, 0.7, given && info.id >= 0 ? info.id : -1);
+    const cap = STEP_CAP[gait], s = this._slot, climb = now - s.st < 1.2 ? Math.abs(y - s.sy) : 0;
     s.sy = y; s.st = now;
     if (d < reach) this._stepT = now;
     const b = st.pick(bank), prio = 5.5;
     if (this._slab) {
       // Through a floor only the weight arrives: a dull knock right overhead, less from underneath.
-      const above = this._slab > 0, r = reach * (above ? 0.42 : 0.3), a = this._law(d, r, 0.24) * (this._loss > 24 ? 0.4 : 1);
+      const above = this._slab > 0, r = reach * (above ? 0.42 : 0.3), a = this._law(d, r, Math.min(0.34, cap)) * (this._loss > 24 ? 0.5 : 1);
       this._play(st.pick(st.slab), NEAR, BUS_FX, a, rate * (gait === RUN ? 1 : 1.08) * (above ? 1 : 0.86), 0, prio, above ? 1500 : 520, 0.4 * SPACE_STEP[this._here], x, y, z);
-    } else this._emit(b, x, y, z, reach, 0.42, SPACE_STEP, prio, rate, 0, false);
-    if (this._via) this._emit(b, x, y, z, reach, 0.42, SPACE_STEP, prio - 0.5, rate, 0, true);
+    } else this._emit(b, x, y, z, reach, cap, SPACE_STEP, prio, rate, 0, false);
+    if (this._via) this._emit(b, x, y, z, reach, cap, SPACE_STEP, prio - 0.5, rate, 0, true);
     if (this._slab) return;
     const near = this._loss < 9 || this._via;
     if (shards && near) this._emitBoth(st.pick(st.shards), x, y, z, reach * 0.95, 0.4, 4, rate);
@@ -2383,7 +2395,7 @@ export class AudioEngine {
     if (climb > 0.09 && climb < 0.8 && near) this._emitBoth(st.pick(st.stair), x, y, z, reach * 0.8, 0.26, 3, rate * (gait === RUN ? 1 : 0.94));
     // Webbing, magazines and sleeves, only when somebody is really close.
     if (d < 9 && this._loss < 6) {
-      if (gait >= WALK) this._emit(st.pick(st.gear), x, y + 1.1, z, gait === RUN ? 9 : 5.5, 0.12, null, 1.5, 0.93 + Math.random() * 0.14, 0.02, false);
+      if (gait >= WALK) this._emit(st.pick(st.gear), x, y + 1.1, z, gait === RUN ? 9 : 5.5, 0.17, null, 1.5, 0.93 + Math.random() * 0.14, 0.02, false);
       else if (d < 3) this._emit(st.pick(st.foley.cloth), x, y + 0.9, z, gait === CROUCH ? 3 : 2, 0.05, null, 1, 0.9 + Math.random() * 0.2, 0.02, false);
     }
   }
@@ -2395,21 +2407,21 @@ export class AudioEngine {
     const d = Math.hypot(x - this._lx, y - this._ly, z - this._lz), rate = 1.06 - 0.1 * k + Math.random() * 0.04;
     if (d > 2.1 && this.prop) {
       this._path(x, y, z, 0.7);
-      if (this._slab) this._play(this.store.pick(this.store.slab), NEAR, BUS_FX, this._law(d, (9 + 9 * k) * (this._slab > 0 ? 1 : 0.7), 0.32), 0.86, 0, 6, 900, 0.6, x, y, z);
+      if (this._slab) this._play(this.store.pick(this.store.slab), NEAR, BUS_FX, this._law(d, (9 + 9 * k) * (this._slab > 0 ? 1 : 0.7), 0.4), 0.86, 0, 6, 900, 0.6, x, y, z);
     }
     const own = d < 2.1 && Math.hypot(x - this._lx, z - this._lz) < 0.3;
-    this._spatial(this.store.land[m], x, y, z, (13 + 17 * k) * FLOOR_REACH[m], own ? 0.1 + 0.14 * k : 0.24 + 0.2 * k, 0.6, 5, rate, 0, 0.7);
+    this._spatial(this.store.land[m], x, y, z, (13 + 17 * k) * FLOOR_REACH[m], own ? 0.15 + 0.18 * k : 0.36 + 0.24 * k, 0.6, 5, rate, 0, 0.7);
     if (m === 'glass' || (this.prop && this.prop.map && Propagation.within(this.prop.map.shards, x, y, z))) this._spatial(this.store.shards, x, y, z, 26, 0.36, 0.5, 4, 0.92, 0, 0.7);
   }
 
   bodyFall(x, y, z) {
     if (!this._ok()) return;
-    this._spatial(this.store.fall, x, y, z, 26, 0.5, 0.55, 5, 0.95 + Math.random() * 0.1, 0, 0.7);
+    this._spatial(this.store.fall, x, y, z, 28, 0.62, 0.55, 5, 0.95 + Math.random() * 0.1, 0, 0.7);
   }
 
   bodyHit(x, y, z, head) {
     if (!this._ok() || !this._gate(G_HIT)) return;
-    this._spatial(head ? this.store.hitHead : this.store.hitBody, x, y, z, 34, head ? 0.5 : 0.44, 0.35, 5.5, 0.94 + Math.random() * 0.12, 0);
+    this._spatial(head ? this.store.hitHead : this.store.hitBody, x, y, z, 34, head ? 0.62 : 0.56, 0.35, 5.5, 0.94 + Math.random() * 0.12, 0);
     this._spatial(this.store.paint, x, y, z, 26, 0.34, 0.3, 3.5, 0.98 + Math.random() * 0.14, 0.002);
   }
 
@@ -2417,13 +2429,13 @@ export class AudioEngine {
   /** A ball of paint arrives: the wall answers with its own voice, the paint with a wet slap. */
   impact(mat, x, y, z, big = false) {
     if (!this._ok() || !this._gate(G_IMPACT)) return;
-    this._spatial(this.store.impact[this._mat(mat)], x, y, z, 40, 0.36, 0.45, 3.5, 0.9 + Math.random() * 0.2, 0);
-    this._spatial(big ? this.store.paintBig : this.store.paint, x, y, z, 32, 0.4, 0.4, 3.6, 0.93 + Math.random() * 0.16, 0.0015);
+    this._spatial(this.store.impact[this._mat(mat)], x, y, z, 40, 0.42, 0.5, 3.5, 0.9 + Math.random() * 0.2, 0);
+    this._spatial(big ? this.store.paintBig : this.store.paint, x, y, z, 32, 0.46, 0.45, 3.6, 0.93 + Math.random() * 0.16, 0.0015);
   }
 
   ricochet(x, y, z) {
     if (!this._ok() || !this._gate(G_RIC)) return;
-    this._spatial(this.store.ric, x, y, z, 34, 0.24, 0.6, 3, 0.86 + Math.random() * 0.3, 0.004);
+    this._spatial(this.store.ric, x, y, z, 34, 0.36, 0.6, 3, 0.86 + Math.random() * 0.3, 0.004);
   }
 
   whizz(x, y, z) {
@@ -2435,7 +2447,7 @@ export class AudioEngine {
   shell(mat, x, y, z, kind = 'rifle') {
     if (!this._ok() || !this._gate(G_SHELL)) return;
     const set = this.store.shell[SHELL_SURF[this._mat(mat)]];
-    this._spatial(set[kind] || set.rifle, x, y, z, 11, 0.13, 0.5, 1, 0.92 + Math.random() * 0.16, 0);
+    this._spatial(set[kind] || set.rifle, x, y, z, 13, 0.2, 0.55, 1, 0.92 + Math.random() * 0.16, 0);
   }
 
   // ------------------------------------------------------------------------------------------- grenades
@@ -2461,7 +2473,7 @@ export class AudioEngine {
 
   smoke(x, y, z) {
     if (!this._ok()) return;
-    this._spatial(this.store.smoke, x, y, z, 26, 0.4, 0.4, 4, 0.97 + Math.random() * 0.06, 0, 0.6);
+    this._spatial(this.store.smoke, x, y, z, 28, 0.55, 0.4, 4, 0.97 + Math.random() * 0.06, 0, 0.6);
   }
 
   /** Tinnitus: a thin ringing while the world goes dull, both recovering over a few seconds. */
@@ -2549,7 +2561,7 @@ export class AudioEngine {
       const src = c.createBufferSource(), g = c.createGain();
       src.buffer = b; src.loop = true;
       g.gain.setValueAtTime(0, c.currentTime);
-      g.gain.setTargetAtTime(AMBIENT[name].level / 0.32, c.currentTime, 0.8);
+      g.gain.setTargetAtTime(AMB_GAIN * AMBIENT[name].level / 0.32, c.currentTime, 0.8);
       src.connect(g); g.connect(this.ambTrim);
       src.start(c.currentTime, this.offline ? 0 : Math.random() * AMB_LEN);
       this._amb = { name, src, g };
@@ -2590,7 +2602,7 @@ export class AudioEngine {
       if (this._breathT <= 0) {
         const l = this._breath, rate = lerp(0.82, 1.42, l) * (0.96 + Math.random() * 0.08);
         const b = st.pick(this._breathIn ? st.breathIn : st.breathOut);
-        this._play(b, FLAT, BUS_SELF, (this._breathIn ? 0.075 : 0.105) * Math.pow(l, 0.8), rate, 0, 3, lerp(3200, 11000, l), 0, 0, 0, 0);
+        this._play(b, FLAT, BUS_SELF, (this._breathIn ? 0.05 : 0.07) * Math.pow(l, 1.4), rate, 0, 3, lerp(2400, 6000, l), 0, 0, 0, 0);
         this._breathT = b.duration / rate + (this._breathIn ? 0.05 : lerp(0.9, 0.05, l));
         this._breathIn = !this._breathIn;
       }
@@ -2605,7 +2617,7 @@ export class AudioEngine {
           const p = AMBIENT[this._amb.name], a = Math.random() * TAU, d = 14 + Math.random() * 14;
           this._ambT = lerp(p.gap[0], p.gap[1], Math.random());
           const ev = st.event[p.events[(Math.random() * p.events.length) | 0]];
-          this._play(st.pick(ev), FAR, BUS_FX, 0.022 + Math.random() * 0.026, 0.9 + Math.random() * 0.2, 0, 0.3, p.inside ? 3000 : 6000, 1.3,
+          this._play(st.pick(ev), FAR, BUS_FX, 0.05 + Math.random() * 0.05, 0.9 + Math.random() * 0.2, 0, 0.3, p.inside ? 3000 : 6000, 1.3,
             this._lx + Math.cos(a) * d, this._ly + 1 + Math.random() * 4, this._lz + Math.sin(a) * d);
         }
       }
@@ -2663,7 +2675,7 @@ export class AudioEngine {
         let vol = 0;
         if (best) {
           this._path(best.x, best.y, best.z, 0);
-          const straight = this._law(this._d, 7, 0.022) * lossGain(this._loss), round = this._via ? this._law(this._iLen, 7, 0.022) * this._iGain : 0, p = v.pan;
+          const straight = this._law(this._d, 7, 0.028) * lossGain(this._loss), round = this._via ? this._law(this._iLen, 7, 0.028) * this._iGain : 0, p = v.pan;
           vol = Math.max(straight, round);
           const x = round > straight ? this._ix : best.x, y = round > straight ? this._iy : best.y, z = round > straight ? this._iz : best.z;
           if (p.positionX) { p.positionX.setTargetAtTime(x, now, 0.06); p.positionY.setTargetAtTime(y, now, 0.06); p.positionZ.setTargetAtTime(z, now, 0.06); } else p.setPosition(x, y, z);
@@ -2858,9 +2870,10 @@ export class AudioEngine {
   /**
    * Finds out how a point is heard and leaves the answer in _d, _loss, _slab (straight line) and _via, _ix.._iMuf
    * (through the openings). A source is remembered for a second by its position, so somebody walking past a
-   * doorway swings over smoothly and a burst of sounds from one spot asks the world only once.
+   * doorway swings over smoothly and a burst of sounds from one spot asks the world only once. A walker who gives his
+   * id keeps his own memory: strides of two metres and people side by side do not mix it up.
    */
-  _path(x, y, z, lift) {
+  _path(x, y, z, lift, id = -1) {
     const d = this._d = Math.hypot(x - this._lx, y - this._ly, z - this._lz);
     const now = this.ctx.currentTime, slots = this._slots;
     let s = null, old = slots[0], near = 1.7;
@@ -2869,10 +2882,10 @@ export class AudioEngine {
       if (q.t < old.t) old = q;
       if (now - q.t > 1.3) continue;
       const e = Math.abs(q.x - x) + Math.abs(q.z - z) + Math.abs(q.y - y) * 0.6;
-      if (e < near) { near = e; s = q; }
+      if (id >= 0) { if (q.id === id && e < 7) { near = e; s = q; break; } } else if (e < near) { near = e; s = q; }
     }
     const known = !!s;
-    if (!known) { s = old; s.st = -10; }
+    if (!known) { s = old; s.st = -10; s.id = id; }
     this._slot = s;
     const again = known && now - s.t < 0.004 && near < 0.15;
     if (!again) {

@@ -1057,7 +1057,8 @@ export class BotBrain {
       }
       default: this._movePatrol(dt);
     }
-    if (this.dim && !t) { this.sprint = false; if (this.env.mode !== 'waves') this.walk = true; }     // nobody runs blind
+    // Nobody runs blind, but only somebody who senses an opponent near tiptoes; otherwise people in the dark can be heard.
+    if (this.dim && !t) { this.sprint = false; if (this.env.mode !== 'waves') this.walk = now - this.alertT < 4 && this.aggr < 0.55; }
     this._avoidOthers();
     this._unstick(dt);
   }
@@ -1113,7 +1114,7 @@ export class BotBrain {
       if (keen > this.aggr - 0.75 || !late) this.sprint = this.sprint && keen < this.aggr - 0.75;
       const c = this._cornerAhead(3);
       this.creep = this.creep ? c < 2.8 : c < 2 + this.patience * 0.6;
-      this.walk = !this.sprint && !late && (this.creep ? this.aggr < 0.85 : noise1(this.now * 0.13 + this.seed, 7) < (this.env.small ? 0.8 : 0.45) - this.aggr);
+      this.walk = !this.sprint && !late && (this.creep ? this.aggr < 0.42 : noise1(this.now * 0.13 + this.seed, 7) < (this.env.small ? 0.1 : -0.15) - this.aggr);
     }
   }
 

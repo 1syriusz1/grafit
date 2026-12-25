@@ -190,7 +190,10 @@ async function boot() {
     preview.show(host, id, modsOf(settings.loadout, id));
   });
   bus.on('ui:sound', (name) => audio.ui(name || 'click'));
-  addEventListener('pointerdown', () => audio.unlock(), { once: true });
+  // Headphones plugged in, a sleeping laptop or a phone call can stop the sound at any time: every key or click revives it.
+  const revive = () => { if (!audio.ctx || audio.ctx.state !== 'running') audio.unlock(); };
+  for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, revive);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && audio.ctx) revive(); });
 
   input.onLockChange = (locked) => {
     if (locked) { if (paused) { paused = false; ui.showPause(false); } return; }

@@ -25,6 +25,9 @@ const REGEN = { waves: { wait: 3.5, rate: 16, top: 100 }, ffa: { wait: 6, rate: 
 // How far a sound makes a bot turn its head in the open, metres. A step is multiplied by its loudness: a sprint counts
 // at 21 m, a jog at 14, aimed steps at 4, a crouch at 3, the walk key at 2.
 const LOUD = { shot: 60, quiet: 14, step: 21, reload: 7, torch: 3 };
+// The same step for a player's ears: loudness, metres on concrete. Headphones deserve finer grades than a bot does.
+const EAR = [0, 1.4, 0.074, 2.7, 0.106, 3.2, 0.14, 5, 0.2, 9, 0.4, 14.5, 0.66, 20.5, 1, 29];
+const earReach = (l) => { let i = 2; while (i < EAR.length - 2 && l > EAR[i]) i += 2; return lerp(EAR[i - 1], EAR[i + 1], clamp01((l - EAR[i - 2]) / (EAR[i] - EAR[i - 2]))); };
 const FLOOR_LOUD = { metal: 1.25, wood: 1.12, glass: 1.3, tile: 1.06, dirt: 0.8, carpet: 0.55 };
 // Brightness of a muzzle flash by class; multiplied by what the muzzle device does to it.
 const FLASH = { pistol: 0.6, smg: 0.6, rifle: 1, shotgun: 1.5, marksman: 1.2, sniper: 1.4, lmg: 1.05 };
@@ -40,7 +43,7 @@ const pose = new Float32Array(12);
 const SIGHTS = ['iron', 'dot', 'holo', 'scope'];
 // One shot at a time: the options for the audio engine are filled in, not allocated.
 const SHOT = { own: false, suppressed: false, muzzle: 'none', flash: 1 };
-const STEP = { reach: 0, gait: 0 };                  // gait: 0 sneak, 1 crouch, 2 walk or jog, 3 run
+const STEP = { reach: 0, gait: 0, id: -1 };          // gait: 0 sneak, 1 crouch, 2 walk, 3 jog or sprint
 const PART = ['head', 'torso', 'arm', 'leg'];
 
 const cleanName = (s) => String(s || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 16) || 'Patyczak';
@@ -584,13 +587,16 @@ export class Game {
     if (b.grounded && sp > 0.4) {
       a.stepMemo += sp * dt;
       const stride = sp / (1.35 + 0.28 * sp);
-      if (a.stepMemo >= stride) { a.stepMemo -= stride; this.onStep(a, stepLoudness(sp, a.crouch)); }
+      if (a.stepMemo >= stride) { a.stepMemo -= stride; this._floorOf(b); this.onStep(a, stepLoudness(sp, a.crouch)); }
     }
     if (!b.grounded) a.airV = Math.max(a.airV, -b.vy);
-    else { if (!was) this.onLand(a, Math.max(1.5, a.airV)); a.airV = 0; }
+    else { if (!was) { this._floorOf(b); this.onLand(a, Math.max(1.5, a.airV)); } a.airV = 0; }
     // Fire-rate allowance for claims coming from this player.
     a.shotBudget = Math.min(8, a.shotBudget + dt * a.weapon.def.rpm / 60 * 1.25);
   }
+
+  /** A puppet is moved by packets, not by the world, so somebody has to look what it stands on. */
+  _floorOf(b) { if (this.world.raycast(b.x, b.y + 0.3, b.z, 0, -1, 0, 0.9, hitW, 'walk')) b.groundMat = hitW.mat; }
 
   // ------------------------------------------------------------------ actor hooks
   onEquip(a) {
@@ -607,8 +613,8 @@ export class Game {
   /** loud: stepLoudness(). A sneak stays a sneak: what the ear gets falls off as steeply as what the bots get. */
   onStep(a, loud) {
     const b = a.body, own = a === this.local, mat = b.groundMat || 'concrete';
-    STEP.reach = 28 * loud * (FLOOR_LOUD[mat] || 1);
-    STEP.gait = a.crouch > 0.5 ? 1 : loud < 0.12 ? 0 : loud < 0.8 ? 2 : 3;
+    STEP.reach = earReach(loud) * (FLOOR_LOUD[mat] || 1); STEP.id = a.id;
+    STEP.gait = a.crouch > 0.5 ? 1 : loud < 0.12 ? 0 : loud < 0.62 ? 2 : 3;
     this.audio.footstep(mat, b.x, b.y, b.z, loud, own, STEP);
     if (own) { this.player.onStep(loud); this.viewmodel.footstep(loud); }
     if (this.auth) this._noise(b.x, b.y + 0.2, b.z, LOUD.step * loud * (FLOOR_LOUD[mat] || 1), a);

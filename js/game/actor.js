@@ -13,7 +13,7 @@ export const LEAN_OFFSET = 0.34;
 
 /**
  * How loud a step is, 0 .. 1, from what the body really does: 0.1 on the walk key, up to 0.16 crouched, 0.2 aiming, 0.66
- * jogging, 1 sprinting; times 28 it is the distance in metres at which a good ear just loses it. The owner's machine,
+ * jogging, 1 sprinting. How far that carries for bots and for headphones is decided in game.js (LOUD.step, EAR). The owner's machine,
  * the referee and every listener use this one law, so nothing about it has to be sent.
  */
 export function stepLoudness(speed, crouch) {
